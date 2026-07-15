@@ -3,7 +3,7 @@
 ###
 # 1) Builder stage
 ###
-FROM golang:1.25.4-alpine3.22 AS builder
+FROM golang:1.26.5-alpine3.24 AS builder
 
 WORKDIR /app
 
