@@ -117,6 +117,6 @@ Backends:
 	require.Equal(t, perHost, base.MaxIdleConnsPerHost)
 	get(single.Hostname, "/")
 	require.Equal(t, int32(2), opened.Load())
-	require.NoError(t, routes.Shutdown(t.Context()))
+	require.NoError(t, routes.shutdown(t.Context(), nil))
 	require.Eventually(t, func() bool { return closed.Load() == 2 }, 3*time.Second, 5*time.Millisecond)
 }

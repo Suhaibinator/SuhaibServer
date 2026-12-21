@@ -38,6 +38,12 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// HTTP/1.0 permits requests without Host. Use the concrete SNI name
+	// that selected this backend for both hook matching and forwarding.
+	if r.ProtoMajor == 1 && r.ProtoMinor == 0 && r.Host == "" && r.TLS != nil {
+		r.Host = r.TLS.ServerName
+	}
+
 	remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	// Only hooks consume request metadata, including certificate fingerprints.
 	var reqCtx hooks.RequestCtx

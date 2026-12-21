@@ -12,6 +12,9 @@
 - **Route incoming connections** based on SNI immediately.  
 - **Simplify your configuration** by grouping all TLS/mTLS rules according to the hostname.
 
+### HTTP versions
+Terminating hosts accept HTTP/1.0, HTTP/1.1 and HTTP/2 over TCP. To add HTTP/3, set `HTTP3: true` and publish the same HTTPS port over UDP. See [client and origin protocols](docs/http-versions.md) and [HTTP/3 setup](docs/http3.md).
+
 ### Flexible TLS & mTLS Options
 - **TCP Pass-Through**: Let the origin server handle TLS/mTLS completely.  
 - **TLS Termination**: Terminate TLS at SuhaibServer, and pass requests on to the origin via HTTP or HTTPS.  

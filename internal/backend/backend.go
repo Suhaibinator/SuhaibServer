@@ -15,9 +15,10 @@ import (
 )
 
 type Backend struct {
-	metrics      *Metrics
-	TerminateTLS bool
-	UseMTLS      func(*url.URL) bool
+	metrics        *Metrics
+	TerminateTLS   bool
+	AdvertiseHTTP3 bool
+	UseMTLS        func(*url.URL) bool
 
 	TLSCertFile string
 	TLSKeyFile  string
