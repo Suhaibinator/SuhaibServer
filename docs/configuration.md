@@ -25,9 +25,10 @@ CLI cannot resolve hook handlers from an embedding application.
 | `CertsPath` | `/etc/certs` | Relative paths start at the process working directory. |
 | `SniSniffer.MaxReadSize` | 4096 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Allow more space for real clients. |
 | `SniSniffer.Timeout` | `5s` | A Go duration such as `500ms`. |
-| `MaxIdleConns` | 256 | Total idle HTTP or HTTPS origin connections across all backends. |
+| `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
 | `LogLevel` | `info` | A zap log level. |
+| `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
 Setting either sniffer field to zero selects its default. Listener port
@@ -47,6 +48,48 @@ All TLS-terminating backends and their HTTP health checks share one pool per
 configuration. A reload starts a new pool. Existing sessions continue on the
 old one until they drain, when its idle connections are closed. Account for
 both pools when sizing file descriptor limits.
+
+## Direct HTTP forwarding
+
+For workloads dominated by small responses from one HTTP origin, try setting
+`DirectHTTPMaxIdle` on that backend. Compare CPU, latency and throughput with
+the default of zero before deploying. A positive value requires TLS termination
+and a single plain HTTP origin. Combining it with `Origins`, `Routes`, an HTTPS
+origin or TCP pass-through fails validation. Negative values are invalid.
+
+```yaml
+Backends:
+  - Hostname: api.example.com
+    TerminateTLS: true
+    TlsCertFile: api.crt
+    TlsKeyFile: api.key
+    OriginServer: api.internal
+    OriginPort: "8080"
+    DirectHTTPMaxIdle: 32
+```
+
+Clients can use any enabled HTTP version. For eligible bodyless GET and HEAD
+requests, one goroutine writes the request and reads the HTTP/1.1 response on
+an exclusively held origin connection. This lets the server reuse temporary
+request and header storage after forwarding finishes. A reused socket that
+fails before any response bytes arrive can be retried once on a new connection.
+Streaming responses and trailers use Go's regular response handling without
+sending a second request.
+
+The standard proxy still handles uploads, upgrades, requests with hop-by-hop
+headers or an existing `X-Forwarded-For`, and GET requests that need Go's
+automatic gzip negotiation (no explicit `Accept-Encoding`). Request or
+completion hooks, metrics, an applicable environment proxy or a custom proxy
+selector also keep forwarding on the standard path. Direct reuse requires TCP
+socket checks available on Linux, macOS, DragonFly BSD, FreeBSD, NetBSD and
+OpenBSD. Other platforms use the standard proxy.
+
+Each process can retain up to `DirectHTTPMaxIdle` extra idle sockets for
+each enabled backend, in addition to the shared pool limits. Each socket
+holds read and write buffers and uses one file descriptor. Idle timeout comes
+from the shared transport. A reload creates new pools and closes retired
+pools after their TCP and HTTP/3 sessions drain. Allow capacity for both
+generations during a reload.
 
 ## Multiple Linux workers
 

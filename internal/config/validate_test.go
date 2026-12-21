@@ -129,3 +129,54 @@ func TestReusePortConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectHTTPMaxIdle(t *testing.T) {
+	const yaml = `Backends:
+  - Hostname: example.com
+    TerminateTLS: true
+    TlsCertFile: c.pem
+    TlsKeyFile: k.pem
+    OriginServer: localhost
+    OriginPort: 80
+`
+	const json = `{"Backends":[{"Hostname":"example.com","TerminateTLS":true,"TlsCertFile":"c.pem","TlsKeyFile":"k.pem","OriginServer":"localhost","OriginPort":"80","DirectHTTPMaxIdle":7}]}`
+	for _, tc := range []struct {
+		data string
+		want int
+	}{
+		{yaml, 0},
+		{yaml + "    OriginScheme: https\n    DirectHTTPMaxIdle: 0", 0},
+		{yaml + "    OriginScheme: http\n    DirectHTTPMaxIdle: 1000000000", 1000000000},
+		{json, 7},
+	} {
+		cfg, err := loadFixture(t, tc.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Backends[0].DirectHTTPMaxIdle; got != tc.want {
+			t.Errorf("DirectHTTPMaxIdle = %d, want %d", got, tc.want)
+		}
+	}
+}
+
+func TestInvalidDirectHTTPMaxIdle(t *testing.T) {
+	pool := []OriginConfig{{OriginServer: "localhost", OriginPort: "80"}}
+	for name, b := range map[string]BackendConfig{
+		"negative": {DirectHTTPMaxIdle: -1, TerminateTLS: true, OriginServer: "localhost", OriginPort: "80"},
+		"tunnel":   {DirectHTTPMaxIdle: 1, OriginServer: "localhost", OriginPort: "443"},
+		"HTTPS":    {DirectHTTPMaxIdle: 1, TerminateTLS: true, OriginScheme: "https", OriginServer: "localhost", OriginPort: "443"},
+		"pool":     {DirectHTTPMaxIdle: 1, TerminateTLS: true, Origins: pool},
+		"routes":   {DirectHTTPMaxIdle: 1, TerminateTLS: true, OriginServer: "localhost", OriginPort: "80", Routes: []RouteConfig{{PathPrefix: "/api", Origins: pool}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b.Hostname = "example.com"
+			if b.TerminateTLS {
+				b.TLSCertFile, b.TLSKeyFile = "c.pem", "k.pem"
+			}
+			cfg := Config{Backends: []BackendConfig{b}}
+			if _, err := cfg.Prepared(); err == nil || !strings.Contains(err.Error(), "DirectHTTPMaxIdle") {
+				t.Fatalf("expected DirectHTTPMaxIdle error, got %v", err)
+			}
+		})
+	}
+}

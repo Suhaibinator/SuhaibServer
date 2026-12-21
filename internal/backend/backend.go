@@ -34,9 +34,11 @@ type Backend struct {
 	InboundTLSConfig *tls.Config
 	ReverseProxy     *httputil.ReverseProxy
 
-	origins  *originRouter
-	acme     *acmeTransport
-	hookPlan config.BackendHookPlan
+	directMaxIdle int
+	direct        *directTransport
+	origins       *originRouter
+	acme          *acmeTransport
+	hookPlan      config.BackendHookPlan
 
 	startHTTP  sync.Once
 	httpServer *backendHTTPServer
@@ -54,7 +56,7 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 
 	// Give the standard single-host director a valid initial target. When
 	// pooling, the transport selects the actual destination on each request.
-	if bcfg.Origins != nil || len(bcfg.Routes) > 0 {
+	if bcfg.DirectHTTPMaxIdle != 0 || bcfg.Origins != nil || len(bcfg.Routes) > 0 {
 		if err := bcfg.ValidateOrigins(); err != nil {
 			return nil, err
 		}
@@ -68,16 +70,17 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 		scheme = "http"
 	}
 	b := &Backend{
-		TerminateTLS: bcfg.TerminateTLS,
-		TCPSplice:    bcfg.TCPSplice,
-		UseMTLS:      useMTLS,
-		TLSCertFile:  bcfg.TLSCertFile,
-		TLSKeyFile:   bcfg.TLSKeyFile,
-		RootCAFile:   bcfg.RootCAFile,
-		OriginScheme: scheme,
-		OriginServer: bcfg.OriginServer,
-		OriginPort:   bcfg.OriginPort,
-		hookPlan:     plan,
+		TerminateTLS:  bcfg.TerminateTLS,
+		TCPSplice:     bcfg.TCPSplice,
+		directMaxIdle: bcfg.DirectHTTPMaxIdle,
+		UseMTLS:       useMTLS,
+		TLSCertFile:   bcfg.TLSCertFile,
+		TLSKeyFile:    bcfg.TLSKeyFile,
+		RootCAFile:    bcfg.RootCAFile,
+		OriginScheme:  scheme,
+		OriginServer:  bcfg.OriginServer,
+		OriginPort:    bcfg.OriginPort,
+		hookPlan:      plan,
 	}
 
 	zap.L().Debug("Created Backend struct",
