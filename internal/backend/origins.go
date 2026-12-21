@@ -107,8 +107,16 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 		if !o.available(ctx, router.transport) {
 			continue
 		}
-		out := req.Clone(ctx)
-		out.URL.Scheme, out.URL.Host = o.target.Scheme, o.target.Host
+		// ReverseProxy already cloned the client request. Only copy the
+		// request and URL if this member changes the destination. Headers,
+		// trailers and form data are read-only under the RoundTripper contract.
+		out := req
+		if req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
+			out = req.WithContext(ctx)
+			target := *req.URL
+			target.Scheme, target.Host = o.target.Scheme, o.target.Host
+			out.URL = &target
+		}
 		resp, err := router.transport.RoundTrip(out)
 		if err != nil && ctx.Err() == nil {
 			o.markFailed()
