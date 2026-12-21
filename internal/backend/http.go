@@ -65,6 +65,9 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !observe && len(b.hookPlan.Request) == 0 && b.serveBodyless(w, r, remoteIP) {
+		return
+	}
 	r.Header.Set("X-Original-Remote-Ip", remoteIP)
 	r.Header.Set("X-Forwarded-Proto", "https")
 

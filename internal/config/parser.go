@@ -118,6 +118,10 @@ type BackendConfig struct {
 	OriginServer string `yaml:"OriginServer" json:"OriginServer"`
 	OriginPort   string `yaml:"OriginPort"   json:"OriginPort"`
 
+	// DirectHTTPMaxIdle limits additional idle sockets for eligible HTTP/1.1
+	// requests to this backend's single HTTP origin. Zero disables direct reuse.
+	DirectHTTPMaxIdle int `yaml:"DirectHTTPMaxIdle" json:"DirectHTTPMaxIdle"`
+
 	Origins []OriginConfig `yaml:"Origins" json:"Origins"`
 	Routes  []RouteConfig  `yaml:"Routes" json:"Routes"`
 

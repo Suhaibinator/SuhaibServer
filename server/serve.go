@@ -81,6 +81,9 @@ func (r *staticRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) 
 	if http3Done != nil {
 		<-http3Done
 	}
+	for _, b := range r.backends {
+		b.CloseDirectConnections()
+	}
 	if r.transport != nil {
 		r.transport.CloseIdleConnections()
 	}

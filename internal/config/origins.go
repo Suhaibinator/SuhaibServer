@@ -21,6 +21,21 @@ type RouteConfig struct {
 
 // ValidateOrigins checks the fallback and any path-specific pools.
 func (b BackendConfig) ValidateOrigins() error {
+	if b.DirectHTTPMaxIdle < 0 {
+		return fmt.Errorf("DirectHTTPMaxIdle must not be negative")
+	}
+	if b.DirectHTTPMaxIdle > 0 {
+		if !b.TerminateTLS {
+			return fmt.Errorf("DirectHTTPMaxIdle requires TerminateTLS")
+		}
+		if b.OriginScheme != "" && b.OriginScheme != "http" {
+			return fmt.Errorf("DirectHTTPMaxIdle requires an HTTP origin (OriginScheme omitted or http)")
+		}
+		if b.Origins != nil || len(b.Routes) > 0 {
+			return fmt.Errorf("DirectHTTPMaxIdle cannot be combined with Origins or Routes")
+		}
+	}
+
 	if b.Origins == nil {
 		if err := validateOrigin(b); err != nil {
 			return err

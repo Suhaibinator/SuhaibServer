@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,39 @@ func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
 		b.origins.transport = transport
 	} else {
 		b.ReverseProxy.Transport = transport
+		b.direct = nil
+		if t, ok := transport.(*http.Transport); ok && b.directMaxIdle > 0 && supportsIdleCheck {
+			addr := net.JoinHostPort(b.OriginServer, b.OriginPort)
+			if canConnectDirectly(t, addr) {
+				b.direct = &directTransport{base: t, maxIdle: b.directMaxIdle, idleTimeout: t.IdleConnTimeout}
+			}
+		}
+	}
+}
+
+// A fixed HTTP destination allows Go's environment rule to be checked once.
+// A custom proxy selector can inspect the request or change its decision.
+// Leave it entirely to Transport, including any error it returns.
+func canConnectDirectly(t *http.Transport, addr string) bool {
+	if t.DialContext == nil || t.DisableKeepAlives || t.ResponseHeaderTimeout != 0 ||
+		t.MaxConnsPerHost != 0 || t.Protocols != nil {
+		return false
+	}
+	if t.Proxy == nil {
+		return true
+	}
+	if reflect.ValueOf(t.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		return false
+	}
+	proxy, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: "http", Host: addr}})
+	return proxy == nil && err == nil
+}
+
+// CloseDirectConnections retires a backend's optional dedicated HTTP pool
+// once both TCP and QUIC sessions have drained.
+func (b *Backend) CloseDirectConnections() {
+	if b.direct != nil {
+		b.direct.shutdown()
 	}
 }
 
