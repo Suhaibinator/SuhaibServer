@@ -1,0 +1,21 @@
+# Listener and shutdown behavior
+
+The server binds the HTTP and HTTPS ports before accepting traffic. If either
+port is unavailable, startup releases any port it opened and returns an error.
+If a listener fails later, the server shuts down the other listener and returns
+the serving error to the caller.
+
+Plain HTTP requests to any known hostname receive a permanent redirect to
+HTTPS, including when the backend uses TCP pass-through. The redirect uses the
+HTTPS listener's port (omitting 443) and preserves the escaped path and query.
+Unknown hosts receive 404.
+
+Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
+`server.Run` or `server.RunWithConfigFile` in an embedding application. Both
+listeners stop accepting new connections. Active HTTP requests and TCP
+tunnels have up to 30 seconds to finish before remaining connections close.
+Allow at least this much time before forcing a process exit during deployment.
+
+On cancellation the library returns `ctx.Err()` after shutdown. The CLI treats
+signal-driven cancellation as a successful exit. Startup and serving errors
+cause a nonzero exit.
