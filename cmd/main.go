@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/Suhaibinator/SuhaibServer/server"
 )
@@ -30,7 +33,9 @@ func main() {
 		return
 	}
 
-	if err := server.RunWithConfigFile(context.Background(), configFilePath); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := server.RunWithConfigFile(ctx, configFilePath); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
