@@ -1,0 +1,155 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"sync"
+
+	"github.com/Suhaibinator/SuhaibServer/internal/backend"
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"go.uber.org/zap"
+)
+
+// A connection pins its original routes until it closes, including subsequent
+// requests on the same HTTP keep-alive connection. The mutex is never held
+// during file I/O, network I/O or shutdown.
+type reloadableRoutes struct {
+	mu      sync.Mutex
+	current *staticRoutes
+	refs    map[*staticRoutes]int // one reference for current plus one per connection
+}
+
+func newReloadableRoutes(initial *staticRoutes) *reloadableRoutes {
+	return &reloadableRoutes{current: initial, refs: map[*staticRoutes]int{initial: 1}}
+}
+
+func (r *reloadableRoutes) GetBackend(host string) *backend.Backend {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.current == nil {
+		return nil
+	}
+	return r.current.GetBackend(host)
+}
+
+func (r *reloadableRoutes) HandleConnectionContext(ctx context.Context, conn net.Conn) {
+	r.mu.Lock()
+	routes := r.current
+	if routes == nil {
+		r.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	r.refs[routes]++
+	r.mu.Unlock()
+	defer r.release(routes)
+	routes.HandleConnectionContext(ctx, conn)
+}
+
+func (r *reloadableRoutes) release(routes *staticRoutes) {
+	r.mu.Lock()
+	if r.current == nil { // Shutdown owns all remaining routes.
+		r.mu.Unlock()
+		return
+	}
+	r.refs[routes]--
+	retire := r.refs[routes] == 0
+	if retire {
+		delete(r.refs, routes)
+	}
+	r.mu.Unlock()
+	if retire {
+		retireRoutes(routes)
+	}
+}
+
+func retireRoutes(routes *staticRoutes) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGrace)
+	defer cancel()
+	if err := routes.Shutdown(ctx); err != nil {
+		zap.S().Warnf("Retiring old routes: %v", err)
+	}
+}
+
+func (r *reloadableRoutes) Shutdown(ctx context.Context) error {
+	r.mu.Lock()
+	all := r.refs
+	r.refs, r.current = nil, nil
+	r.mu.Unlock()
+
+	// Drain all generations concurrently within the same shutdown deadline.
+	results := make(chan error, len(all))
+	for routes := range all {
+		go func() { results <- routes.Shutdown(ctx) }()
+	}
+	var err error
+	for range all {
+		err = errors.Join(err, <-results)
+	}
+	return err
+}
+
+func checkRestartRequired(old, candidate *Config) error {
+	if old.HttpPort != candidate.HttpPort || old.HttpsPort != candidate.HttpsPort || old.LogLevel != candidate.LogLevel {
+		return errors.New("changing HttpPort, HttpsPort or LogLevel requires a restart")
+	}
+	return nil
+}
+
+func (r *reloadableRoutes) reload(initial *Config, path string) error {
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		return err
+	}
+	if err := checkRestartRequired(initial, cfg); err != nil {
+		return err
+	}
+	cfg, backends, err := prepareConfig(cfg)
+	if err != nil {
+		return err
+	}
+	next := newStaticRoutes(cfg, backends)
+
+	r.mu.Lock()
+	old := r.current
+	if old == nil {
+		r.mu.Unlock()
+		retireRoutes(next)
+		return context.Canceled
+	}
+	r.current = next
+	r.refs[next] = 1
+	r.mu.Unlock()
+	r.release(old)
+	return nil
+}
+
+// watch serializes updates and returns a function that stops and joins the loop.
+func (r *reloadableRoutes) watch(ctx context.Context, cfg *Config, path string, reload <-chan os.Signal) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-reload:
+				if !ok || ctx.Err() != nil {
+					return
+				}
+				if err := r.reload(cfg, path); err != nil {
+					zap.S().Errorf("Configuration reload failed, keeping previous routes: %v", err)
+				} else {
+					zap.S().Info("Configuration reloaded")
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}

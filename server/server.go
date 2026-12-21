@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -31,21 +32,34 @@ func parseLogLevel(levelStr string) zapcore.Level {
 // RunWithConfigFile loads the YAML or JSON configuration from the provided path and starts
 // SuhaibServer. The call blocks until the provided context is cancelled or an error occurs.
 func RunWithConfigFile(ctx context.Context, configFilePath string) error {
+	return RunWithReload(ctx, configFilePath, nil)
+}
+
+// RunWithReload serves a configuration file and reloads it on each notification.
+// The caller controls signal registration. Closing reload disables further updates.
+// Failed updates are logged and leave the current configuration in service.
+func RunWithReload(ctx context.Context, configFilePath string, reload <-chan os.Signal) error {
 	cfg, err := config.LoadConfig(configFilePath)
 	if err != nil {
 		return err
 	}
-	return Run(ctx, cfg)
+	return runWithReload(ctx, cfg, net.Listen, defaultGrace, configFilePath, reload)
 }
+
+const defaultGrace = 30 * time.Second
 
 // Run serves until a listener fails or ctx is cancelled. On cancellation it
 // stops accepting traffic, drains requests and tunnels for up to 30 seconds,
 // then closes remaining connections and returns ctx.Err().
 func Run(ctx context.Context, cfg *Config) error {
-	return run(ctx, cfg, net.Listen, 30*time.Second)
+	return run(ctx, cfg, net.Listen, defaultGrace)
 }
 
 func run(ctx context.Context, cfg *Config, listen func(network, address string) (net.Listener, error), gracePeriod time.Duration) error {
+	return runWithReload(ctx, cfg, listen, gracePeriod, "", nil)
+}
+
+func runWithReload(ctx context.Context, cfg *Config, listen func(network, address string) (net.Listener, error), gracePeriod time.Duration, path string, reload <-chan os.Signal) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -81,5 +95,11 @@ func run(ctx context.Context, cfg *Config, listen func(network, address string) 
 	}
 
 	routes := newStaticRoutes(cfg, backends)
+	if reload != nil {
+		manager := newReloadableRoutes(routes)
+		stop := manager.watch(ctx, cfg, path, reload)
+		defer stop()
+		return serve(ctx, httpLn, httpsLn, manager, gracePeriod)
+	}
 	return serve(ctx, httpLn, httpsLn, routes, gracePeriod)
 }
