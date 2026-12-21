@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -208,6 +207,11 @@ func sliceToSet(items []string) map[string]struct{} {
 // If TerminateTLS==true, we locally terminate TLS and reverse-proxy HTTP.
 // If TerminateTLS==false, we do a raw TCP tunnel to the origin server/port.
 func (b *Backend) Handle(conn net.Conn, sni string) error {
+	return b.HandleContext(context.Background(), conn, sni)
+}
+
+// HandleContext is Handle with cancellation for forced shutdown.
+func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) error {
 	zap.L().Debug("Entering Backend.Handle",
 		zap.String("remoteAddr", conn.RemoteAddr().String()),
 		zap.String("sni", sni),
@@ -216,54 +220,18 @@ func (b *Backend) Handle(conn net.Conn, sni string) error {
 
 	if b.TerminateTLS {
 		zap.L().Debug("TerminateTLS => will terminate TLS locally and proxy via HTTP")
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		defer stop()
 		err := b.terminateTLSAndProxyHTTP(conn)
 		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
 		return err
 	} else {
 		zap.L().Debug("TerminateTLS=false => tunnel raw TCP directly to origin")
 		dest := net.JoinHostPort(b.OriginServer, b.OriginPort)
-		err := tunnelTCP(conn, dest)
+		err := tunnelTCPContext(ctx, conn, dest)
 		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
 		return err
 	}
-}
-
-// ----------------------------------------------------------------------------
-// TUNNEL MODE (no TLS termination)
-// ----------------------------------------------------------------------------
-
-func tunnelTCP(client net.Conn, backendAddr string) error {
-	zap.L().Debug("Entering tunnelTCP",
-		zap.String("clientAddr", client.RemoteAddr().String()),
-		zap.String("backendAddr", backendAddr),
-	)
-	defer func() {
-		zap.L().Debug("Closing client connection in tunnelTCP", zap.String("clientAddr", client.RemoteAddr().String()))
-		client.Close()
-	}()
-
-	server, err := net.Dial("tcp", backendAddr)
-	if err != nil {
-		zap.L().Error("tunnelTCP: failed to dial backend", zap.String("backendAddr", backendAddr), zap.Error(err))
-		return err
-	}
-	defer func() {
-		zap.L().Debug("Closing server connection in tunnelTCP", zap.String("serverAddr", server.RemoteAddr().String()))
-		server.Close()
-	}()
-
-	zap.L().Debug("tunnelTCP: copying data between client and server.")
-	go func() {
-		if _, copyErr := io.Copy(server, client); copyErr != nil {
-			zap.L().Error("tunnelTCP: error copying from client to server", zap.Error(copyErr))
-		}
-	}()
-	if _, copyErr := io.Copy(client, server); copyErr != nil {
-		zap.L().Error("tunnelTCP: error copying from server to client", zap.Error(copyErr))
-	}
-
-	zap.L().Debug("Exiting tunnelTCP")
-	return nil
 }
 
 // ----------------------------------------------------------------------------
