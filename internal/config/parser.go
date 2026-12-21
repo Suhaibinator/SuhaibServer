@@ -104,6 +104,7 @@ type BackendConfig struct {
 	MTLSEnabled  bool        `yaml:"MtlsEnabled" json:"MtlsEnabled"`
 	MTLSPolicy   *MTLSPolicy `yaml:"MtlsPolicy"  json:"MtlsPolicy"`
 	TerminateTLS bool        `yaml:"TerminateTLS" json:"TerminateTLS"`
+	TCPSplice    bool        `yaml:"TCPSplice" json:"TCPSplice"`
 
 	// Note that we now allow just a filename, which we’ll resolve after parsing.
 	TLSCertFile string `yaml:"TlsCertFile"  json:"TlsCertFile"`

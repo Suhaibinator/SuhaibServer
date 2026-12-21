@@ -17,6 +17,7 @@ import (
 type Backend struct {
 	metrics        *Metrics
 	TerminateTLS   bool
+	TCPSplice      bool
 	AdvertiseHTTP3 bool
 	UseMTLS        func(*url.URL) bool
 
@@ -68,6 +69,7 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	}
 	b := &Backend{
 		TerminateTLS: bcfg.TerminateTLS,
+		TCPSplice:    bcfg.TCPSplice,
 		UseMTLS:      useMTLS,
 		TLSCertFile:  bcfg.TLSCertFile,
 		TLSKeyFile:   bcfg.TLSKeyFile,

@@ -33,9 +33,14 @@ func (pc *PeekedConn) Read(b []byte) (int, error) {
 	return n, nil
 }
 
+// WithSplice enables native io.Copy methods for tunnels that opt in.
+func (pc *PeekedConn) WithSplice() net.Conn { return spliceConn{pc} }
+
+type spliceConn struct{ *PeekedConn }
+
 // WriteTo replays the unread prefix once, then exposes both sockets to
 // io.Copy so it can use native TCP forwarding (e.g. splice on Linux).
-func (pc *PeekedConn) WriteTo(w io.Writer) (int64, error) {
+func (pc spliceConn) WriteTo(w io.Writer) (int64, error) {
 	n, err := bytes.NewReader(pc.peeked).WriteTo(w)
 	pc.consume(int(n))
 	if err != nil {
@@ -47,7 +52,7 @@ func (pc *PeekedConn) WriteTo(w io.Writer) (int64, error) {
 
 // ReadFrom forwards traffic in the opposite direction directly to the
 // underlying socket. The peeked prefix belongs only to the read side.
-func (pc *PeekedConn) ReadFrom(r io.Reader) (int64, error) {
+func (pc spliceConn) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(pc.Conn, r)
 }
 

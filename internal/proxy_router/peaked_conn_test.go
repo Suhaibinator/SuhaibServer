@@ -52,6 +52,7 @@ func TestPeekedConn(t *testing.T) {
 		require.NoError(t, err)
 		// We only had " data" left in the peeked buffer
 		require.Equal(t, " data", string(buf2[:n2]))
+		require.Nil(t, pc.peeked)
 	})
 
 	t.Run("read more than peeked, then read underlying", func(t *testing.T) {
@@ -430,7 +431,8 @@ func (c *copyConn) WriteTo(w io.Writer) (int64, error) {
 
 func TestPeekedConnDelegatesCopy(t *testing.T) {
 	underlying := &copyConn{mockedConn2: &mockedConn2{new(bytes.Buffer)}}
-	pc := NewPeekedConn(underlying, []byte("hello"))
+	replay := NewPeekedConn(underlying, []byte("hello"))
+	pc := replay.WithSplice()
 	prefix := make([]byte, 2)
 	_, err := io.ReadFull(pc, prefix)
 	require.NoError(t, err)
@@ -452,7 +454,7 @@ func TestPeekedConnDelegatesCopy(t *testing.T) {
 	require.Equal(t, int64(9), n)
 	require.True(t, underlying.wroteTo)
 	require.Equal(t, "llo world", dst.String())
-	require.Nil(t, pc.peeked)
+	require.Nil(t, replay.peeked)
 }
 
 type partialPrefixWriter struct{ err error }
@@ -461,7 +463,7 @@ func (w partialPrefixWriter) Write(p []byte) (int, error) { return 2, w.err }
 
 func TestPeekedConnCopyResumesAfterPartialWrite(t *testing.T) {
 	for _, writeErr := range []error{nil, io.ErrClosedPipe} {
-		pc := NewPeekedConn(&mockedConn2{bytes.NewBufferString(" world")}, []byte("hello"))
+		pc := NewPeekedConn(&mockedConn2{bytes.NewBufferString(" world")}, []byte("hello")).WithSplice()
 		n, err := io.Copy(partialPrefixWriter{writeErr}, pc)
 		wantErr := writeErr
 		if wantErr == nil {

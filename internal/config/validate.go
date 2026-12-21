@@ -161,6 +161,9 @@ func validateBackend(b BackendConfig) error {
 		}
 		return nil
 	}
+	if b.TCPSplice {
+		return fmt.Errorf("TCPSplice requires TerminateTLS: false")
+	}
 	if b.ACME == nil && (b.TLSCertFile == "" || b.TLSKeyFile == "") {
 		return fmt.Errorf("TlsCertFile and TlsKeyFile are required for TerminateTLS")
 	}

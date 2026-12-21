@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/internal/proxy_router"
 	"github.com/stretchr/testify/require"
 )
@@ -133,14 +134,39 @@ func TestProxyStalledSniff(t *testing.T) {
 	}
 }
 
+func TestTCPSpliceOptIn(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		b, err := NewBackendFromConfig(config.BackendConfig{
+			OriginServer: "localhost", OriginPort: "443", TCPSplice: enabled,
+		}, config.BackendHookPlan{})
+		require.NoError(t, err)
+		client, inbound := net.Pipe()
+		conn := b.replayConn(inbound, nil)
+		_, writerTo := conn.(io.WriterTo)
+		_, readerFrom := conn.(io.ReaderFrom)
+		require.Equal(t, enabled, writerTo)
+		require.Equal(t, enabled, readerFrom)
+		client.Close()
+		conn.Close()
+	}
+}
+
 func TestRelayTCPHalfClose(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("splice=%t", enabled), func(t *testing.T) {
+			testRelayTCPHalfClose(t, &Backend{TCPSplice: enabled})
+		})
+	}
+}
+
+func testRelayTCPHalfClose(t *testing.T, backend *Backend) {
 	for _, first := range []string{"client", "origin"} {
 		t.Run(first, func(t *testing.T) {
 			client, inbound := tunnelPair(t)
 			origin, outbound := tunnelPair(t)
 			done := make(chan error, 1)
 			go func() {
-				done <- relayTCP(t.Context(), proxy_router.NewPeekedConn(inbound, []byte("prefix")), outbound)
+				done <- relayTCP(t.Context(), backend.replayConn(inbound, []byte("prefix")), outbound)
 			}()
 
 			sendAndFinish := func(src, dst *net.TCPConn, message string) {
@@ -229,7 +255,7 @@ func TestRelayTCPCancellationAfterReplay(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- relayTCP(ctx, proxy_router.NewPeekedConn(inbound, []byte("hello ")), outbound)
+		done <- relayTCP(ctx, proxy_router.NewPeekedConn(inbound, []byte("hello ")).WithSplice(), outbound)
 	}()
 	_, err := client.Write([]byte("world"))
 	require.NoError(t, err)

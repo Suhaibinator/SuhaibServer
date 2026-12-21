@@ -25,13 +25,21 @@ func TestLoadConfigStrict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
+		if cfg.Backends[0].TCPSplice || cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
 			cfg.MaxIdleConns != 256 || cfg.MaxIdleConnsPerHost != 128 ||
 			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 4096 || cfg.SniSniffer.Timeout.Duration != 5*time.Second {
 			t.Fatalf("unexpected settings: %+v", cfg)
 		}
 	}
+	cfg, err := loadFixture(t, yaml+"    TCPSplice: true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Backends[0].TCPSplice {
+		t.Fatal("TCPSplice was ignored")
+	}
 	for _, tc := range []struct{ data, want string }{
+		{yaml + "    TCPSplice: true\n    TerminateTLS: true", "TCPSplice"},
 		{yaml + "    TlsKey: key.pem", "TlsKey"},
 		{yaml + "    Hostname: other.com", "Hostname"},
 		{yaml + "---\n" + yaml, "one configuration document"},

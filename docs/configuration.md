@@ -47,6 +47,27 @@ configuration. A reload starts a new pool. Existing sessions continue on the
 old one until they drain, when its idle connections are closed. Account for
 both pools when sizing file descriptor limits.
 
+## TCP pass-through
+
+By default, tunnels use buffered copying. For backends carrying large
+transfers, try enabling Linux TCP splice to reduce CPU spent copying data
+between sockets. Small requests can cost more CPU with splice enabled.
+Measure your workload before switching.
+
+```yaml
+Backends:
+  - Hostname: files.example.com
+    TerminateTLS: false
+    TCPSplice: true
+    OriginServer: files.internal
+    OriginPort: "443"
+```
+
+`TCPSplice: true` requires `TerminateTLS: false`. On Linux, budget four extra
+file descriptors per active tunnel for two pipes. Go may retain idle pipes
+for reuse after connections close. On other operating systems, Go falls
+back to ordinary copying.
+
 ## Migrating existing files
 
 Configuration field names are case-sensitive. Unknown or duplicate keys that
