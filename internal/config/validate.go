@@ -115,7 +115,7 @@ func validateOrigin(b BackendConfig) error {
 }
 
 func validateBackend(b BackendConfig) error {
-	if err := validateOrigin(b); err != nil {
+	if err := b.ValidateOrigins(); err != nil {
 		return err
 	}
 	if !b.TerminateTLS {
