@@ -59,6 +59,7 @@ func (s *directH1Scratch) release() {
 // connection is active (zero allocations per request) and automatically
 // returned to directH1ScratchPool if the connection sits idle.
 type directH1Conn struct {
+	cancelDial   context.CancelFunc
 	tlsConn      *tls.Conn
 	rbuf         []byte
 	originReqBuf []byte
@@ -88,6 +89,7 @@ type directH1Conn struct {
 
 func (h *directH1Conn) forceClose() {
 	h.canceled.Store(true)
+	h.cancelDial()
 	_ = h.tlsConn.Close()
 	if oc := h.activeOrigin.Swap(nil); oc != nil {
 		_ = oc.Close()
@@ -311,7 +313,9 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 
 	tlsConn := tls.Server(conn, tlsCfg)
-	h := &directH1Conn{tlsConn: tlsConn}
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+	h := &directH1Conn{tlsConn: tlsConn, cancelDial: cancelDial}
 
 	b.directMu.Lock()
 	if b.draining.Load() {
@@ -360,6 +364,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	state := tlsConn.ConnectionState()
 	if state.NegotiatedProtocol == "h2" {
 		unregister()
+		cancelDial()
 		return b.handoffToPlainHTTP(ctx, tlsConn, state, nil)
 	}
 
@@ -369,6 +374,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 	if remoteIP == "" {
 		unregister()
+		cancelDial()
 		return b.handoffToPlainHTTP(ctx, tlsConn, state, nil)
 	}
 
@@ -377,7 +383,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	h.scratch.Store(sc)
 
 	stop := context.AfterFunc(ctx, h.forceClose)
-	handoff := h.serveLoop(b, ctx, remoteIP)
+	handoff := h.serveLoop(b, dialCtx, remoteIP)
 	stop()
 	if h.probeActive.Load() {
 		_, _ = h.stopClientProbe()
@@ -390,6 +396,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	clear(h.rbuf)
 
 	if handoff != nil && !b.draining.Load() && ctx.Err() == nil {
+		cancelDial()
 		return b.handoffToPlainHTTP(ctx, tlsConn, state, handoff)
 	}
 	_ = tlsConn.Close()

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -642,87 +643,89 @@ func TestDirectH1IdleConnectionMemoryReport(t *testing.T) {
 	const numConns = 1000
 
 	measure := func(name string, directMaxIdle int) uint64 {
-		b, addr, roots := startTLSBackendMode(t, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Length", "2")
-			_, _ = io.WriteString(w, "ok")
-		}, directMaxIdle, false)
+		var delta uint64
+		t.Run(name, func(t *testing.T) {
+			b, addr, roots := startTLSBackendMode(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "2")
+				_, _ = io.WriteString(w, "ok")
+			}, directMaxIdle, false)
 
-		runtime.GC()
-		runtime.GC()
-		var before runtime.MemStats
-		runtime.ReadMemStats(&before)
+			runtime.GC()
+			runtime.GC()
+			var before runtime.MemStats
+			runtime.ReadMemStats(&before)
 
-		conns := make([]*tls.Conn, numConns)
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, 64)
-		for i := range numConns {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(idx int) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				cfg := &tls.Config{
-					RootCAs:    roots,
-					ServerName: "one.test",
-					NextProtos: []string{"http/1.1"},
-				}
-				c, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, cfg)
-				if err != nil {
-					t.Errorf("dial %d: %v", idx, err)
-					return
-				}
-				_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n")
-				if err != nil {
-					t.Errorf("write %d: %v", idx, err)
-					_ = c.Close()
-					return
-				}
-				rd := bufio.NewReader(c)
-				resp, err := http.ReadResponse(rd, nil)
-				if err != nil {
-					t.Errorf("read %d: %v", idx, err)
-					_ = c.Close()
-					return
-				}
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-				conns[idx] = c
-			}(i)
-		}
-		wg.Wait()
-		defer func() {
-			for _, c := range conns {
-				if c != nil {
-					_ = c.Close()
-				}
+			conns := make([]*tls.Conn, numConns)
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 32)
+			for i := range numConns {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(idx int) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					cfg := &tls.Config{
+						RootCAs:    roots,
+						ServerName: "one.test",
+						NextProtos: []string{"http/1.1"},
+					}
+					c, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, cfg)
+					if err != nil {
+						t.Errorf("dial %d: %v", idx, err)
+						return
+					}
+					_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n")
+					if err != nil {
+						t.Errorf("write %d: %v", idx, err)
+						_ = c.Close()
+						return
+					}
+					rd := bufio.NewReader(c)
+					resp, err := http.ReadResponse(rd, nil)
+					if err != nil {
+						t.Errorf("read %d: %v", idx, err)
+						_ = c.Close()
+						return
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					conns[idx] = c
+				}(i)
 			}
-		}()
-
-		if directMaxIdle > 0 {
-			// Wait for monitor to reclaim idle scratch buffers.
-			require.Eventually(t, func() bool {
-				b.directMu.Lock()
-				defer b.directMu.Unlock()
-				for h := range b.directConns {
-					if h.scratch.Load() != nil {
-						return false
+			wg.Wait()
+			defer func() {
+				for _, c := range conns {
+					if c != nil {
+						_ = c.Close()
 					}
 				}
-				return len(b.directConns) == numConns
-			}, 3*time.Second, 25*time.Millisecond)
-		}
-		// Two GCs drain sync.Pool and settle HeapAlloc.
-		runtime.GC()
-		runtime.GC()
-		var after runtime.MemStats
-		runtime.ReadMemStats(&after)
+			}()
 
-		var delta uint64
-		if after.HeapAlloc > before.HeapAlloc {
-			delta = after.HeapAlloc - before.HeapAlloc
-		}
-		t.Logf("%s (%d idle TLS conns, client+server in-process): total HeapAlloc delta = %.2f MiB (%.2f KiB/pair)",
-			name, numConns, float64(delta)/(1024*1024), float64(delta)/float64(numConns)/1024)
+			if directMaxIdle > 0 {
+				// Wait for monitor to reclaim idle scratch buffers.
+				require.Eventually(t, func() bool {
+					b.directMu.Lock()
+					defer b.directMu.Unlock()
+					for h := range b.directConns {
+						if h.scratch.Load() != nil {
+							return false
+						}
+					}
+					return len(b.directConns) == numConns
+				}, 3*time.Second, 25*time.Millisecond)
+			}
+			// Two GCs drain sync.Pool and settle HeapAlloc.
+			runtime.GC()
+			runtime.GC()
+			var after runtime.MemStats
+			runtime.ReadMemStats(&after)
+
+			if after.HeapAlloc > before.HeapAlloc {
+				delta = after.HeapAlloc - before.HeapAlloc
+			}
+			t.Logf("%s (%d idle TLS conns, client+server in-process): total HeapAlloc delta = %.2f MiB (%.2f KiB/pair)",
+				name, numConns, float64(delta)/(1024*1024), float64(delta)/float64(numConns)/1024)
+		})
 		return delta
 	}
 
@@ -732,4 +735,114 @@ func TestDirectH1IdleConnectionMemoryReport(t *testing.T) {
 		float64(dirDelta)/float64(numConns)/1024,
 		float64(stdDelta)/float64(numConns)/1024,
 		(float64(dirDelta)-float64(stdDelta))/float64(numConns)/1024)
+}
+
+// TestPR61PendingOriginDial verifies that canceling a direct H1 connection
+// (either via client disconnect or forced Backend.Shutdown) promptly cancels
+// an in-progress origin dial before any origin socket is established.
+func TestPR61PendingOriginDial(t *testing.T) {
+	if !supportsIdleCheck {
+		t.Skip("direct forwarding unavailable")
+	}
+	for _, scenario := range []string{"client_close", "backend_shutdown"} {
+		t.Run(scenario, func(t *testing.T) {
+			certPEM, keyPEM, err := generateSelfSignedCert()
+			require.NoError(t, err)
+			cert, err := tls.X509KeyPair(certPEM, keyPEM)
+			require.NoError(t, err)
+			roots := x509.NewCertPool()
+			require.True(t, roots.AppendCertsFromPEM(certPEM))
+
+			b := &Backend{
+				TerminateTLS:     true,
+				OriginScheme:     "http",
+				OriginServer:     "127.0.0.1",
+				OriginPort:       "80",
+				directMaxIdle:    8,
+				InboundTLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+			}
+			b.ReverseProxy, err = b.buildReverseProxy()
+			require.NoError(t, err)
+
+			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			b.SetOriginTransport(&http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				close(started)
+				select {
+				case <-ctx.Done():
+					close(canceled)
+					return nil, ctx.Err()
+				case <-release:
+					return nil, errors.New("test cleanup")
+				}
+			}})
+			require.NotNil(t, b.direct)
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer ln.Close()
+
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			handled := make(chan struct{})
+			go func() {
+				defer close(handled)
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_ = b.HandleContext(parent, conn, "one.test")
+			}()
+			defer func() {
+				close(release)
+				cancel()
+				ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+				defer stop()
+				_ = b.Shutdown(ctx)
+				b.CloseDirectConnections()
+			}()
+
+			cli, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", ln.Addr().String(), &tls.Config{
+				RootCAs:    roots,
+				ServerName: "one.test",
+				NextProtos: []string{"http/1.1"},
+			})
+			require.NoError(t, err)
+			defer cli.Close()
+
+			_, err = io.WriteString(cli, "GET / HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n")
+			require.NoError(t, err)
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("dial not reached")
+			}
+
+			if scenario == "client_close" {
+				require.NoError(t, cli.Close())
+			} else {
+				ctx, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer stop()
+				result := make(chan error, 1)
+				go func() { result <- b.Shutdown(ctx) }()
+				select {
+				case err := <-result:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				case <-time.After(time.Second):
+					t.Fatal("Shutdown still blocked after 1s with a 50ms deadline")
+				}
+			}
+
+			select {
+			case <-canceled:
+			case <-time.After(time.Second):
+				t.Fatal("dial context still live")
+			}
+			select {
+			case <-handled:
+			case <-time.After(time.Second):
+				t.Fatal("connection still active")
+			}
+		})
+	}
 }
