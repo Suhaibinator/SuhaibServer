@@ -9,6 +9,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"go.uber.org/zap"
@@ -34,14 +35,29 @@ type Backend struct {
 	InboundTLSConfig *tls.Config
 	ReverseProxy     *httputil.ReverseProxy
 
-	directMaxIdle int
-	direct        *directTransport
-	origins       *originRouter
-	acme          *acmeTransport
-	hookPlan      config.BackendHookPlan
+	directMaxIdle          int
+	direct                 *directTransport
+	defaultDirectorPtr     uintptr
+	defaultErrorHandlerPtr uintptr
+	origins                *originRouter
+	acme                   *acmeTransport
+	hookPlan               config.BackendHookPlan
 
-	startHTTP  sync.Once
-	httpServer *backendHTTPServer
+	startHTTP       sync.Once
+	httpServer      *backendHTTPServer
+	startPlainHTTP  sync.Once
+	plainHTTPServer *backendHTTPServer
+	plainConnsMu    sync.Mutex
+	plainConns      map[*tls.Conn]*plainConnTrack
+
+	directTLSOnce sync.Once
+	directTLS     *tls.Config
+	directTLSErr  error
+	draining      atomic.Bool
+	directMu      sync.Mutex
+	directConns   map[*directH1Conn]struct{}
+	directMonStop chan struct{}
+	directWG      sync.WaitGroup
 }
 
 func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan) (*Backend, error) {

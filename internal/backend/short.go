@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 )
@@ -25,11 +26,21 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 		r.Header == nil || ip == "" || r.Context().Done() == nil || httptrace.ContextClientTrace(r.Context()) != nil {
 		return false
 	}
-	// Leave implicit gzip negotiation and forwarded chains to net/http.
-	if r.Method == http.MethodGet && r.Header.Get("Accept-Encoding") == "" && !dt.base.DisableCompression {
-		return false
+	// Check implicit gzip negotiation, prior forwarding chains, and hop-by-hop
+	// headers in one pass over r.Header.
+	hasAcceptEncoding := false
+	for name, values := range r.Header {
+		switch name {
+		case "X-Forwarded-For", "Connection", "Proxy-Connection", "Keep-Alive",
+			"Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
+			return false
+		case "Accept-Encoding":
+			if len(values) > 0 && values[0] != "" {
+				hasAcceptEncoding = true
+			}
+		}
 	}
-	if _, prior := r.Header["X-Forwarded-For"]; prior || hopHeaders(r.Header) {
+	if r.Method == http.MethodGet && !hasAcceptEncoding && !dt.base.DisableCompression {
 		return false
 	}
 
@@ -38,25 +49,18 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 	s := directRequests.Get().(*directRequest)
 	defer s.release()
 	s.w = w
-	out := &s.request
-	*out = *r
-	out.Header = s.header
-	maps.Copy(out.Header, r.Header) // Request.Write only reads the value slices.
-	s.target = *r.URL
-	s.values = [4]string{ip, "https", ip, ""}
-	out.Body, out.Close = nil, false
-	out.URL = &s.target
-	out.Header["X-Original-Remote-Ip"] = s.values[:1:1]
-	out.Header["X-Forwarded-Proto"] = s.values[1:2:2]
-	p.Director(out)
-	out.Header["X-Forwarded-For"] = s.values[2:3:3]
-	if _, present := out.Header["User-Agent"]; !present {
-		out.Header["User-Agent"] = s.values[3:]
-	}
 
-	resp, err := dt.send(out, s.informational)
-	if err != nil {
-		p.ErrorHandler(w, out, err)
+	defaultDirector := b.defaultDirectorPtr != 0 && reflect.ValueOf(p.Director).Pointer() == b.defaultDirectorPtr
+	handled, resp, err, wroteHeaders := dt.forwardBodyless(s, r, ip, defaultDirector, p.Director)
+	if handled {
+		if err != nil {
+			if !wroteHeaders {
+				out := s.prepareOutRequest(r, ip, p.Director)
+				p.ErrorHandler(w, out, err)
+				return true
+			}
+			s.abortCopy(r, err)
+		}
 		return true
 	}
 
@@ -74,17 +78,41 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 
 	defer resp.Body.Close()
 	if err := s.writeResponse(resp); err != nil {
-		// Match ReverseProxy: log origin read errors and abort partial
-		// responses only when net/http will recover ErrAbortHandler.
-		if !s.writeFailed && err != context.Canceled {
-			log.Printf("httputil: ReverseProxy read error during body copy: %v", err)
-		}
-		if r.Context().Value(http.ServerContextKey) != nil {
-			panic(http.ErrAbortHandler)
-		}
-		log.Printf("proxy response copy failed outside net/http: %v", err)
+		s.abortCopy(r, err)
 	}
 	return true
+}
+
+func (s *directRequest) prepareOutRequest(r *http.Request, ip string, director func(*http.Request)) *http.Request {
+	out := &s.request
+	*out = *r
+	out.Header = s.header
+	clear(out.Header)
+	maps.Copy(out.Header, r.Header) // Request.Write only reads the value slices.
+	s.target = *r.URL
+	s.values = [4]string{ip, "https", ip, ""}
+	out.Body, out.Close = nil, false
+	out.URL = &s.target
+	out.Header["X-Original-Remote-Ip"] = s.values[:1:1]
+	out.Header["X-Forwarded-Proto"] = s.values[1:2:2]
+	director(out)
+	out.Header["X-Forwarded-For"] = s.values[2:3:3]
+	if _, present := out.Header["User-Agent"]; !present {
+		out.Header["User-Agent"] = s.values[3:]
+	}
+	return out
+}
+
+func (s *directRequest) abortCopy(r *http.Request, err error) {
+	// Match ReverseProxy: log origin read errors and abort partial
+	// responses only when net/http will recover ErrAbortHandler.
+	if !s.writeFailed && err != context.Canceled {
+		log.Printf("httputil: ReverseProxy read error during body copy: %v", err)
+	}
+	if r.Context().Value(http.ServerContextKey) != nil {
+		panic(http.ErrAbortHandler)
+	}
+	log.Printf("proxy response copy failed outside net/http: %v", err)
 }
 
 func (s *directRequest) writeResponse(resp *http.Response) error {
@@ -149,6 +177,9 @@ type directRequest struct {
 	header      http.Header
 	target      url.URL
 	values      [4]string
+	fwdVals     [3]string
+	kvs         []headerKV
+	respFields  []rawHeaderField
 	w           http.ResponseWriter
 	writeFailed bool
 }
@@ -176,14 +207,25 @@ func (s *directRequest) Write(p []byte) (int, error) {
 // The borrowed header slices are read-only until send returns. Always drop
 // request and connection references, and avoid retaining oversized maps.
 var directRequests = sync.Pool{New: func() any {
-	return &directRequest{header: make(http.Header)}
+	return &directRequest{
+		header:     make(http.Header),
+		kvs:        make([]headerKV, 0, 32),
+		respFields: make([]rawHeaderField, 0, 32),
+	}
 }}
 
 func (d *directRequest) release() {
 	if len(d.header) > 32 {
 		return
 	}
-	clear(d.header)
-	*d = directRequest{header: d.header}
+	if len(d.header) > 0 {
+		clear(d.header)
+	}
+	clear(d.kvs[:cap(d.kvs)])
+	clear(d.respFields[:cap(d.respFields)])
+	header := d.header
+	kvs := d.kvs[:0]
+	respFields := d.respFields[:0]
+	*d = directRequest{header: header, kvs: kvs, respFields: respFields}
 	directRequests.Put(d)
 }
