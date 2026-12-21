@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "codex/**" ]
 
 jobs:
   build:
@@ -33,8 +33,24 @@ jobs:
         with:
           go-version: '1.26.5'
 
-      - name: Test
-        run: go test -v ./...
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detection
+        run: go test -race ./...
+
+      - name: Validate example configuration
+        run: |
+          fixtures=$(mktemp -d)
+          trap 'rm -rf "$fixtures"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj /CN=example.com -addext subjectAltName=DNS:example.com \
+            -keyout "$fixtures/example.com.key" -out "$fixtures/example.com.crt"
+          cp "$fixtures/example.com.crt" "$fixtures/ca.crt"
+          cp config.example.yaml "$fixtures/config.yaml"
+          printf '\nCertsPath: "%s"\n' "$fixtures" >> "$fixtures/config.yaml"
+          go run ./cmd --validate "$fixtures/config.yaml"
+          docker compose config --quiet
 
   publish:
     runs-on: ubuntu-latest
