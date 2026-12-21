@@ -3,9 +3,11 @@ package backend
 import (
 	"context"
 	"net"
-	"sync"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/internal/proxy_router"
 	"go.uber.org/zap"
 )
@@ -13,15 +15,22 @@ import (
 // Proxy wraps a sniffer, a map of backends, and an optional default backend.
 type Proxy struct {
 	sniffer    proxy_router.SniSniffer
-	mu         sync.RWMutex
 	backends   map[string]*Backend
 	defaultBck *Backend // optional fallback
 }
 
+// NewProxy builds an immutable lookup table from validated backend names.
 func NewProxy(sniffer proxy_router.SniSniffer, backends map[string]*Backend, defaultBackend *Backend) *Proxy {
+	routes := make(map[string]*Backend, len(backends))
+	for pattern, backend := range backends {
+		name, err := config.NormalizeBackendHostname(pattern)
+		if err == nil {
+			routes[name] = backend
+		}
+	}
 	return &Proxy{
 		sniffer:    sniffer,
-		backends:   backends,
+		backends:   routes,
 		defaultBck: defaultBackend,
 	}
 }
@@ -58,12 +67,8 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 	pconn := proxy_router.NewPeekedConn(conn, peekedData)
 
 	// Look up the matching backend
-	p.mu.RLock()
-	chosenBackend, ok := p.backends[sni]
-	p.mu.RUnlock()
-
-	// If no match, maybe fallback
-	if !ok {
+	chosenBackend := p.lookupBackend(sni)
+	if chosenBackend == nil {
 		if p.defaultBck != nil {
 			chosenBackend = p.defaultBck
 			zap.S().Infof("No direct match for SNI=%q, using default backend", sni)
@@ -90,8 +95,29 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 	}
 }
 
+// GetBackend resolves an HTTP host, which may include an explicit port.
 func (p *Proxy) GetBackend(host string) *Backend {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.backends[host]
+	name, port, hasPort := strings.Cut(host, ":")
+	if hasPort {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return nil
+		}
+	}
+	return p.lookupBackend(name)
+}
+
+// lookupBackend matches SNI and HTTP using the same DNS rules. Only the
+// leftmost label can be replaced, so there is at most one wildcard candidate.
+func (p *Proxy) lookupBackend(host string) *Backend {
+	name, ok := config.NormalizeHostname(host)
+	if !ok {
+		return nil
+	}
+	if exact := p.backends[name]; exact != nil {
+		return exact
+	}
+	if _, suffix, found := strings.Cut(name, "."); found {
+		return p.backends["*."+suffix]
+	}
+	return nil
 }
