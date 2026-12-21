@@ -39,6 +39,8 @@
 
 ---
 
+See [automatic certificates with ACME](docs/acme.md) for opt-in issuance and renewal on exact hostnames.
+
 ## Getting Started
 
 ### Configure the proxy

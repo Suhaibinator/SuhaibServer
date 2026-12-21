@@ -10,6 +10,8 @@ The server rereads the original configuration path and rebuilds routing, hook bi
 
 New TLS connections use the new routes and certificates. Established tunnels and TLS sessions, including further requests on an HTTP keep-alive connection, continue with their original configuration until they close. HTTP redirect lookups use the latest routes. Restart the process to change `HttpPort`, `HttpsPort`, `MetricsAddr`, or `LogLevel`, or to apply a change immediately to all sessions. A reload that changes any restart-only setting rejects the entire update.
 
+[ACME](acme.md) renewals run automatically. Restart to add or remove an ACME hostname or change its ACME settings. Reloads with unchanged ACME settings share the same certificate manager.
+
 ## Embedding
 
 Use `server.RunWithReload(ctx, path, notifications)` with a caller-owned `<-chan os.Signal`. Each notification triggers a reload. Closing the channel stops reloads, and cancelling the context shuts down the server. The library does not register process signal handlers. `Run` and `RunWithConfigFile` retain their startup-only behavior.

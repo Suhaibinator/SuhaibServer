@@ -95,6 +95,9 @@ func checkRestartRequired(old, candidate *Config) error {
 	if old.MetricsAddr != candidate.MetricsAddr {
 		return errors.New("changing MetricsAddr requires a restart")
 	}
+	if err := checkACMEFields(old, candidate); err != nil {
+		return err
+	}
 	if old.HttpPort != candidate.HttpPort || old.HttpsPort != candidate.HttpsPort || old.LogLevel != candidate.LogLevel {
 		return errors.New("changing HttpPort, HttpsPort or LogLevel requires a restart")
 	}
@@ -123,6 +126,7 @@ func (r *reloadableRoutes) reload(initial *Config, path string) error {
 		return context.Canceled
 	}
 	next.SetMetrics(old.Metrics())
+	reuseACME(cfg, old, next)
 	r.current = next
 	r.refs[next] = 1
 	r.mu.Unlock()

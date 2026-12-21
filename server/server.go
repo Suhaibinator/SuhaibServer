@@ -101,6 +101,11 @@ func runWithReload(ctx context.Context, cfg *Config, listen func(network, addres
 		return err
 	}
 	defer stopMetrics()
+	for _, b := range cfg.Backends {
+		if b.ACME != nil {
+			defer backends[b.Hostname].StopACME()
+		}
+	}
 	routes := newStaticRoutes(cfg, backends)
 	routes.SetMetrics(metrics)
 	if reload != nil {

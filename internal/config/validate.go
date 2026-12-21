@@ -134,6 +134,9 @@ func validateOrigin(b BackendConfig) error {
 }
 
 func validateBackend(b BackendConfig) error {
+	if err := b.ValidateACME(); err != nil {
+		return err
+	}
 	if err := b.ValidateOrigins(); err != nil {
 		return err
 	}
@@ -146,7 +149,7 @@ func validateBackend(b BackendConfig) error {
 		}
 		return nil
 	}
-	if b.TLSCertFile == "" || b.TLSKeyFile == "" {
+	if b.ACME == nil && (b.TLSCertFile == "" || b.TLSKeyFile == "") {
 		return fmt.Errorf("TlsCertFile and TlsKeyFile are required for TerminateTLS")
 	}
 	if b.MTLSEnabled && b.RootCAFile == "" {
