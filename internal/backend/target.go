@@ -41,6 +41,7 @@ type Backend struct {
 	ReverseProxy     *httputil.ReverseProxy
 
 	origins  *originRouter
+	acme     *acmeTransport
 	hookPlan config.BackendHookPlan
 
 	startHTTP  sync.Once
@@ -49,6 +50,9 @@ type Backend struct {
 
 func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan) (*Backend, error) {
 	zap.L().Debug("Entering NewBackendFromConfig", zap.Any("backendConfig", bcfg))
+	if err := bcfg.ValidateACME(); err != nil {
+		return nil, err
+	}
 
 	// Build the UseMTLS function according to MTLSEnabled and MTLSPolicy.
 	zap.L().Debug("Calling buildMTLSLogic...")
@@ -96,7 +100,15 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 		zap.L().Debug("TerminateTLS is true; building inbound TLS config",
 			zap.Bool("mTLS", bcfg.MTLSEnabled),
 		)
-		tlsCfg, err := b.buildInboundTLSConfig(bcfg.MTLSEnabled)
+		var tlsCfg *tls.Config
+		var err error
+		if bcfg.ACME != nil {
+			b.acme = &acmeTransport{}
+			tlsCfg = newACMEManager(bcfg, b.acme).TLSConfig()
+			err = b.configureClientAuth(tlsCfg, bcfg.MTLSEnabled)
+		} else {
+			tlsCfg, err = b.buildInboundTLSConfig(bcfg.MTLSEnabled)
+		}
 		if err != nil {
 			zap.L().Error("buildInboundTLSConfig failed", zap.Error(err))
 			return nil, fmt.Errorf("buildInboundTLSConfig error: %w", err)
@@ -333,6 +345,10 @@ func (b *Backend) buildInboundTLSConfig(mtlsEnabled bool) (*tls.Config, error) {
 	}
 	zap.L().Debug("Created base tls.Config with loaded certificate.")
 
+	return tlsCfg, b.configureClientAuth(tlsCfg, mtlsEnabled)
+}
+
+func (b *Backend) configureClientAuth(tlsCfg *tls.Config, mtlsEnabled bool) error {
 	// If mTLS is enabled and we have a RootCAFile, load it and configure ClientAuth.
 	if mtlsEnabled && b.RootCAFile != "" {
 		zap.L().Debug("mTLS enabled and RootCAFile provided, loading CA",
@@ -344,7 +360,7 @@ func (b *Backend) buildInboundTLSConfig(mtlsEnabled bool) (*tls.Config, error) {
 				zap.String("rootCAFile", b.RootCAFile),
 				zap.Error(err),
 			)
-			return nil, fmt.Errorf("could not load root CA file: %w", err)
+			return fmt.Errorf("could not load root CA file: %w", err)
 		}
 
 		tlsCfg.ClientCAs = pool
@@ -355,7 +371,7 @@ func (b *Backend) buildInboundTLSConfig(mtlsEnabled bool) (*tls.Config, error) {
 	}
 
 	zap.L().Debug("Exiting buildInboundTLSConfig with success.")
-	return tlsCfg, nil
+	return nil
 }
 
 // buildReverseProxy constructs an httputil.ReverseProxy for the origin server.

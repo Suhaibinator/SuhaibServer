@@ -90,7 +90,8 @@ type MTLSPolicy struct {
 
 // BackendConfig defines one SNI route and its origin.
 type BackendConfig struct {
-	Hostname string `yaml:"Hostname" json:"Hostname"`
+	Hostname string      `yaml:"Hostname" json:"Hostname"`
+	ACME     *ACMEConfig `yaml:"ACME" json:"ACME"`
 
 	// If false, no mTLS is used at all (TLS only).
 	// If true, we consult MTLSPolicy to decide if a given
