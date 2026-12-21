@@ -236,28 +236,17 @@ func TestBuildReverseProxy(t *testing.T) {
 	})
 }
 
-// Below is a very simple test for the Handle method in pass-through mode.
-// For TLS-termination tests, you'd need to set up a real or fake TLS dial
-// to fully exercise the http.Server / TLS handshake logic. That becomes
-// more of an integration test than a pure unit test.
 func TestBackendHandle_PassThrough(t *testing.T) {
-	_, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Create a backend that does NOT terminate TLS
-	b := &Backend{
-		TerminateTLS: false,
-		OriginScheme: "http",
-		OriginServer: "127.0.0.1",
-		OriginPort:   "9090", // We'll run a tiny server on 9090
-	}
-
-	// Start a TCP server that echoes data
-	l, err := net.Listen("tcp", "127.0.0.1:9090")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to listen: %v", err)
 	}
 	defer l.Close()
+	host, port, err := net.SplitHostPort(l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Backend{OriginServer: host, OriginPort: port}
 
 	go func() {
 		conn, err2 := l.Accept()
@@ -273,6 +262,9 @@ func TestBackendHandle_PassThrough(t *testing.T) {
 	clientConn, serverSide := net.Pipe()
 	defer clientConn.Close()
 	defer serverSide.Close()
+	if err := clientConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 
 	// We'll run b.Handle in a goroutine
 	go func() {
