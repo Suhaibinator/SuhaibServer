@@ -27,6 +27,7 @@ func TestRedirectHandler(t *testing.T) {
 		{"tcp.example.com:8080", "443", "tcp.example.com"},
 		{"tcp.example.com", "8443", "tcp.example.com:8443"},
 		{"unknown.example.com", "8443", ""},
+		{"example.com:65536", "443", ""},
 	} {
 		t.Run(tc.host, func(t *testing.T) {
 			const uri = "/a%2Fb?q=a+b&q=2"

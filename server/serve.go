@@ -58,7 +58,7 @@ func (r *staticRoutes) Shutdown(ctx context.Context) error {
 func redirectHandler(routes routing, httpsPort string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower((&url.URL{Host: r.Host}).Hostname())
-		if routes.GetBackend(host) == nil {
+		if routes.GetBackend(r.Host) == nil {
 			http.Error(w, "No such host", http.StatusNotFound)
 			return
 		}
