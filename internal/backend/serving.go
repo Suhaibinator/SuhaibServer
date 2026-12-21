@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 		s := &backendHTTPServer{
 			server: &http.Server{
 				Handler:           http.HandlerFunc(b.serveHTTP),
+				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
 			},
@@ -47,7 +49,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 	}
 
 	// Keep Handle synchronous for the caller that tracks active connections.
-	c := &trackedConn{Conn: conn, done: make(chan struct{})}
+	c := &trackedConn{Conn: conn, ctx: ctx, done: make(chan struct{})}
 	// HTTP upgrades can hijack the connection. Force-close it on the caller's
 	// hard deadline even after net/http has stopped tracking it.
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
@@ -82,8 +84,17 @@ func (b *Backend) Shutdown(ctx context.Context) error {
 	return err
 }
 
+// ServeTLS wraps each trackedConn in a *tls.Conn. Preserve the HTTP server
+// identity and propagate forced shutdown to the request and its origin. This
+// matters after hijacking, when net/http no longer cancels a stalled upgrade.
+func connectionContext(base context.Context, conn net.Conn) context.Context {
+	raw := conn.(*tls.Conn).NetConn().(*trackedConn)
+	return context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
+}
+
 type trackedConn struct {
 	net.Conn
+	ctx  context.Context
 	once sync.Once
 	done chan struct{}
 }

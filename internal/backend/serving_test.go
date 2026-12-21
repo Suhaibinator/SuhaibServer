@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -245,5 +246,105 @@ func TestSharedHTTPServer(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("HTTP/2 handler did not finish")
+	}
+}
+
+// Once the client has already half-closed, the only remaining copy is
+// waiting for the origin. Closing the client socket alone cannot unblock it.
+func TestForceCloseStalledUpgrade(t *testing.T) {
+	clientEOF := make(chan struct{})
+	release := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprint(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+		if _, err := rw.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Errorf("waiting for half-close: %v", err)
+			return
+		}
+		close(clientEOF)
+		<-release
+	}))
+	defer origin.Close()
+	defer close(release)
+	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	certPEM, keyPEM, err := generateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(certPEM)
+	b := &Backend{TerminateTLS: true, OriginServer: host, OriginPort: port, OriginScheme: "http", InboundTLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
+	b.ReverseProxy, err = b.buildReverseProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := make(chan context.Context, 1)
+	b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{
+		Name: "capture", Kind: hooks.OnRequestReceived,
+		Handler: hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
+			request <- rc.Req.Context()
+			return nil
+		}),
+	}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	defer b.Shutdown(ctx)
+	connections, force := context.WithCancel(t.Context())
+	defer force()
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	result := make(chan error, 1)
+	go func() { result <- b.HandleContext(connections, left, "one.test") }()
+	client := tls.Client(right, &tls.Config{RootCAs: roots, ServerName: "one.test"})
+	deadline, _ := ctx.Deadline()
+	_ = client.SetDeadline(deadline)
+	if _, err := fmt.Fprint(client, "GET / HTTP/1.1\r\nHost: one.test\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 101 {
+		t.Fatalf("upgrade failed: %s", resp.Status)
+	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-clientEOF:
+	case <-ctx.Done():
+		t.Fatal("origin did not see half-close")
+	}
+	reqCtx := <-request
+	force()
+	select {
+	case <-reqCtx.Done():
+	case <-ctx.Done():
+		t.Fatal("forced shutdown did not cancel upgraded request")
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("forced shutdown did not interrupt HandleContext")
 	}
 }
