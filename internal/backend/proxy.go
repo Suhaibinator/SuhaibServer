@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"net"
 	"sync"
 	"time"
@@ -26,10 +27,25 @@ func NewProxy(sniffer proxy_router.SniSniffer, backends map[string]*Backend, def
 }
 
 func (p *Proxy) HandleConnection(conn net.Conn) {
-	// e.g. 10s overall deadline for the handshake sniff
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	p.HandleConnectionContext(context.Background(), conn)
+}
 
+// HandleConnectionContext routes a connection. Cancel ctx to interrupt a stalled
+// handshake or force a connection to close after the shutdown grace period.
+func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		zap.L().Error("Setting handshake deadline", zap.Error(err))
+		conn.Close()
+		return
+	}
+
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	sni, peekedData, err := p.sniffer.SniffSNI(conn)
+	stop()
+	if ctx.Err() != nil {
+		conn.Close()
+		return
+	}
 	if err != nil {
 		zap.S().Errorf("Error sniffing SNI from %s: %v", conn.RemoteAddr(), err)
 		conn.Close()
@@ -58,8 +74,17 @@ func (p *Proxy) HandleConnection(conn net.Conn) {
 		}
 	}
 
-	// Use the chosen backend to handle the connection
-	if err := chosenBackend.Handle(pconn, sni); err != nil {
+	// A terminating backend still needs the handshake deadline. A tunnel
+	// must outlive both the read deadline from SniffSNI and the write deadline.
+	if !chosenBackend.TerminateTLS {
+		if err := pconn.SetDeadline(time.Time{}); err != nil {
+			zap.L().Error("Clearing handshake deadlines", zap.Error(err))
+			pconn.Close()
+			return
+		}
+	}
+
+	if err := chosenBackend.HandleContext(ctx, pconn, sni); err != nil {
 		zap.S().Errorf("Error handling backend for SNI=%q: %v", sni, err)
 		pconn.Close()
 	}
