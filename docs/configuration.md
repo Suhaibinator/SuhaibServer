@@ -24,6 +24,8 @@ CLI cannot resolve hook handlers from an embedding application.
 | `CertsPath` | `/etc/certs` | Relative paths start at the process working directory. |
 | `SniSniffer.MaxReadSize` | 4096 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Allow more space for real clients. |
 | `SniSniffer.Timeout` | `5s` | A Go duration such as `500ms`. |
+| `MaxIdleConns` | 256 | Total idle HTTP or HTTPS origin connections across all backends. |
+| `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
 | `LogLevel` | `info` | A zap log level. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
@@ -31,6 +33,19 @@ Setting either sniffer field to zero selects its default. Listener port
 `"0"` lets the OS choose an ephemeral port. Other listener ports must differ.
 An origin requires a host and port in the range 1–65535. Omit URL schemes,
 paths and ports from `OriginServer`.
+
+## Origin connection reuse
+
+`MaxIdleConns` and `MaxIdleConnsPerHost` are top-level settings. Zero selects
+the default and negative values are rejected. Higher limits can reduce
+reconnects between bursts of traffic at the cost of more open sockets. The
+limits apply to idle connections only. They do not cap active requests or
+affect raw TCP tunnels.
+
+All TLS-terminating backends and their HTTP health checks share one pool per
+configuration. A reload starts a new pool. Existing sessions continue on the
+old one until they drain, when its idle connections are closed. Account for
+both pools when sizing file descriptor limits.
 
 ## Migrating existing files
 
@@ -58,6 +73,11 @@ Applications can construct a `server.Config` and call `server.Validate(cfg)`
 or `server.Run(ctx, cfg)` directly. Validation and startup apply defaults to a
 copy. The file-based equivalents are `server.ValidateFile(path)` and
 `server.RunWithConfigFile(ctx, path)`.
+
+The server clones Go's default HTTP transport for each pool, preserving
+proxy and HTTP/2 settings. If your application replaces `http.DefaultTransport`
+with a different implementation of `http.RoundTripper`, it retains control
+of pooling and the two idle connection settings have no effect.
 
 The [standalone Go example](../server/testdata/embed/main.go) registers an
 audit hook, constructs a terminating backend and supports a validation-only
