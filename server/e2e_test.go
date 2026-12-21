@@ -62,12 +62,16 @@ func TestProxyEndToEnd(t *testing.T) {
 	client := testIdentity(t, dir, "client.test", x509.ExtKeyUsageClientAuth)
 
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/admin/offline" {
-			panic(http.ErrAbortHandler) // disconnect before sending headers
-		}
 		fmt.Fprint(w, "origin ", r.RequestURI)
 	}))
 	t.Cleanup(origin.Close)
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin/offline" {
+			panic(http.ErrAbortHandler) // disconnect before sending headers
+		}
+		fmt.Fprint(w, "admin pool ", r.RequestURI)
+	}))
+	t.Cleanup(admin.Close)
 	tlsOrigin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "tunnel ", r.TLS.ServerName)
 	}))
@@ -76,7 +80,7 @@ func TestProxyEndToEnd(t *testing.T) {
 	t.Cleanup(tlsOrigin.Close)
 
 	completed := registerTestHooks(t)
-	cfg := startTestProxy(t, dir, origin.Listener, tlsOrigin.Listener)
+	cfg := startTestProxy(t, dir, origin.Listener, admin.Listener, tlsOrigin.Listener)
 
 	// Preserve DNS names in SNI and Host while routing all traffic to loopback.
 	roots := x509.NewCertPool()
@@ -132,7 +136,11 @@ func TestProxyEndToEnd(t *testing.T) {
 			{"/admin", http.StatusOK},
 			{"/admin/offline", http.StatusBadGateway},
 		} {
-			proxyGet(t, signed, base+tc.path, tc.status)
+			body, reused := proxyGet(t, signed, base+tc.path, tc.status)
+			if tc.status == http.StatusOK {
+				require.True(t, reused)
+				require.Equal(t, "admin pool /admin", body)
+			}
 			select {
 			case rc := <-completed:
 				require.Equal(t, tc.path, rc.ReqCtx.Path)
@@ -174,7 +182,7 @@ func registerTestHooks(t *testing.T) <-chan hooks.ResponseCtx {
 	return completed
 }
 
-func startTestProxy(t *testing.T, dir string, origin, tunnel net.Listener) *config.Config {
+func startTestProxy(t *testing.T, dir string, origin, admin, tunnel net.Listener) *config.Config {
 	t.Helper()
 	// Keep both sockets bound while rendering the fixture so no other test can
 	// claim the ports between discovering their numbers and serving traffic.
@@ -195,6 +203,7 @@ func startTestProxy(t *testing.T, dir string, origin, tunnel net.Listener) *conf
 		"HTTP":   port(plain),
 		"HTTPS":  port(secure),
 		"Origin": port(origin),
+		"Admin":  port(admin),
 		"Tunnel": port(tunnel),
 	})
 	require.NoError(t, file.Close())

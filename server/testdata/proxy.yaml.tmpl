@@ -33,6 +33,11 @@ Backends:
     OriginScheme: http
     OriginServer: 127.0.0.1
     OriginPort: "{{.Origin}}"
+    Routes:
+      - PathPrefix: /admin
+        Origins:
+          - OriginServer: 127.0.0.1
+            OriginPort: "{{.Admin}}"
     Hooks:
       on_request_received: [identify]
       on_request_completed: [record]
