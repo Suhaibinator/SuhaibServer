@@ -30,7 +30,7 @@ func parseLogLevel(levelStr string) zapcore.Level {
 	return lvl
 }
 
-// RunWithConfigFile loads the YAML configuration from the provided path and starts
+// RunWithConfigFile loads the YAML or JSON configuration from the provided path and starts
 // SuhaibServer. The call blocks until the provided context is cancelled or an error occurs.
 func RunWithConfigFile(ctx context.Context, configFilePath string) error {
 	cfg, err := config.LoadConfig(configFilePath)
@@ -42,7 +42,12 @@ func RunWithConfigFile(ctx context.Context, configFilePath string) error {
 
 // Run builds SuhaibServer from the supplied configuration and serves traffic until the
 // context is cancelled or a fatal error occurs.
-func Run(ctx context.Context, cfg *config.Config) error {
+func Run(ctx context.Context, cfg *Config) error {
+	cfg, backends, err := prepareConfig(cfg)
+	if err != nil {
+		return err
+	}
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -64,27 +69,9 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		Timeout:     cfg.SniSniffer.Timeout.Duration,
 	}
 
-	hookPlans, err := cfg.ResolveBackendHooks()
-	if err != nil {
-		return err
-	}
-
-	backends := make(map[string]*backend.Backend)
-	for _, bcfg := range cfg.Backends {
-		plan := hookPlans[bcfg.Hostname]
-		be, err := backend.NewBackendFromConfig(bcfg, plan)
-		if err != nil {
-			return fmt.Errorf("failed to create backend for HostName=%s: %w", bcfg.Hostname, err)
-		}
-		backends[bcfg.Hostname] = be
-	}
-
 	myProxy := backend.NewProxy(sniffer, backends, nil)
 
 	httpPort := cfg.HttpPort
-	if httpPort == "" {
-		httpPort = "80"
-	}
 
 	redirectHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		backend := myProxy.GetBackend(r.Host)
@@ -123,9 +110,6 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	}()
 
 	httpsPort := cfg.HttpsPort
-	if httpsPort == "" {
-		httpsPort = "443"
-	}
 
 	ln, err := net.Listen("tcp", ":"+httpsPort)
 	if err != nil {
