@@ -1,0 +1,38 @@
+HttpPort: "{{.HTTP}}"
+HttpsPort: "{{.HTTPS}}"
+CertsPath: {{printf "%q" .Certs}}
+SniSniffer:
+  MaxReadSize: 16384
+  Timeout: 3s
+
+Hooks:
+  - name: identify
+    kind: on_request_received
+    match:
+      path_prefix: /admin
+  - name: record
+    kind: on_request_completed
+    match:
+      path_prefix: /admin
+Backends:
+  - Hostname: "*.example.test"
+    TerminateTLS: false
+    OriginScheme: https
+    OriginServer: 127.0.0.1
+    OriginPort: "{{.Tunnel}}"
+  - Hostname: api.example.test
+    TerminateTLS: true
+    TlsCertFile: api.example.test.crt
+    TlsKeyFile: api.example.test.key
+    MtlsEnabled: true
+    RootCAFile: client.test.crt
+    MtlsPolicy:
+      Default: false
+      Paths: [/admin]
+      Queries: [token]
+    OriginScheme: http
+    OriginServer: 127.0.0.1
+    OriginPort: "{{.Origin}}"
+    Hooks:
+      on_request_received: [identify]
+      on_request_completed: [record]
