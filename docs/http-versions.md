@@ -23,4 +23,4 @@ HTTP/0.9 lacks a version token, request headers and a response status line. The 
 
 ## Local verification
 
-Run `go test -race ./server -run '^TestHTTPVersions$' -v` for the TCP protocol matrix. The tests use temporary certificates and loopback origins. They check request bodies, hook metadata, upstream negotiation, status forwarding, mTLS decisions and connection reuse.
+Run `go test -race ./server -run '^TestHTTPVersions$' -v` to exercise all four client protocols against both HTTP/1.1 and HTTP/2 origins. The tests use temporary certificates and loopback origins. They check request bodies, hook metadata, upstream negotiation, status forwarding, mTLS decisions and connection reuse.
