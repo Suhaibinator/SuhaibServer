@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -84,9 +86,7 @@ type MTLSPolicy struct {
 	Queries []string `yaml:"Queries" json:"Queries"`
 }
 
-// Duration, SniSnifferConfig, MTLSPolicy types unchanged...
-// (omitting for brevity)
-
+// BackendConfig defines one SNI route and its origin.
 type BackendConfig struct {
 	Hostname string `yaml:"Hostname" json:"Hostname"`
 
@@ -117,35 +117,21 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
+	// YAML also accepts JSON. Use one strict decoder for both to enforce
+	// exact field names and reject duplicate keys in either format.
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
 	var cfg Config
-
-	// Attempt YAML unmarshal first
-	yamlErr := yaml.Unmarshal(data, &cfg)
-	if yamlErr != nil {
-		// If YAML fails, we try JSON
-		jsonErr := json.Unmarshal(data, &cfg)
-		if jsonErr != nil {
-			return nil, fmt.Errorf(
-				"could not parse file as YAML or JSON. YAML error: %v; JSON error: %v",
-				yamlErr, jsonErr,
-			)
+	if err := decoder.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := decoder.Decode(new(yaml.Node)); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+		return nil, fmt.Errorf("%s: expected one configuration document", path)
 	}
-
-	if cfg.HttpsPort == "" {
-		cfg.HttpsPort = "443"
-	}
-	// At this point, cfg is loaded from either YAML or JSON.
-	// Let's fix up file paths by prepending /etc/certs if they're not absolute.
-	var certsPath string
-	if cfg.CertsPath == "" {
-		certsPath = "/etc/certs"
-	} else {
-		certsPath = cfg.CertsPath
-	}
-	cfg.resolveCertPaths(certsPath)
-
-	return &cfg, nil
+	return cfg.Prepared()
 }
 
 // resolveCertPaths updates each BackendConfig so that if the user-provided
