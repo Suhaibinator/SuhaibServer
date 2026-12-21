@@ -21,16 +21,122 @@ CLI cannot resolve hook handlers from an embedding application.
 | --- | --- | --- |
 | `HttpPort` | `"80"` | 0–65535 |
 | `HttpsPort` | `"443"` | 0–65535 |
+| `ReusePort` | `false` | Linux only. Incompatible with ACME. |
 | `CertsPath` | `/etc/certs` | Relative paths start at the process working directory. |
 | `SniSniffer.MaxReadSize` | 4096 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Allow more space for real clients. |
 | `SniSniffer.Timeout` | `5s` | A Go duration such as `500ms`. |
+| `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
+| `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
 | `LogLevel` | `info` | A zap log level. |
+| `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
 Setting either sniffer field to zero selects its default. Listener port
 `"0"` lets the OS choose an ephemeral port. Other listener ports must differ.
 An origin requires a host and port in the range 1–65535. Omit URL schemes,
 paths and ports from `OriginServer`.
+
+## Origin connection reuse
+
+`MaxIdleConns` and `MaxIdleConnsPerHost` are top-level settings. Zero selects
+the default and negative values are rejected. Higher limits can reduce
+reconnects between bursts of traffic at the cost of more open sockets. The
+limits apply to idle connections only. They do not cap active requests or
+affect raw TCP tunnels.
+
+All TLS-terminating backends and their HTTP health checks share one pool per
+configuration. A reload starts a new pool. Existing sessions continue on the
+old one until they drain, when its idle connections are closed. Account for
+both pools when sizing file descriptor limits.
+
+## Direct HTTP forwarding
+
+For workloads dominated by small responses from one HTTP origin, try setting
+`DirectHTTPMaxIdle` on that backend. Compare CPU, latency and throughput with
+the default of zero before deploying. A positive value requires TLS termination
+and a single plain HTTP origin. Combining it with `Origins`, `Routes`, an HTTPS
+origin or TCP pass-through fails validation. Negative values are invalid.
+
+```yaml
+Backends:
+  - Hostname: api.example.com
+    TerminateTLS: true
+    TlsCertFile: api.crt
+    TlsKeyFile: api.key
+    OriginServer: api.internal
+    OriginPort: "8080"
+    DirectHTTPMaxIdle: 32
+```
+
+Clients can use any enabled HTTP version. For eligible bodyless GET and HEAD
+requests, one goroutine writes the request and reads the HTTP/1.1 response on
+an exclusively held origin connection. This lets the server reuse temporary
+request and header storage after forwarding finishes. A reused socket that
+fails before any response bytes arrive can be retried once on a new connection.
+Streaming responses and trailers use Go's regular response handling without
+sending a second request.
+
+The standard proxy still handles uploads, upgrades, requests with hop-by-hop
+headers or an existing `X-Forwarded-For`, and GET requests that need Go's
+automatic gzip negotiation (no explicit `Accept-Encoding`). Request or
+completion hooks, metrics, an applicable environment proxy or a custom proxy
+selector also keep forwarding on the standard path. Direct reuse requires TCP
+socket checks available on Linux, macOS, DragonFly BSD, FreeBSD, NetBSD and
+OpenBSD. Other platforms use the standard proxy.
+
+Each process can retain up to `DirectHTTPMaxIdle` extra idle sockets for
+each enabled backend, in addition to the shared pool limits. Each socket
+holds read and write buffers and uses one file descriptor. Idle timeout comes
+from the shared transport. A reload creates new pools and closes retired
+pools after their TCP and HTTP/3 sessions drain. Allow capacity for both
+generations during a reload.
+
+## Multiple Linux workers
+
+To distribute incoming connections across processes, set `ReusePort: true`
+at the top level. Run multiple copies of the server under a process
+supervisor with the same effective user ID, fixed public ports, certificates
+and routing policies. The server does not spawn additional processes.
+[Linux SO_REUSEPORT](https://man7.org/linux/man-pages/man7/socket.7.html)
+applies to the HTTP and HTTPS TCP sockets and the optional HTTP/3 UDP socket.
+A persistent connection stays on one worker, so distribution can be uneven.
+
+For a two-core host, try two processes with `GOMAXPROCS=1` each. Measure
+throughput, tail latency and memory before deploying. Raising `GOGC` (for
+example to `300`) trades more memory for less frequent garbage collection.
+See the [Go garbage collector guide](https://go.dev/doc/gc-guide#GOGC).
+
+Each worker has its own heap, origin pool, health checks and metrics.
+Leave `MetricsAddr` empty or assign a distinct address per worker. Use
+externally managed certificates because ACME challenges need process-local
+state. [Reload](reload.md) every worker when changing configuration. Changes
+to `ReusePort` require a restart.
+
+With HTTP/3, a change in client address or port, or adding or removing a
+worker, can send packets to a worker lacking that connection's QUIC state.
+Use a single process if sessions must survive client address changes.
+Drain HTTP/3 connections before changing the worker set.
+
+## TCP pass-through
+
+By default, tunnels use buffered copying. For backends carrying large
+transfers, try enabling Linux TCP splice to reduce CPU spent copying data
+between sockets. Small requests can cost more CPU with splice enabled.
+Measure your workload before switching.
+
+```yaml
+Backends:
+  - Hostname: files.example.com
+    TerminateTLS: false
+    TCPSplice: true
+    OriginServer: files.internal
+    OriginPort: "443"
+```
+
+`TCPSplice: true` requires `TerminateTLS: false`. On Linux, budget four extra
+file descriptors per active tunnel for two pipes. Go may retain idle pipes
+for reuse after connections close. On other operating systems, Go falls
+back to ordinary copying.
 
 ## Migrating existing files
 
@@ -58,6 +164,11 @@ Applications can construct a `server.Config` and call `server.Validate(cfg)`
 or `server.Run(ctx, cfg)` directly. Validation and startup apply defaults to a
 copy. The file-based equivalents are `server.ValidateFile(path)` and
 `server.RunWithConfigFile(ctx, path)`.
+
+The server clones Go's default HTTP transport for each pool, preserving
+proxy and HTTP/2 settings. If your application replaces `http.DefaultTransport`
+with a different implementation of `http.RoundTripper`, it retains control
+of pooling and the two idle connection settings have no effect.
 
 The [standalone Go example](../server/testdata/embed/main.go) registers an
 audit hook, constructs a terminating backend and supports a validation-only

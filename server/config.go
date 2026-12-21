@@ -9,8 +9,11 @@ import (
 
 // Configuration types for programs embedding SuhaibServer.
 type (
+	ACMEConfig       = config.ACMEConfig
 	Config           = config.Config
 	BackendConfig    = config.BackendConfig
+	OriginConfig     = config.OriginConfig
+	RouteConfig      = config.RouteConfig
 	SniSnifferConfig = config.SniSnifferConfig
 	Duration         = config.Duration
 	MTLSPolicy       = config.MTLSPolicy

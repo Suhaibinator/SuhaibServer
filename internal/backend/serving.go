@@ -35,6 +35,17 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),
 		}
+		if b.AdvertiseHTTP3 {
+			_, port, _ := net.SplitHostPort(conn.LocalAddr().String())
+			alt := `h3=":` + port + `"; ma=86400`
+			s.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Alt-Svc", alt)
+				b.serveHTTP(w, r)
+			})
+		}
+		if b.metrics != nil {
+			s.server.ConnState = b.metrics.connState
+		}
 		b.httpServer = s
 		go func() {
 			// Setup errors can occur before ServeTLS ever calls Accept.

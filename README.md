@@ -12,6 +12,9 @@
 - **Route incoming connections** based on SNI immediately.  
 - **Simplify your configuration** by grouping all TLS/mTLS rules according to the hostname.
 
+### HTTP versions
+Terminating hosts accept HTTP/1.0, HTTP/1.1 and HTTP/2 over TCP. To add HTTP/3, set `HTTP3: true` and publish the same HTTPS port over UDP. See [client and origin protocols](docs/http-versions.md) and [HTTP/3 setup](docs/http3.md).
+
 ### Flexible TLS & mTLS Options
 - **TCP Pass-Through**: Let the origin server handle TLS/mTLS completely.  
 - **TLS Termination**: Terminate TLS at SuhaibServer, and pass requests on to the origin via HTTP or HTTPS.  
@@ -38,6 +41,10 @@
 - **Seamless Integration**: Insert SuhaibServer into your stack without disrupting existing workflows, whether you need pass-through or termination for TLS.
 
 ---
+
+See [automatic certificates with ACME](docs/acme.md) for opt-in issuance and renewal on exact hostnames.
+
+For deployment tuning, see [direct HTTP forwarding](docs/configuration.md#direct-http-forwarding), [multiple Linux workers](docs/configuration.md#multiple-linux-workers) and [TCP pass-through](docs/configuration.md#tcp-pass-through).
 
 ## Getting Started
 
@@ -220,6 +227,8 @@ func main() {
 ```
 
 See [configuration validation and embedding](docs/configuration.md) for the `--validate` command, default values, migration guidance and the public Go API.
+
+To monitor proxy connections and request latency, enable the optional [Prometheus metrics endpoint](docs/metrics.md).
 
 ## Contributing
 

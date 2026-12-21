@@ -170,3 +170,15 @@ Backends:
 		return len(routes.refs) == 1
 	}, 3*time.Second, 5*time.Millisecond)
 }
+
+func TestReusePortRequiresRestart(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		old := &Config{ReusePort: enabled}
+		if err := checkRestartRequired(old, &Config{ReusePort: enabled}); err != nil {
+			t.Fatalf("unchanged ReusePort: %v", err)
+		}
+		if err := checkRestartRequired(old, &Config{ReusePort: !enabled}); err == nil {
+			t.Fatal("changed ReusePort without restart")
+		}
+	}
+}

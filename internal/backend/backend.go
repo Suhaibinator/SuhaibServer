@@ -1,0 +1,182 @@
+package backend
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http/httputil"
+	"net/url"
+	"sync"
+
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"go.uber.org/zap"
+)
+
+type Backend struct {
+	metrics        *Metrics
+	TerminateTLS   bool
+	TCPSplice      bool
+	AdvertiseHTTP3 bool
+	UseMTLS        func(*url.URL) bool
+
+	TLSCertFile string
+	TLSKeyFile  string
+	RootCAFile  string
+
+	// Scheme to use when connecting to the origin (http or https).
+	OriginScheme string
+
+	OriginServer string
+	OriginPort   string
+
+	InboundTLSConfig *tls.Config
+	ReverseProxy     *httputil.ReverseProxy
+
+	directMaxIdle int
+	direct        *directTransport
+	origins       *originRouter
+	acme          *acmeTransport
+	hookPlan      config.BackendHookPlan
+
+	startHTTP  sync.Once
+	httpServer *backendHTTPServer
+}
+
+func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan) (*Backend, error) {
+	zap.L().Debug("Entering NewBackendFromConfig", zap.Any("backendConfig", bcfg))
+	if err := bcfg.ValidateACME(); err != nil {
+		return nil, err
+	}
+
+	// Build the UseMTLS function according to MTLSEnabled and MTLSPolicy.
+	zap.L().Debug("Calling buildMTLSLogic...")
+	useMTLS := buildMTLSLogic(bcfg)
+
+	// Give the standard single-host director a valid initial target. When
+	// pooling, the transport selects the actual destination on each request.
+	if bcfg.DirectHTTPMaxIdle != 0 || bcfg.Origins != nil || len(bcfg.Routes) > 0 {
+		if err := bcfg.ValidateOrigins(); err != nil {
+			return nil, err
+		}
+	}
+	if len(bcfg.Origins) > 0 {
+		first := bcfg.Origins[0]
+		bcfg.OriginServer, bcfg.OriginPort, bcfg.OriginScheme = first.OriginServer, first.OriginPort, first.OriginScheme
+	}
+	scheme := bcfg.OriginScheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	b := &Backend{
+		TerminateTLS:  bcfg.TerminateTLS,
+		TCPSplice:     bcfg.TCPSplice,
+		directMaxIdle: bcfg.DirectHTTPMaxIdle,
+		UseMTLS:       useMTLS,
+		TLSCertFile:   bcfg.TLSCertFile,
+		TLSKeyFile:    bcfg.TLSKeyFile,
+		RootCAFile:    bcfg.RootCAFile,
+		OriginScheme:  scheme,
+		OriginServer:  bcfg.OriginServer,
+		OriginPort:    bcfg.OriginPort,
+		hookPlan:      plan,
+	}
+
+	zap.L().Debug("Created Backend struct",
+		zap.Bool("TerminateTLS", b.TerminateTLS),
+		zap.String("TLSCertFile", b.TLSCertFile),
+		zap.String("TLSKeyFile", b.TLSKeyFile),
+		zap.String("RootCAFile", b.RootCAFile),
+		zap.String("OriginScheme", b.OriginScheme),
+		zap.String("OriginServer", b.OriginServer),
+		zap.String("OriginPort", b.OriginPort),
+	)
+
+	// If we’re terminating TLS, build the inbound TLS config.
+	if b.TerminateTLS {
+		zap.L().Debug("TerminateTLS is true; building inbound TLS config",
+			zap.Bool("mTLS", bcfg.MTLSEnabled),
+		)
+		var tlsCfg *tls.Config
+		var err error
+		if bcfg.ACME != nil {
+			b.acme = &acmeTransport{}
+			tlsCfg = newACMEManager(bcfg, b.acme).TLSConfig()
+			err = b.configureClientAuth(tlsCfg, bcfg.MTLSEnabled)
+		} else {
+			tlsCfg, err = b.buildInboundTLSConfig(bcfg.MTLSEnabled)
+		}
+		if err != nil {
+			zap.L().Error("buildInboundTLSConfig failed", zap.Error(err))
+			return nil, fmt.Errorf("buildInboundTLSConfig error: %w", err)
+		}
+		b.InboundTLSConfig = tlsCfg
+		zap.L().Debug("Inbound TLS config successfully built.")
+	} else {
+		zap.L().Debug("TerminateTLS is false; no TLS config will be built.")
+	}
+
+	// Build the reverse proxy to the origin server.
+	zap.L().Debug("Building reverse proxy to origin",
+		zap.String("OriginScheme", b.OriginScheme),
+		zap.String("OriginServer", b.OriginServer),
+		zap.String("OriginPort", b.OriginPort),
+	)
+	rp, err := b.buildReverseProxy()
+	if err != nil {
+		zap.L().Error("buildReverseProxy failed", zap.Error(err))
+		return nil, fmt.Errorf("buildReverseProxy error: %w", err)
+	}
+	if len(bcfg.Origins) > 0 || len(bcfg.Routes) > 0 {
+		b.origins = newOriginRouter(bcfg)
+		rp.Transport = b.origins
+	}
+	b.ReverseProxy = rp
+	zap.L().Debug("Reverse proxy successfully built.")
+
+	zap.L().Debug("Exiting NewBackendFromConfig, returning Backend", zap.Any("backend", b))
+	return b, nil
+}
+
+// Handle processes an incoming connection using this backend’s config.
+// If TerminateTLS==true, we locally terminate TLS and reverse-proxy HTTP.
+// If TerminateTLS==false, we do a raw TCP tunnel to the origin server/port.
+func (b *Backend) Handle(conn net.Conn, sni string) error {
+	return b.HandleContext(context.Background(), conn, sni)
+}
+
+// HandleContext is Handle with cancellation for forced shutdown.
+func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) error {
+	zap.L().Debug("Entering Backend.Handle",
+		zap.String("remoteAddr", conn.RemoteAddr().String()),
+		zap.String("sni", sni),
+		zap.Bool("terminateTLS", b.TerminateTLS),
+	)
+
+	if b.metrics != nil {
+		active := &b.metrics.activeTCP
+		if b.TerminateTLS {
+			active = &b.metrics.activeHTTP
+		}
+		active.Add(1)
+		defer active.Add(-1)
+	}
+	if b.TerminateTLS {
+		zap.L().Debug("TerminateTLS => will terminate TLS locally and proxy via HTTP")
+		err := b.terminateTLSAndProxyHTTPContext(ctx, conn)
+		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
+		return err
+	} else {
+		zap.L().Debug("TerminateTLS=false => tunnel raw TCP directly to origin")
+		err := b.tunnel(ctx, conn)
+		if err != nil && ctx.Err() == nil && b.metrics != nil {
+			var op *net.OpError
+			if errors.Is(err, errNoHealthyOrigins) || (errors.As(err, &op) && op.Op == "dial") {
+				b.metrics.tcpErrors.Add(1)
+			}
+		}
+		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
+		return err
+	}
+}

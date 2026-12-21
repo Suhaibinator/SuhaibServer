@@ -54,6 +54,14 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 
 // Config can be unmarshaled from both YAML and JSON.
 type Config struct {
+	ReusePort   bool   `yaml:"ReusePort" json:"ReusePort"`
+	HTTP3       bool   `yaml:"HTTP3" json:"HTTP3"`
+	MetricsAddr string `yaml:"MetricsAddr" json:"MetricsAddr"`
+
+	// Shared HTTP origin pool for this configuration. Zero selects the default.
+	MaxIdleConns        int `yaml:"MaxIdleConns" json:"MaxIdleConns"`
+	MaxIdleConnsPerHost int `yaml:"MaxIdleConnsPerHost" json:"MaxIdleConnsPerHost"`
+
 	SniSniffer SniSnifferConfig `yaml:"SniSniffer" json:"SniSniffer"`
 	Backends   []BackendConfig  `yaml:"Backends"   json:"Backends"`
 	HttpsPort  string           `yaml:"HttpsPort"       json:"HttpsPort"`
@@ -88,7 +96,8 @@ type MTLSPolicy struct {
 
 // BackendConfig defines one SNI route and its origin.
 type BackendConfig struct {
-	Hostname string `yaml:"Hostname" json:"Hostname"`
+	Hostname string      `yaml:"Hostname" json:"Hostname"`
+	ACME     *ACMEConfig `yaml:"ACME" json:"ACME"`
 
 	// If false, no mTLS is used at all (TLS only).
 	// If true, we consult MTLSPolicy to decide if a given
@@ -96,6 +105,7 @@ type BackendConfig struct {
 	MTLSEnabled  bool        `yaml:"MtlsEnabled" json:"MtlsEnabled"`
 	MTLSPolicy   *MTLSPolicy `yaml:"MtlsPolicy"  json:"MtlsPolicy"`
 	TerminateTLS bool        `yaml:"TerminateTLS" json:"TerminateTLS"`
+	TCPSplice    bool        `yaml:"TCPSplice" json:"TCPSplice"`
 
 	// Note that we now allow just a filename, which we’ll resolve after parsing.
 	TLSCertFile string `yaml:"TlsCertFile"  json:"TlsCertFile"`
@@ -107,6 +117,13 @@ type BackendConfig struct {
 
 	OriginServer string `yaml:"OriginServer" json:"OriginServer"`
 	OriginPort   string `yaml:"OriginPort"   json:"OriginPort"`
+
+	// DirectHTTPMaxIdle limits additional idle sockets for eligible HTTP/1.1
+	// requests to this backend's single HTTP origin. Zero disables direct reuse.
+	DirectHTTPMaxIdle int `yaml:"DirectHTTPMaxIdle" json:"DirectHTTPMaxIdle"`
+
+	Origins []OriginConfig `yaml:"Origins" json:"Origins"`
+	Routes  []RouteConfig  `yaml:"Routes" json:"Routes"`
 
 	Hooks BackendHooks `yaml:"Hooks" json:"Hooks"`
 }
