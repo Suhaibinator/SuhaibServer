@@ -92,6 +92,7 @@ func (ca *testACMECA) RoundTrip(req *http.Request) (*http.Response, error) {
 			http.Error(w, "renewal failed", http.StatusBadRequest)
 			break
 		}
+		w.Header().Set("Location", "https://ca.test/order/1")
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprint(w, `{"status":"ready","finalize":"https://ca.test/finalize"}`)
 	case "/finalize":
