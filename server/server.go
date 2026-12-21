@@ -70,6 +70,13 @@ func Run(ctx context.Context, cfg *Config) error {
 	}
 
 	myProxy := backend.NewProxy(sniffer, backends, nil)
+	defer func() {
+		stop, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, b := range backends {
+			_ = b.Shutdown(stop)
+		}
+	}()
 
 	httpPort := cfg.HttpPort
 
