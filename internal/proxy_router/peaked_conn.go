@@ -2,6 +2,7 @@ package proxy_router
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 )
@@ -59,4 +60,12 @@ func NewMultiReaderConn(originalConn net.Conn, peekedData []byte) net.Conn {
 		Conn:   originalConn,
 		reader: io.MultiReader(bytes.NewReader(peekedData), originalConn),
 	}
+}
+
+// CloseWrite propagates a TCP half-close without losing the ability to read.
+func (pc *PeekedConn) CloseWrite() error {
+	if cw, ok := pc.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
