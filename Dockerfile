@@ -21,7 +21,7 @@ RUN go build -o /go-bin/SuhaibServer ./cmd/main.go
 ###
 # 2) Final runtime stage
 ###
-FROM alpine:3.18 AS final
+FROM alpine:3.25 AS final
 
 # Copy the compiled binary from the builder stage into this minimal image
 COPY --from=builder /go-bin/SuhaibServer /usr/local/bin/SuhaibServer
