@@ -39,6 +39,7 @@ type Backend struct {
 	InboundTLSConfig *tls.Config
 	ReverseProxy     *httputil.ReverseProxy
 
+	origins  *originRouter
 	hookPlan config.BackendHookPlan
 
 	startHTTP  sync.Once
@@ -52,7 +53,17 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	zap.L().Debug("Calling buildMTLSLogic...")
 	useMTLS := buildMTLSLogic(bcfg)
 
-	// Create the base Backend struct.
+	// Give the standard single-host director a valid initial target. When
+	// pooling, the transport selects the actual destination on each request.
+	if bcfg.Origins != nil || len(bcfg.Routes) > 0 {
+		if err := bcfg.ValidateOrigins(); err != nil {
+			return nil, err
+		}
+	}
+	if len(bcfg.Origins) > 0 {
+		first := bcfg.Origins[0]
+		bcfg.OriginServer, bcfg.OriginPort, bcfg.OriginScheme = first.OriginServer, first.OriginPort, first.OriginScheme
+	}
 	scheme := bcfg.OriginScheme
 	if scheme == "" {
 		scheme = "http"
@@ -105,6 +116,10 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	if err != nil {
 		zap.L().Error("buildReverseProxy failed", zap.Error(err))
 		return nil, fmt.Errorf("buildReverseProxy error: %w", err)
+	}
+	if len(bcfg.Origins) > 0 || len(bcfg.Routes) > 0 {
+		b.origins = newOriginRouter(bcfg)
+		rp.Transport = b.origins
 	}
 	b.ReverseProxy = rp
 	zap.L().Debug("Reverse proxy successfully built.")
@@ -227,8 +242,7 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 		return err
 	} else {
 		zap.L().Debug("TerminateTLS=false => tunnel raw TCP directly to origin")
-		dest := net.JoinHostPort(b.OriginServer, b.OriginPort)
-		err := tunnelTCPContext(ctx, conn, dest)
+		err := b.tunnel(ctx, conn)
 		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
 		return err
 	}
@@ -337,7 +351,7 @@ func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
 		zap.String("OriginPort", b.OriginPort),
 	)
 
-	rawURL := fmt.Sprintf("%s://%s:%s", b.OriginScheme, b.OriginServer, b.OriginPort)
+	rawURL := fmt.Sprintf("%s://%s", b.OriginScheme, net.JoinHostPort(b.OriginServer, b.OriginPort))
 	zap.L().Debug("Constructed raw origin URL", zap.String("rawURL", rawURL))
 
 	parsed, err := url.Parse(rawURL)

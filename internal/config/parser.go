@@ -108,6 +108,9 @@ type BackendConfig struct {
 	OriginServer string `yaml:"OriginServer" json:"OriginServer"`
 	OriginPort   string `yaml:"OriginPort"   json:"OriginPort"`
 
+	Origins []OriginConfig `yaml:"Origins" json:"Origins"`
+	Routes  []RouteConfig  `yaml:"Routes" json:"Routes"`
+
 	Hooks BackendHooks `yaml:"Hooks" json:"Hooks"`
 }
 
