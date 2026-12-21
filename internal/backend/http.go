@@ -74,6 +74,7 @@ func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
 
 	zap.L().Debug("Creating httputil.NewSingleHostReverseProxy", zap.String("parsedURL", parsed.String()))
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
+	proxy.BufferPool = &responseBuffers
 	zap.L().Debug("Exiting buildReverseProxy with success.")
 	return proxy, nil
 }
