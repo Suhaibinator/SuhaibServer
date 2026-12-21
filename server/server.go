@@ -94,7 +94,15 @@ func runWithReload(ctx context.Context, cfg *Config, listen func(network, addres
 		return fmt.Errorf("listen HTTPS on port %s: %w", cfg.HttpsPort, err)
 	}
 
+	metrics, stopMetrics, err := startMetrics(cfg.MetricsAddr, listen)
+	if err != nil {
+		_ = httpLn.Close()
+		_ = httpsLn.Close()
+		return err
+	}
+	defer stopMetrics()
 	routes := newStaticRoutes(cfg, backends)
+	routes.SetMetrics(metrics)
 	if reload != nil {
 		manager := newReloadableRoutes(routes)
 		stop := manager.watch(ctx, cfg, path, reload)

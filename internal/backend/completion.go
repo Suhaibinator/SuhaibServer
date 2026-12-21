@@ -26,6 +26,9 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		result.Err = err
+		if b.metrics != nil && r.Context().Err() == nil {
+			b.metrics.httpErrors.Add(1)
+		}
 		result.Status = http.StatusBadGateway
 		http.Error(w, err.Error(), result.Status)
 		result.Headers = w.Header().Clone()
@@ -40,6 +43,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 		if !finished && result.Err == nil {
 			result.Err = http.ErrAbortHandler
 		}
+		b.metrics.observeResponse(result)
 		b.runCompletionHooks(r.Context(), result)
 	}()
 	proxy.ServeHTTP(&observedWriter{w, &result}, r)

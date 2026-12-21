@@ -92,6 +92,9 @@ func (r *reloadableRoutes) Shutdown(ctx context.Context) error {
 }
 
 func checkRestartRequired(old, candidate *Config) error {
+	if old.MetricsAddr != candidate.MetricsAddr {
+		return errors.New("changing MetricsAddr requires a restart")
+	}
 	if old.HttpPort != candidate.HttpPort || old.HttpsPort != candidate.HttpsPort || old.LogLevel != candidate.LogLevel {
 		return errors.New("changing HttpPort, HttpsPort or LogLevel requires a restart")
 	}
@@ -119,6 +122,7 @@ func (r *reloadableRoutes) reload(initial *Config, path string) error {
 		retireRoutes(next)
 		return context.Canceled
 	}
+	next.SetMetrics(old.Metrics())
 	r.current = next
 	r.refs[next] = 1
 	r.mu.Unlock()
