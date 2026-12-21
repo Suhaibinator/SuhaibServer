@@ -34,16 +34,21 @@ func (r *reloadableRoutes) GetBackend(host string) *backend.Backend {
 	return r.current.GetBackend(host)
 }
 
-func (r *reloadableRoutes) HandleConnectionContext(ctx context.Context, conn net.Conn) {
+func (r *reloadableRoutes) acquire() *staticRoutes {
 	r.mu.Lock()
-	routes := r.current
+	defer r.mu.Unlock()
+	if r.current != nil {
+		r.refs[r.current]++
+	}
+	return r.current
+}
+
+func (r *reloadableRoutes) HandleConnectionContext(ctx context.Context, conn net.Conn) {
+	routes := r.acquire()
 	if routes == nil {
-		r.mu.Unlock()
 		_ = conn.Close()
 		return
 	}
-	r.refs[routes]++
-	r.mu.Unlock()
 	defer r.release(routes)
 	routes.HandleConnectionContext(ctx, conn)
 }
@@ -92,6 +97,9 @@ func (r *reloadableRoutes) Shutdown(ctx context.Context) error {
 }
 
 func checkRestartRequired(old, candidate *Config) error {
+	if old.HTTP3 != candidate.HTTP3 {
+		return errors.New("changing HTTP3 requires a restart")
+	}
 	if old.MetricsAddr != candidate.MetricsAddr {
 		return errors.New("changing MetricsAddr requires a restart")
 	}

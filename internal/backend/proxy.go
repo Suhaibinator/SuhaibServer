@@ -71,7 +71,7 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 	pconn := proxy_router.NewPeekedConn(conn, peekedData)
 
 	// Look up the matching backend
-	chosenBackend := p.lookupBackend(sni)
+	chosenBackend := p.LookupSNI(sni)
 	if chosenBackend == nil {
 		if p.defaultBck != nil {
 			chosenBackend = p.defaultBck
@@ -107,12 +107,12 @@ func (p *Proxy) GetBackend(host string) *Backend {
 			return nil
 		}
 	}
-	return p.lookupBackend(name)
+	return p.LookupSNI(name)
 }
 
-// lookupBackend matches SNI and HTTP using the same DNS rules. Only the
+// LookupSNI matches SNI and HTTP using the same DNS rules. Only the
 // leftmost label can be replaced, so there is at most one wildcard candidate.
-func (p *Proxy) lookupBackend(host string) *Backend {
+func (p *Proxy) LookupSNI(host string) *Backend {
 	name, ok := config.NormalizeHostname(host)
 	if !ok {
 		return nil
