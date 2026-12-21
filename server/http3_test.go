@@ -17,6 +17,7 @@ import (
 
 	"github.com/Suhaibinator/SuhaibServer/internal/backend"
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
@@ -139,7 +140,17 @@ Backends:
 			require.Equal(t, p, string(data))
 		}
 	}
-	anon := client("api.test")
+	// Pin the anonymous client to one QUIC connection. A pooled transport
+	// can discard its cached connection when the abort resets a stream
+	// before its headers arrive, then reconnect under the new policy.
+	dialCtx, stopDial := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stopDial()
+	conn, err := quic.DialAddr(dialCtx, addr, &tls.Config{
+		RootCAs: roots, ServerName: "api.test", NextProtos: []string{"h3"},
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.CloseWithError(0, "") })
+	anon := &http.Client{Transport: (&http3.Transport{}).NewClientConn(conn), Timeout: 3 * time.Second}
 	check(anon, "/public", 200)
 	check(anon, "/admin", 401)
 	partial, err := anon.Get("https://" + addr + "/abort")
@@ -171,6 +182,7 @@ Backends:
 	fresh := client("api.test")
 	check(fresh, "/public", 401)
 	check(anon, "/public", 200)
+	require.NoError(t, conn.CloseWithError(0, ""))
 	for _, c := range previous {
 		require.NoError(t, c.Close())
 	}
