@@ -3,8 +3,8 @@ module github.com/Suhaibinator/SuhaibServer
 go 1.26.5
 
 require (
-	golang.org/x/crypto v0.54.0
-	golang.org/x/net v0.57.0
+	golang.org/x/crypto v0.62.0
+	golang.org/x/net v0.65.0
 )
 
 require go.uber.org/multierr v1.11.0 // indirect
@@ -18,5 +18,5 @@ require (
 require (
 	github.com/stretchr/testify v1.10.0
 	go.uber.org/zap v1.28.0
-	golang.org/x/text v0.40.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )
