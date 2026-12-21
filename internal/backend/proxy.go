@@ -14,6 +14,7 @@ import (
 
 // Proxy wraps a sniffer, a map of backends, and an optional default backend.
 type Proxy struct {
+	metrics    *Metrics
 	sniffer    proxy_router.SniSniffer
 	backends   map[string]*Backend
 	defaultBck *Backend // optional fallback
@@ -56,6 +57,9 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 		return
 	}
 	if err != nil {
+		if p.metrics != nil {
+			p.metrics.sniffErrors.Add(1)
+		}
 		zap.S().Errorf("Error sniffing SNI from %s: %v", conn.RemoteAddr(), err)
 		conn.Close()
 		return

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -62,6 +63,24 @@ func (c *Config) validate() error {
 	httpsPort, err := strconv.ParseUint(c.HttpsPort, 10, 16)
 	if err != nil {
 		return fmt.Errorf("HttpsPort: expected a port from 0 to 65535")
+	}
+	if c.MetricsAddr != "" {
+		host, port, err := net.SplitHostPort(c.MetricsAddr)
+		if err != nil {
+			return fmt.Errorf("MetricsAddr: %w", err)
+		}
+		if _, err := netip.ParseAddr(host); err != nil && host != "" {
+			if _, ok := NormalizeHostname(host); !ok {
+				return fmt.Errorf("MetricsAddr: expected a hostname or IP address")
+			}
+		}
+		p, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return fmt.Errorf("MetricsAddr: expected a port from 0 to 65535")
+		}
+		if p != 0 && (p == httpPort || p == httpsPort) {
+			return fmt.Errorf("MetricsAddr: port already used by HTTP or HTTPS")
+		}
 	}
 	if httpPort != 0 && httpPort == httpsPort {
 		return fmt.Errorf("HttpPort and HttpsPort must differ unless both are ephemeral (0)")

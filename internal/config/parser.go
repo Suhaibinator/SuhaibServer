@@ -54,6 +54,8 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 
 // Config can be unmarshaled from both YAML and JSON.
 type Config struct {
+	MetricsAddr string `yaml:"MetricsAddr" json:"MetricsAddr"`
+
 	SniSniffer SniSnifferConfig `yaml:"SniSniffer" json:"SniSniffer"`
 	Backends   []BackendConfig  `yaml:"Backends"   json:"Backends"`
 	HttpsPort  string           `yaml:"HttpsPort"       json:"HttpsPort"`

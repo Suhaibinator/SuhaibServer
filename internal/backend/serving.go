@@ -35,6 +35,9 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),
 		}
+		if b.metrics != nil {
+			s.server.ConnState = b.metrics.connState
+		}
 		b.httpServer = s
 		go func() {
 			// Setup errors can occur before ServeTLS ever calls Accept.
