@@ -5,12 +5,10 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"strings"
+	"time"
 
-	"github.com/Suhaibinator/SuhaibServer/internal/backend"
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
-	"github.com/Suhaibinator/SuhaibServer/internal/proxy_router"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -40,112 +38,48 @@ func RunWithConfigFile(ctx context.Context, configFilePath string) error {
 	return Run(ctx, cfg)
 }
 
-// Run builds SuhaibServer from the supplied configuration and serves traffic until the
-// context is cancelled or a fatal error occurs.
+// Run serves until a listener fails or ctx is cancelled. On cancellation it
+// stops accepting traffic, drains requests and tunnels for up to 30 seconds,
+// then closes remaining connections and returns ctx.Err().
 func Run(ctx context.Context, cfg *Config) error {
+	return run(ctx, cfg, net.Listen, 30*time.Second)
+}
+
+func run(ctx context.Context, cfg *Config, listen func(network, address string) (net.Listener, error), gracePeriod time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cfg, backends, err := prepareConfig(cfg)
 	if err != nil {
 		return err
 	}
 
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	lvl := parseLogLevel(cfg.LogLevel)
-
 	zapCfg := zap.NewProductionConfig()
 	zapCfg.Level = zap.NewAtomicLevelAt(lvl)
-
 	logger, err := zapCfg.Build()
 	if err != nil {
 		return err
 	}
 	defer logger.Sync()
-	zap.ReplaceGlobals(logger)
+	restore := zap.ReplaceGlobals(logger)
+	defer restore()
 
-	sniffer := proxy_router.SniSniffer{
-		MaxReadSize: cfg.SniSniffer.MaxReadSize,
-		Timeout:     cfg.SniSniffer.Timeout.Duration,
-	}
-
-	myProxy := backend.NewProxy(sniffer, backends, nil)
-	defer func() {
-		stop, cancel := context.WithCancel(context.Background())
-		cancel()
-		for _, b := range backends {
-			_ = b.Shutdown(stop)
-		}
-	}()
-
-	httpPort := cfg.HttpPort
-
-	redirectHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		backend := myProxy.GetBackend(r.Host)
-		if backend == nil {
-			http.Error(w, "No such host", http.StatusNotFound)
-			return
-		}
-		if backend.TerminateTLS {
-			target := "https://" + r.Host + r.URL.RequestURI()
-			http.Redirect(w, r, target, http.StatusMovedPermanently)
-			return
-		}
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
-			return
-		}
-		conn, _, err := hj.Hijack()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		myProxy.HandleConnection(conn)
-	})
-
-	redirectSrv := &http.Server{
-		Addr:    ":" + httpPort,
-		Handler: redirectHandler,
-	}
-
-	go func() {
-		zap.S().Infof("Starting HTTP->HTTPS redirect server on port %s", httpPort)
-		if err := redirectSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			zap.S().Fatalf("Could not start HTTP->HTTPS redirect server: %v", err)
-		}
-	}()
-
-	httpsPort := cfg.HttpsPort
-
-	ln, err := net.Listen("tcp", ":"+httpsPort)
+	// Bind both ports before starting either accept loop. A failed startup
+	// must never leave a redirect listener behind in the embedding process.
+	httpLn, err := listen("tcp", ":"+cfg.HttpPort)
 	if err != nil {
-		return fmt.Errorf("error listening on port %s: %w", httpsPort, err)
+		return fmt.Errorf("listen HTTP on port %s: %w", cfg.HttpPort, err)
 	}
-	defer ln.Close()
-
-	zap.S().Infof("Listening on port %s (log level: %s)", httpsPort, lvl.String())
-
-	stopChan := make(chan struct{})
-	go func() {
-		<-ctx.Done()
-		_ = redirectSrv.Shutdown(context.Background())
-		_ = ln.Close()
-		close(stopChan)
-	}()
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				<-stopChan
-				return ctx.Err()
-			default:
-			}
-			zap.S().Errorf("Accept error: %v", err)
-			continue
-		}
-		go myProxy.HandleConnection(conn)
+	httpsLn, err := listen("tcp", ":"+cfg.HttpsPort)
+	if err != nil {
+		_ = httpLn.Close()
+		return fmt.Errorf("listen HTTPS on port %s: %w", cfg.HttpsPort, err)
 	}
+
+	routes := newStaticRoutes(cfg, backends)
+	return serve(ctx, httpLn, httpsLn, routes, gracePeriod)
 }
