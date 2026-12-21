@@ -20,7 +20,6 @@ import (
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
 )
 
 type Backend struct {
@@ -41,6 +40,9 @@ type Backend struct {
 	ReverseProxy     *httputil.ReverseProxy
 
 	hookPlan config.BackendHookPlan
+
+	startHTTP  sync.Once
+	httpServer *backendHTTPServer
 }
 
 func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan) (*Backend, error) {
@@ -220,9 +222,7 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 
 	if b.TerminateTLS {
 		zap.L().Debug("TerminateTLS => will terminate TLS locally and proxy via HTTP")
-		stop := context.AfterFunc(ctx, func() { conn.Close() })
-		defer stop()
-		err := b.terminateTLSAndProxyHTTP(conn)
+		err := b.terminateTLSAndProxyHTTPContext(ctx, conn)
 		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
 		return err
 	} else {
@@ -238,103 +238,45 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 // TLS-TERMINATION MODE
 // ----------------------------------------------------------------------------
 
-// terminateTLSAndProxyHTTP terminates TLS and uses a standard HTTP server to handle
-// multiple requests (HTTP/1.1 keep-alive or HTTP/2) over the same single connection.
-func (b *Backend) terminateTLSAndProxyHTTP(conn net.Conn) error {
-	zap.L().Debug("Entering terminateTLSAndProxyHTTP",
-		zap.String("remoteAddr", conn.RemoteAddr().String()),
+func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	zap.L().Debug("mTLS check details",
+		zap.Bool("hasMTLSFunc", b.UseMTLS != nil),
+		zap.String("url", r.URL.String()),
 	)
 
-	if b.InboundTLSConfig == nil {
-		return fmt.Errorf("inboundTLSConfig is nil; cannot terminate TLS")
-	}
-
-	// Wrap the raw conn in a TLS server
-	tlsConn := tls.Server(conn, b.InboundTLSConfig)
-
-	// Perform the TLS handshake now (so if there's an error, we see it early)
-	if err := tlsConn.Handshake(); err != nil {
-		zap.L().Error("TLS handshake failed",
-			zap.String("remoteAddr", conn.RemoteAddr().String()),
-			zap.Error(err),
+	if b.UseMTLS != nil {
+		requiresMTLS := b.UseMTLS(r.URL)
+		zap.L().Debug("mTLS requirement check",
+			zap.Bool("requiresMTLS", requiresMTLS),
+			zap.Bool("hasTLSInfo", r.TLS != nil),
+			zap.Int("numPeerCerts", len(r.TLS.PeerCertificates)),
 		)
-		tlsConn.Close()
-		return err
-	}
 
-	// We’ll serve exactly this one TLS connection with an http.Server
-	oneShotLn := newSingleConnListener(tlsConn)
-
-	server := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			zap.L().Debug("mTLS check details",
-				zap.Bool("hasMTLSFunc", b.UseMTLS != nil),
+		if requiresMTLS && len(r.TLS.PeerCertificates) == 0 {
+			zap.L().Warn("No client cert provided; returning 401",
+				zap.String("remoteAddr", r.RemoteAddr),
 				zap.String("url", r.URL.String()),
 			)
-
-			if b.UseMTLS != nil {
-				requiresMTLS := b.UseMTLS(r.URL)
-				zap.L().Debug("mTLS requirement check",
-					zap.Bool("requiresMTLS", requiresMTLS),
-					zap.Bool("hasTLSInfo", r.TLS != nil),
-					zap.Int("numPeerCerts", func() int {
-						if r.TLS != nil {
-							return len(r.TLS.PeerCertificates)
-						}
-						return 0
-					}()),
-				)
-
-				if requiresMTLS {
-
-					if len(tlsConn.ConnectionState().PeerCertificates) == 0 {
-						zap.L().Warn("No client cert provided; returning 401",
-							zap.String("remoteAddr", r.RemoteAddr),
-							zap.String("url", r.URL.String()),
-						)
-						http.Error(w, "client certificate required", http.StatusUnauthorized)
-						return
-					}
-				}
-			}
-
-			remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-			reqCtx := b.buildRequestContext(r, remoteIP, tlsConn.ConnectionState().PeerCertificates)
-
-			start := time.Now()
-			if err := b.runRequestHooks(r.Context(), reqCtx); err != nil {
-				zap.L().Warn("request hook blocked request", zap.Error(err))
-				http.Error(w, err.Error(), http.StatusForbidden)
-				return
-			}
-
-			r.Header.Set("X-Original-Remote-IP", remoteIP)
-			r.Header.Set("X-Forwarded-Proto", "https")
-
-			b.serveProxy(w, r, reqCtx, start)
-		}),
+			http.Error(w, "client certificate required", http.StatusUnauthorized)
+			return
+		}
 	}
 
-	// If you want to support HTTP/2, set up the h2 server:
-	h2s := &http2.Server{}
-	server.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
-		"h2": func(s *http.Server, tc *tls.Conn, h http.Handler) {
-			h2s.ServeConn(tc, &http2.ServeConnOpts{Handler: s.Handler})
-		},
+	remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	reqCtx := b.buildRequestContext(r, remoteIP, r.TLS.PeerCertificates)
+
+	start := time.Now()
+
+	if err := b.runRequestHooks(r.Context(), reqCtx); err != nil {
+		zap.L().Warn("request hook blocked request", zap.Error(err))
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
 	}
 
-	// Serve will not exit until we return from Accept() with a permanent error
-	// or the connection is closed by the client or forcibly by us.
-	err := server.Serve(oneShotLn)
-	if err != nil && err != http.ErrServerClosed {
-		zap.L().Error("http server error", zap.Error(err))
-		return fmt.Errorf("http server error: %w", err)
-	}
+	r.Header.Set("X-Original-Remote-IP", remoteIP)
+	r.Header.Set("X-Forwarded-Proto", "https")
 
-	zap.L().Debug("Exiting terminateTLSAndProxyHTTP with no fatal error",
-		zap.String("remoteAddr", conn.RemoteAddr().String()),
-	)
-	return nil
+	b.serveProxy(w, r, reqCtx, start)
 }
 
 // buildInboundTLSConfig loads cert/key and optionally RootCA for verifying client certs.
@@ -517,106 +459,4 @@ func loadCertPool(caFile string) (*x509.CertPool, error) {
 
 	zap.L().Debug("Exiting loadCertPool with success", zap.String("caFile", caFile))
 	return pool, nil
-}
-
-// -------------------------------------------------------------------------
-// SINGLE-CONN LISTENER (FIXED)
-// -------------------------------------------------------------------------
-
-// singleConnListener is a net.Listener that returns exactly one net.Conn (the TLS-wrapped
-// conn), but does NOT immediately error out on subsequent Accept() calls. Instead, it
-// blocks until the connection is closed, so that http.Server does not fail prematurely.
-type singleConnListener struct {
-	conn net.Conn
-
-	mu     sync.Mutex
-	used   bool
-	closed bool
-
-	// doneChan is closed once we close the underlying connection,
-	// which unblocks any subsequent Accept().
-	doneChan chan struct{}
-}
-
-type closeNotifyConn struct {
-	net.Conn
-	once    sync.Once
-	onClose func()
-}
-
-func (c *closeNotifyConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(c.onClose) // call onClose exactly once
-	return err
-}
-
-// newSingleConnListener creates a singleConnListener for one net.Conn.
-func newSingleConnListener(c net.Conn) *singleConnListener {
-	s := &singleConnListener{
-		doneChan: make(chan struct{}),
-	}
-
-	// Wrap the net.Conn so that when *this* connection is closed,
-	// the listener learns about it.
-	s.conn = &closeNotifyConn{
-		Conn: c,
-		onClose: func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-
-			if !s.closed {
-				// Mark the listener closed so that subsequent Accept() returns net.ErrClosed.
-				s.closed = true
-				close(s.doneChan) // unblock anything waiting in Accept()
-			}
-		},
-	}
-
-	return s
-}
-
-func (s *singleConnListener) Accept() (net.Conn, error) {
-	s.mu.Lock()
-
-	// If the listener is already closed, bail out immediately.
-	if s.closed {
-		s.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-
-	// If we haven't given out the connection yet, do so now.
-	if !s.used {
-		s.used = true
-		conn := s.conn
-		s.mu.Unlock()
-		return conn, nil
-	}
-
-	// Any subsequent Accept call must block until the connection is closed,
-	// then return net.ErrClosed.
-	s.mu.Unlock()
-
-	<-s.doneChan // block until either the connection or the listener is closed
-	return nil, net.ErrClosed
-}
-
-func (s *singleConnListener) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-
-	if s.conn != nil {
-		// This will eventually trigger onClose() as well, but we guard with s.closed so it’s safe.
-		_ = s.conn.Close()
-	}
-	close(s.doneChan)
-	return nil
-}
-
-func (s *singleConnListener) Addr() net.Addr {
-	return s.conn.LocalAddr()
 }
