@@ -16,10 +16,12 @@ import (
 // pipelining. A connection remains checked out until the response is closed.
 type directConn struct {
 	net.Conn
-	in   io.LimitedReader
-	br   *bufio.Reader
-	bw   *bufio.Writer
-	used time.Time
+	owner     *directTransport
+	interrupt func()
+	in        io.LimitedReader
+	br        *bufio.Reader
+	bw        *bufio.Writer
+	used      time.Time
 }
 
 // send owns the request synchronously. It never passes request data to an
@@ -43,7 +45,11 @@ func (p *directTransport) send(r *http.Request, notify func(int, textproto.MIMEH
 	if err != nil {
 		return nil, err
 	}
-	c := &directConn{Conn: conn, bw: bufio.NewWriterSize(conn, bufferSize(p.base.WriteBufferSize))}
+	c := &directConn{
+		Conn: conn, owner: p,
+		interrupt: func() { _ = conn.Close() },
+		bw:        bufio.NewWriterSize(conn, bufferSize(p.base.WriteBufferSize)),
+	}
 	c.in.R = conn
 	c.br = bufio.NewReaderSize(&c.in, bufferSize(p.base.ReadBufferSize))
 	resp, _, err := p.exchange(c, r, notify)
@@ -58,7 +64,9 @@ func bufferSize(size int) int {
 }
 
 func (p *directTransport) exchange(c *directConn, r *http.Request, notify func(int, textproto.MIMEHeader) error) (*http.Response, bool, error) {
-	stop := context.AfterFunc(r.Context(), func() { _ = c.Close() })
+	// Reuse the socket's close callback. Each request still owns its own
+	// cancellation registration, which must stop before the next checkout.
+	stop := context.AfterFunc(r.Context(), c.interrupt)
 	res, retry, err := c.request(r, p.base.MaxResponseHeaderBytes, notify)
 	if err != nil {
 		stop()
@@ -68,7 +76,7 @@ func (p *directTransport) exchange(c *directConn, r *http.Request, notify func(i
 		}
 		return nil, retry, err
 	}
-	res.Body = &directBody{ReadCloser: res.Body, c: c, stop: stop, p: p, keep: !res.Close}
+	res.Body = &directBody{ReadCloser: res.Body, c: c, stop: stop, keep: !res.Close}
 	return res, false, nil
 }
 
@@ -77,7 +85,7 @@ func (c *directConn) request(r *http.Request, limit int64, notify func(int, text
 		limit = 10 << 20 // Match http.Transport's default.
 	}
 	c.in.N = limit
-	if err := r.Write(c.bw); err != nil {
+	if err := writeOriginRequest(c.bw, r); err != nil {
 		return nil, true, err
 	}
 	if err := c.bw.Flush(); err != nil {
@@ -110,7 +118,6 @@ func (c *directConn) request(r *http.Request, limit int64, notify func(int, text
 type directBody struct {
 	io.ReadCloser
 	c         *directConn
-	p         *directTransport
 	stop      func() bool
 	eof, keep bool
 	once      sync.Once
@@ -138,7 +145,7 @@ func (b *directBody) Close() (err error) {
 			_ = b.c.Close()
 			return
 		}
-		b.p.put(b.c)
+		b.c.owner.put(b.c)
 	})
 	return err
 }

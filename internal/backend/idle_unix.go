@@ -4,8 +4,7 @@ package backend
 
 import (
 	"net"
-
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 const supportsIdleCheck = true
@@ -26,12 +25,14 @@ func idleSocketOK(conn net.Conn) bool {
 	err = raw.Control(func(fd uintptr) {
 		var buf [1]byte
 		for {
-			_, _, err := unix.Recvfrom(int(fd), buf[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
-			if err == unix.EINTR {
+			// syscall.Recvfrom keeps the unused peer address on the stack
+			// on Linux, where x/sys/unix.Recvfrom allocates it per request.
+			_, _, err := syscall.Recvfrom(int(fd), buf[:], syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
+			if err == syscall.EINTR {
 				continue
 			}
 			// Both a byte of unexpected data and EOF return a nil error.
-			idle = err == unix.EAGAIN || err == unix.EWOULDBLOCK
+			idle = err == syscall.EAGAIN || err == syscall.EWOULDBLOCK
 			return
 		}
 	})
