@@ -59,7 +59,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	r.Header.Set("X-Original-Remote-IP", remoteIP)
+	r.Header.Set("X-Original-Remote-Ip", remoteIP)
 	r.Header.Set("X-Forwarded-Proto", "https")
 
 	if !observe {
