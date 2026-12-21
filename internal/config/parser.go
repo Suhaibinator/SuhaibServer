@@ -54,6 +54,7 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 
 // Config can be unmarshaled from both YAML and JSON.
 type Config struct {
+	ReusePort   bool   `yaml:"ReusePort" json:"ReusePort"`
 	HTTP3       bool   `yaml:"HTTP3" json:"HTTP3"`
 	MetricsAddr string `yaml:"MetricsAddr" json:"MetricsAddr"`
 

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -57,6 +58,9 @@ func (c *Config) Prepared() (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if c.ReusePort && runtime.GOOS != "linux" {
+		return fmt.Errorf("ReusePort requires Linux")
+	}
 	if c.MaxIdleConns < 0 {
 		return fmt.Errorf("MaxIdleConns must not be negative")
 	}
@@ -112,6 +116,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	for i, b := range c.Backends {
+		if c.ReusePort && b.ACME != nil {
+			return fmt.Errorf("Backends[%d].ACME cannot share challenge state between ReusePort workers", i)
+		}
 		if err := validateBackend(b); err != nil {
 			return fmt.Errorf("Backends[%d] (%s): %w", i, b.Hostname, err)
 		}

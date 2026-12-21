@@ -44,6 +44,8 @@ Terminating hosts accept HTTP/1.0, HTTP/1.1 and HTTP/2 over TCP. To add HTTP/3, 
 
 See [automatic certificates with ACME](docs/acme.md) for opt-in issuance and renewal on exact hostnames.
 
+For deployment tuning, see [multiple Linux workers](docs/configuration.md#multiple-linux-workers) and [TCP pass-through](docs/configuration.md#tcp-pass-through).
+
 ## Getting Started
 
 ### Configure the proxy

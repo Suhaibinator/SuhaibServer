@@ -29,6 +29,7 @@ type staticRoutes struct {
 	backends  map[string]*backend.Backend
 	transport *http.Transport
 	http3     bool
+	reusePort bool
 }
 
 func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticRoutes {
@@ -36,7 +37,12 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 		MaxReadSize: cfg.SniSniffer.MaxReadSize,
 		Timeout:     cfg.SniSniffer.Timeout.Duration,
 	}
-	routes := &staticRoutes{Proxy: backend.NewProxy(sniffer, backends, nil), backends: backends, http3: cfg.HTTP3}
+	routes := &staticRoutes{
+		Proxy:     backend.NewProxy(sniffer, backends, nil),
+		backends:  backends,
+		http3:     cfg.HTTP3,
+		reusePort: cfg.ReusePort,
+	}
 	// Clone the standard transport to retain its dial, proxy and HTTP/2
 	// settings. A custom RoundTripper installed by an embedder stays caller-owned.
 	base, _ := http.DefaultTransport.(*http.Transport)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"syscall"
 	"testing"
@@ -67,4 +68,27 @@ func TestReusePortUDP(t *testing.T) {
 	require.Equal(t, addr, second.LocalAddr().String())
 	requireReusePort(t, first)
 	requireReusePort(t, second)
+}
+
+func TestReusePortPublicListenersOnly(t *testing.T) {
+	cfg := &Config{
+		ReusePort: true, HTTP3: true, HttpPort: "0", HttpsPort: "0", MetricsAddr: "127.0.0.1:0",
+		Backends: []BackendConfig{{Hostname: "example.org", OriginServer: "localhost", OriginPort: "443"}},
+	}
+	// The two public TCP listeners should bind successfully before the
+	// unshared listener factory sees the metrics address.
+	stop := errors.New("stop at metrics bind")
+	err := run(t.Context(), cfg, func(network, address string) (net.Listener, error) {
+		require.Equal(t, "tcp", network)
+		require.Equal(t, cfg.MetricsAddr, address)
+		return nil, stop
+	}, defaultGrace)
+	require.ErrorIs(t, err, stop)
+
+	routes := newStaticRoutes(cfg, nil)
+	service, err := listenHTTP3("127.0.0.1:0", routes)
+	require.NoError(t, err)
+	require.NotNil(t, service)
+	defer service.close()
+	requireReusePort(t, service.transport.Conn)
 }

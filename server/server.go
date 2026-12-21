@@ -82,13 +82,22 @@ func runWithReload(ctx context.Context, cfg *Config, listen func(network, addres
 	restore := zap.ReplaceGlobals(logger)
 	defer restore()
 
+	// Only public sockets may be shared. Metrics belong to one process.
+	listenPublic := listen
+	if cfg.ReusePort {
+		lc := reusePortConfig()
+		listenPublic = func(network, address string) (net.Listener, error) {
+			return lc.Listen(ctx, network, address)
+		}
+	}
+
 	// Bind both ports before starting either accept loop. A failed startup
 	// must never leave a redirect listener behind in the embedding process.
-	httpLn, err := listen("tcp", ":"+cfg.HttpPort)
+	httpLn, err := listenPublic("tcp", ":"+cfg.HttpPort)
 	if err != nil {
 		return fmt.Errorf("listen HTTP on port %s: %w", cfg.HttpPort, err)
 	}
-	httpsLn, err := listen("tcp", ":"+cfg.HttpsPort)
+	httpsLn, err := listenPublic("tcp", ":"+cfg.HttpsPort)
 	if err != nil {
 		_ = httpLn.Close()
 		return fmt.Errorf("listen HTTPS on port %s: %w", cfg.HttpsPort, err)
