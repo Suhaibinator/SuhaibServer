@@ -349,6 +349,19 @@ func TestDirectH1FallbackAndHTTP2Handoff(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "GET:/big:", string(body))
 
+	// 3b. HTTP/1.0 without Host falls back to net/http and preserves r.TLS.ServerName.
+	h10Conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
+	h10RD := bufio.NewReader(h10Conn)
+	_, err = io.WriteString(h10Conn, "GET /h10 HTTP/1.0\r\n\r\n")
+	require.NoError(t, err)
+	resp, err = http.ReadResponse(h10RD, nil)
+	require.NoError(t, err)
+	body, err = io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err)
+	require.Equal(t, "one.test", resp.Header.Get("X-Host"))
+	require.Equal(t, "GET:/h10:", string(body))
+
 	// 4. ALPN h2 hands off cleanly to plainHTTPServer and serves HTTP/2 requests.
 	h2Conn := dialDirectH1TLS(t, addr, roots, "h2")
 	require.Equal(t, "h2", h2Conn.ConnectionState().NegotiatedProtocol)

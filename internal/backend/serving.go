@@ -29,6 +29,33 @@ func (h altSvcHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.b.serveHTTP(w, r)
 }
 
+type replayTLSStateKey struct{}
+
+type plainHTTPHandler struct {
+	next http.Handler
+}
+
+// Preserve Request.TLS on HTTP/1.1 fallback connections across Go versions
+// where net/http only populates Request.TLS for concrete *tls.Conn values.
+func (h plainHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.TLS == nil {
+		if st, ok := r.Context().Value(replayTLSStateKey{}).(*tls.ConnectionState); ok {
+			r.TLS = st
+		}
+	}
+	h.next.ServeHTTP(w, r)
+}
+
+type plainConnTrack struct {
+	ctx  context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (t *plainConnTrack) finish() {
+	t.once.Do(func() { close(t.done) })
+}
+
 func (b *Backend) newHTTPHandler(localAddr net.Addr) http.Handler {
 	if b.AdvertiseHTTP3 && localAddr != nil {
 		_, port, _ := net.SplitHostPort(localAddr.String())
@@ -96,8 +123,9 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
 			server: &http.Server{
-				Handler:           b.newHTTPHandler(tlsConn.LocalAddr()),
-				ConnContext:       plainConnectionContext,
+				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
+				ConnContext:       b.plainConnectionContext,
+				ConnState:         b.plainConnState,
 				ReadHeaderTimeout: 10 * time.Second,
 			},
 			listener: newConnectionListener(tlsConn.LocalAddr()),
@@ -114,6 +142,34 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 	if s == nil {
 		_ = tlsConn.Close()
 		return http.ErrServerClosed
+	}
+
+	// Pass concrete *tls.Conn for ALPN "h2" so net/http dispatches HTTP/2 on
+	// both Go 1.26 (concrete *tls.Conn assertion) and Go 1.27+ without wrapper overhead.
+	if state.NegotiatedProtocol == "h2" && len(prefix) == 0 {
+		track := &plainConnTrack{ctx: ctx, done: make(chan struct{})}
+		b.plainConnsMu.Lock()
+		if b.plainConns == nil {
+			b.plainConns = make(map[*tls.Conn]*plainConnTrack)
+		}
+		b.plainConns[tlsConn] = track
+		b.plainConnsMu.Unlock()
+
+		stop := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
+		defer stop()
+		select {
+		case s.listener.incoming <- tlsConn:
+			<-track.done
+			return nil
+		case <-s.listener.closed:
+			b.finishPlainConn(tlsConn)
+			_ = tlsConn.Close()
+			<-s.done
+			if errors.Is(s.err, http.ErrServerClosed) {
+				return nil
+			}
+			return s.err
+		}
 	}
 
 	c := &replayTLSConn{
@@ -137,6 +193,41 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 			return nil
 		}
 		return s.err
+	}
+}
+
+func (b *Backend) plainConnectionContext(base context.Context, conn net.Conn) context.Context {
+	if raw, ok := conn.(*replayTLSConn); ok {
+		ctx := context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
+		return context.WithValue(ctx, replayTLSStateKey{}, &raw.state)
+	}
+	if tc, ok := conn.(*tls.Conn); ok {
+		b.plainConnsMu.Lock()
+		track := b.plainConns[tc]
+		b.plainConnsMu.Unlock()
+		if track != nil {
+			return context.WithValue(track.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
+		}
+	}
+	return base
+}
+
+func (b *Backend) plainConnState(conn net.Conn, state http.ConnState) {
+	if state != http.StateClosed {
+		return
+	}
+	if tc, ok := conn.(*tls.Conn); ok {
+		b.finishPlainConn(tc)
+	}
+}
+
+func (b *Backend) finishPlainConn(tc *tls.Conn) {
+	b.plainConnsMu.Lock()
+	track := b.plainConns[tc]
+	delete(b.plainConns, tc)
+	b.plainConnsMu.Unlock()
+	if track != nil {
+		track.finish()
 	}
 }
 
@@ -181,6 +272,12 @@ func (b *Backend) Shutdown(ctx context.Context) error {
 		b.directMu.Unlock()
 		<-done
 	}
+	b.directMu.Lock()
+	if b.directMonStop != nil {
+		close(b.directMonStop)
+		b.directMonStop = nil
+	}
+	b.directMu.Unlock()
 	return err
 }
 
@@ -201,11 +298,6 @@ func shutdownHTTPServer(ctx context.Context, s *backendHTTPServer) error {
 // matters after hijacking, when net/http no longer cancels a stalled upgrade.
 func connectionContext(base context.Context, conn net.Conn) context.Context {
 	raw := conn.(*tls.Conn).NetConn().(*trackedConn)
-	return context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
-}
-
-func plainConnectionContext(base context.Context, conn net.Conn) context.Context {
-	raw := conn.(*replayTLSConn)
 	return context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
 }
 

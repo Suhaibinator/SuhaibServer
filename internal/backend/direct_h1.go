@@ -24,20 +24,66 @@ import (
 const (
 	directH1ReadHeaderTimeout = 10 * time.Second
 	directH1MaxFastHeader     = 4096
+	directH1MonitorInterval   = 50 * time.Millisecond
 )
 
+var aLongTimeAgo = time.Unix(1, 0)
+
+type directH1Scratch struct {
+	originReqBuf []byte
+	outBuf       []byte
+}
+
+var directH1ScratchPool = sync.Pool{New: func() any {
+	return &directH1Scratch{
+		originReqBuf: make([]byte, 0, directH1MaxFastHeader+256),
+		outBuf:       make([]byte, 0, directH1MaxFastHeader),
+	}
+}}
+
+func (s *directH1Scratch) release() {
+	clear(s.originReqBuf[:cap(s.originReqBuf)])
+	clear(s.outBuf[:cap(s.outBuf)])
+	s.originReqBuf = s.originReqBuf[:0]
+	// Avoid retaining oversized write buffers beyond 16 KiB.
+	if cap(s.outBuf) > responseBufferSize {
+		s.outBuf = make([]byte, 0, directH1MaxFastHeader)
+	} else {
+		s.outBuf = s.outBuf[:0]
+	}
+	directH1ScratchPool.Put(s)
+}
+
 // directH1Conn owns one persistent TLS HTTP/1.1 client connection on the
-// direct-forwarding fast path. All per-request buffers live on the connection
-// so steady-state GET/HEAD forwarding allocates zero objects per request.
+// direct-forwarding fast path. Per-request scratch buffers are held while the
+// connection is active (zero allocations per request) and automatically
+// returned to directH1ScratchPool if the connection sits idle.
 type directH1Conn struct {
 	tlsConn      *tls.Conn
 	rbuf         []byte
 	originReqBuf []byte
 	outBuf       []byte
 
+	scratch      atomic.Pointer[directH1Scratch]
 	idle         atomic.Bool
 	canceled     atomic.Bool
 	activeOrigin atomic.Pointer[directConn]
+
+	// originWaitSeq is odd while waiting on an origin exchange and even otherwise.
+	// The backend monitor uses it to attach a client-disconnect probe only for
+	// slow origin requests (>50-100 ms), keeping fast requests zero-overhead.
+	originWaitSeq atomic.Uint64
+	lastWaitSeq   uint64 // owned exclusively by the backend monitor goroutine
+	idleTicks     uint8  // owned exclusively by the backend monitor goroutine
+
+	probeActive   atomic.Bool
+	probeStopping atomic.Bool
+	probeMu       sync.Mutex
+	probeRunning  bool
+	probeDone     chan struct{}
+	probeBuf      [1]byte
+	probeByte     byte
+	hasProbeByte  bool
 }
 
 func (h *directH1Conn) forceClose() {
@@ -70,6 +116,152 @@ func (h *directH1Conn) releaseOrigin(c *directConn, dt *directTransport) {
 		return
 	}
 	dt.put(c)
+}
+
+func (h *directH1Conn) beginOriginWait() {
+	h.originWaitSeq.Add(1)
+}
+
+func (h *directH1Conn) endOriginWait() {
+	h.originWaitSeq.Add(1)
+}
+
+// startClientProbe is called by the backend monitor when a single request has
+// stayed in an origin exchange across two monitor ticks (50-100 ms).
+func (h *directH1Conn) startClientProbe(seq uint64) {
+	h.probeMu.Lock()
+	if h.probeRunning || h.canceled.Load() {
+		h.probeMu.Unlock()
+		return
+	}
+	// Dekker barrier paired with endOriginWait() + probeActive.Load() in serveLoop:
+	// store probeActive=true before re-checking originWaitSeq.
+	h.probeActive.Store(true)
+	if h.originWaitSeq.Load() != seq {
+		h.probeActive.Store(false)
+		h.probeMu.Unlock()
+		return
+	}
+	h.probeRunning = true
+	h.probeStopping.Store(false)
+	h.hasProbeByte = false
+	done := make(chan struct{})
+	h.probeDone = done
+	h.probeMu.Unlock()
+
+	go func() {
+		defer close(done)
+		n, err := h.tlsConn.Read(h.probeBuf[:])
+		if n > 0 {
+			h.probeByte = h.probeBuf[0]
+			h.hasProbeByte = true
+			return
+		}
+		if err != nil && !h.probeStopping.Load() {
+			// The client disconnected (TLS close_notify / EOF / RST) while
+			// waiting for the origin. Abort the in-flight origin request.
+			h.forceClose()
+		}
+	}()
+}
+
+// stopClientProbe aborts any active disconnect probe before serveLoop reads the
+// next request from h.tlsConn, returning any single pipelined byte read.
+func (h *directH1Conn) stopClientProbe() (byte, bool) {
+	h.probeMu.Lock()
+	if !h.probeRunning {
+		h.probeActive.Store(false)
+		h.probeMu.Unlock()
+		return 0, false
+	}
+	h.probeStopping.Store(true)
+	done := h.probeDone
+	_ = h.tlsConn.SetReadDeadline(aLongTimeAgo)
+	h.probeMu.Unlock()
+
+	<-done
+
+	h.probeMu.Lock()
+	b, has := h.probeByte, h.hasProbeByte
+	h.hasProbeByte = false
+	h.probeRunning = false
+	h.probeDone = nil
+	h.probeStopping.Store(false)
+	h.probeActive.Store(false)
+	h.probeMu.Unlock()
+
+	if !h.canceled.Load() {
+		_ = h.tlsConn.SetReadDeadline(time.Time{})
+	}
+	return b, has
+}
+
+// ensureDirectMonitorLocked starts a single lightweight monitor goroutine while
+// at least one direct HTTP/1.1 connection is active. Caller holds b.directMu.
+func (b *Backend) ensureDirectMonitorLocked() {
+	if b.directMonStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	b.directMonStop = stop
+	go b.runDirectMonitor(stop)
+}
+
+func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
+	ticker := time.NewTicker(directH1MonitorInterval)
+	defer ticker.Stop()
+	var conns []*directH1Conn
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			b.directMu.Lock()
+			if len(b.directConns) == 0 {
+				if b.directMonStop == stop {
+					b.directMonStop = nil
+				}
+				b.directMu.Unlock()
+				return
+			}
+			conns = conns[:0]
+			for h := range b.directConns {
+				conns = append(conns, h)
+			}
+			b.directMu.Unlock()
+
+			for _, h := range conns {
+				// Reclaim per-connection scratch buffers after sitting idle for
+				// two ticks (~50-100 ms) so thousands of idle connections hold
+				// only their 4 KiB read buffer.
+				if h.idle.Load() {
+					if h.idleTicks < 2 {
+						h.idleTicks++
+					}
+					if h.idleTicks >= 2 {
+						if sc := h.scratch.Swap(nil); sc != nil {
+							sc.release()
+						}
+					}
+					h.lastWaitSeq = 0
+					continue
+				}
+				h.idleTicks = 0
+
+				seq := h.originWaitSeq.Load()
+				if seq&1 == 1 {
+					if seq == h.lastWaitSeq && !h.probeActive.Load() {
+						h.startClientProbe(seq)
+					} else {
+						h.lastWaitSeq = seq
+					}
+				} else {
+					h.lastWaitSeq = 0
+				}
+			}
+			clear(conns)
+		}
+	}
 }
 
 func (b *Backend) canServeDirectH1() bool {
@@ -130,6 +322,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 		b.directConns = make(map[*directH1Conn]struct{})
 	}
 	b.directConns[h] = struct{}{}
+	b.ensureDirectMonitorLocked()
 	b.directWG.Add(1)
 	b.directMu.Unlock()
 
@@ -180,17 +373,21 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 
 	h.rbuf = make([]byte, directH1MaxFastHeader)
-	h.originReqBuf = make([]byte, 0, directH1MaxFastHeader+256)
-	h.outBuf = make([]byte, 0, directH1MaxFastHeader)
+	sc := directH1ScratchPool.Get().(*directH1Scratch)
+	h.scratch.Store(sc)
 
 	stop := context.AfterFunc(ctx, h.forceClose)
 	handoff := h.serveLoop(b, ctx, remoteIP)
 	stop()
+	if h.probeActive.Load() {
+		_, _ = h.stopClientProbe()
+	}
 	unregister()
 
+	if sc := h.scratch.Swap(nil); sc != nil {
+		sc.release()
+	}
 	clear(h.rbuf)
-	clear(h.originReqBuf[:cap(h.originReqBuf)])
-	clear(h.outBuf[:cap(h.outBuf)])
 
 	if handoff != nil && !b.draining.Load() && ctx.Err() == nil {
 		return b.handoffToPlainHTTP(ctx, tlsConn, state, handoff)
@@ -285,15 +482,51 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 			return nil
 		}
 
+		// Acquire exclusive ownership of per-connection scratch buffers (re-fetching
+		// from the pool only if the monitor reclaimed them while idle).
+		sc := h.scratch.Swap(nil)
+		if sc == nil {
+			sc = directH1ScratchPool.Get().(*directH1Scratch)
+		}
+		h.originReqBuf = sc.originReqBuf[:0]
+		h.outBuf = sc.outBuf[:0]
+
 		method, isHEAD, eligible := h.parseAndStageOriginReq(h.rbuf[:hdrEnd+4], fwdSuffix, dt.base.DisableCompression)
 		if !eligible {
+			sc.originReqBuf = h.originReqBuf[:0]
+			sc.outBuf = h.outBuf[:0]
+			sc.release()
 			// Hand off every buffered byte untouched to standard net/http before
 			// touching any origin connection.
 			return append([]byte(nil), h.rbuf[:rend]...)
 		}
 		rstart = hdrEnd + 4
 
-		if !h.exchangeAndWrite(ctx, dt, method, isHEAD, altSvcLine) {
+		h.beginOriginWait()
+		keep := h.exchangeAndWrite(ctx, dt, method, isHEAD, altSvcLine)
+		h.endOriginWait()
+
+		sc.originReqBuf = h.originReqBuf[:0]
+		sc.outBuf = h.outBuf[:0]
+		h.originReqBuf = nil
+		h.outBuf = nil
+		h.scratch.Store(sc)
+
+		if h.probeActive.Load() {
+			if pb, ok := h.stopClientProbe(); ok {
+				if rstart == rend {
+					rstart, rend = 0, 0
+				} else if rend == len(h.rbuf) {
+					copy(h.rbuf, h.rbuf[rstart:rend])
+					rend -= rstart
+					rstart = 0
+				}
+				h.rbuf[rend] = pb
+				rend++
+			}
+		}
+
+		if !keep {
 			return nil
 		}
 	}
@@ -447,22 +680,48 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 	return method, isHEAD, true
 }
 
+var validFastPathByte = func() [256]bool {
+	var t [256]bool
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	for _, c := range []byte("-_.~!$&'()*+,;=:@/%") {
+		t[c] = true
+	}
+	return t
+}()
+
 func validFastRequestURI(uri []byte) bool {
 	if len(uri) == 0 || uri[0] != '/' {
+		return false
+	}
+	// Protocol-relative paths (//host/path) are parsed by url.ParseRequestURI
+	// with a non-empty Host; fall back to net/http for exact parity.
+	if len(uri) >= 2 && uri[1] == '/' {
 		return false
 	}
 	inQuery := false
 	for i := 0; i < len(uri); i++ {
 		c := uri[i]
-		if c <= ' ' || c >= 0x7f || c == '#' {
-			return false
-		}
-		if c == '?' {
-			inQuery = true
-		} else if c == '%' && !inQuery {
-			if i+2 >= len(uri) || !isHexDigit(uri[i+1]) || !isHexDigit(uri[i+2]) {
+		if !inQuery {
+			if c == '?' {
+				inQuery = true
+				continue
+			}
+			if !validFastPathByte[c] {
 				return false
 			}
+			if c == '%' && (i+2 >= len(uri) || !isHexDigit(uri[i+1]) || !isHexDigit(uri[i+2])) {
+				return false
+			}
+		} else if c <= ' ' || c >= 0x7f || c == '#' {
+			return false
 		}
 	}
 	return true
@@ -525,7 +784,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 		if h.canceled.Load() {
 			return false
 		}
-		return h.writeBadGateway(lastErr, altSvcLine)
+		return h.writeBadGateway(lastErr, isHEAD, altSvcLine)
 	}
 
 	buffered, _ := c.br.Peek(c.br.Buffered())
@@ -640,7 +899,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 	return true
 }
 
-func (h *directH1Conn) writeBadGateway(err error, altSvcLine []byte) bool {
+func (h *directH1Conn) writeBadGateway(err error, isHEAD bool, altSvcLine []byte) bool {
 	msg := err.Error()
 	out := h.outBuf[:0]
 	out = append(out, "HTTP/1.1 502 Bad Gateway\r\n"...)
@@ -648,11 +907,18 @@ func (h *directH1Conn) writeBadGateway(err error, altSvcLine []byte) bool {
 		out = append(out, altSvcLine...)
 	}
 	out = append(out, cachedDateHeader()...)
-	out = append(out, "Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: "...)
-	out = strconv.AppendInt(out, int64(len(msg)+1), 10)
-	out = append(out, "\r\n\r\n"...)
-	out = append(out, msg...)
-	out = append(out, '\n')
+	out = append(out, "Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n"...)
+	if !isHEAD {
+		out = append(out, "Content-Length: "...)
+		out = strconv.AppendInt(out, int64(len(msg)+1), 10)
+		out = append(out, "\r\n\r\n"...)
+		out = append(out, msg...)
+		out = append(out, '\n')
+	} else {
+		// RFC 9110 section 9.3.2: HEAD responses MUST NOT carry a body.
+		// Match net/http's http.Error, which omits Content-Length and body on HEAD.
+		out = append(out, "\r\n"...)
+	}
 	_, werr := h.tlsConn.Write(out)
 	h.outBuf = out[:0]
 	return werr == nil
@@ -682,7 +948,7 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 			if h.canceled.Load() {
 				return false
 			}
-			return h.writeBadGateway(err, altSvcLine)
+			return h.writeBadGateway(err, isHEAD, altSvcLine)
 		}
 		if resp.StatusCode >= 200 {
 			c.in.N = 1<<63 - 1
@@ -691,7 +957,7 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 		if resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode < 100 {
 			_ = resp.Body.Close()
 			h.discardOrigin(c)
-			return h.writeBadGateway(errors.New("unexpected HTTP response"), altSvcLine)
+			return h.writeBadGateway(errors.New("unexpected HTTP response"), isHEAD, altSvcLine)
 		}
 		// Forward 1xx informational response (e.g. 103 Early Hints).
 		_, _ = fmt.Fprintf(bw, "HTTP/1.1 %03d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
@@ -805,7 +1071,9 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 		return true
 	}
 
-	// Unknown length / chunked / trailers: stream using HTTP/1.1 chunked encoding.
+	// Unknown length / chunked / trailers: stream using HTTP/1.1 chunked encoding
+	// and flush headers and each chunk immediately (matching ReverseProxy's
+	// ContentLength == -1 immediate-flush behavior).
 	resp.Header.Del("Content-Length")
 	_, _ = bw.WriteString("Transfer-Encoding: chunked\r\n")
 	if len(resp.Trailer) > 0 {
@@ -820,11 +1088,9 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 	}
 	_ = resp.Header.Write(bw)
 	_, _ = bw.WriteString("\r\n")
-	if isSSE {
-		if err := bw.Flush(); err != nil {
-			h.discardOrigin(c)
-			return false
-		}
+	if err := bw.Flush(); err != nil {
+		h.discardOrigin(c)
+		return false
 	}
 
 	cw := httputil.NewChunkedWriter(bw)
@@ -838,11 +1104,9 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 				h.discardOrigin(c)
 				return false
 			}
-			if isSSE {
-				if ferr := bw.Flush(); ferr != nil {
-					h.discardOrigin(c)
-					return false
-				}
+			if ferr := bw.Flush(); ferr != nil {
+				h.discardOrigin(c)
+				return false
 			}
 		}
 		if rerr != nil {
@@ -877,10 +1141,8 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 	return true
 }
 
-// replayTLSConn hands an already-handshaked *tls.Conn (plus any unconsumed
-// plaintext prefix) to net/http.Server.Serve. Implementing ConnectionState
-// causes both net/http's HTTP/1.1 and HTTP/2 servers to populate Request.TLS
-// and dispatch ALPN "h2" without repeating the TLS handshake.
+// replayTLSConn hands an already-handshaked *tls.Conn plus any unconsumed
+// plaintext prefix to net/http.Server.Serve for HTTP/1.1 fallback.
 type replayTLSConn struct {
 	net.Conn
 	tlsConn *tls.Conn

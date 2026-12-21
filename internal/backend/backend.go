@@ -47,6 +47,8 @@ type Backend struct {
 	httpServer      *backendHTTPServer
 	startPlainHTTP  sync.Once
 	plainHTTPServer *backendHTTPServer
+	plainConnsMu    sync.Mutex
+	plainConns      map[*tls.Conn]*plainConnTrack
 
 	directTLSOnce sync.Once
 	directTLS     *tls.Config
@@ -54,6 +56,7 @@ type Backend struct {
 	draining      atomic.Bool
 	directMu      sync.Mutex
 	directConns   map[*directH1Conn]struct{}
+	directMonStop chan struct{}
 	directWG      sync.WaitGroup
 }
 
