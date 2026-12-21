@@ -56,6 +56,10 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 type Config struct {
 	MetricsAddr string `yaml:"MetricsAddr" json:"MetricsAddr"`
 
+	// Shared HTTP origin pool for this configuration. Zero selects the default.
+	MaxIdleConns        int `yaml:"MaxIdleConns" json:"MaxIdleConns"`
+	MaxIdleConnsPerHost int `yaml:"MaxIdleConnsPerHost" json:"MaxIdleConnsPerHost"`
+
 	SniSniffer SniSnifferConfig `yaml:"SniSniffer" json:"SniSniffer"`
 	Backends   []BackendConfig  `yaml:"Backends"   json:"Backends"`
 	HttpsPort  string           `yaml:"HttpsPort"       json:"HttpsPort"`

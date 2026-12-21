@@ -17,7 +17,9 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 	if !bcfg.MTLSEnabled {
 		zap.L().Debug("mTLS not enabled globally; returning false always.")
 		return func(u *url.URL) bool {
-			zap.L().Debug("mTLSLogic => false", zap.String("url", u.String()))
+			if ce := zap.L().Check(zap.DebugLevel, "mTLSLogic => false"); ce != nil {
+				ce.Write(zap.String("url", u.String()))
+			}
 			return false
 		}
 	}
@@ -26,7 +28,9 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 	if bcfg.MTLSPolicy == nil {
 		zap.L().Debug("mTLS is enabled but policy is nil; returning true always.")
 		return func(u *url.URL) bool {
-			zap.L().Debug("mTLSLogic => true", zap.String("url", u.String()))
+			if ce := zap.L().Check(zap.DebugLevel, "mTLSLogic => true"); ce != nil {
+				ce.Write(zap.String("url", u.String()))
+			}
 			return true
 		}
 	}
@@ -43,31 +47,37 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 	)
 
 	return func(u *url.URL) bool {
-		zap.L().Debug("Checking mTLS requirement for URL", zap.String("url", u.String()))
+		if ce := zap.L().Check(zap.DebugLevel, "Checking mTLS requirement for URL"); ce != nil {
+			ce.Write(zap.String("url", u.String()))
+		}
 
 		matchesException := false
 
 		// Check path prefixes
 		for prefix := range pathSet {
 			if strings.HasPrefix(u.Path, prefix) {
-				zap.L().Debug("URL path has prefix => exception match",
-					zap.String("path", u.Path),
-					zap.String("prefix", prefix),
-				)
+				if ce := zap.L().Check(zap.DebugLevel, "URL path has prefix => exception match"); ce != nil {
+					ce.Write(
+						zap.String("path", u.Path),
+						zap.String("prefix", prefix),
+					)
+				}
 				matchesException = true
 				break
 			}
 		}
 
 		// If no path matched, check query params
-		if !matchesException {
+		if !matchesException && len(querySet) != 0 && u.RawQuery != "" {
 			q := u.Query()
 			for param := range querySet {
 				if q.Has(param) {
-					zap.L().Debug("URL query has param => exception match",
-						zap.Any("query", q),
-						zap.String("param", param),
-					)
+					if ce := zap.L().Check(zap.DebugLevel, "URL query has param => exception match"); ce != nil {
+						ce.Write(
+							zap.Any("query", q),
+							zap.String("param", param),
+						)
+					}
 					matchesException = true
 					break
 				}
@@ -79,13 +89,14 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 			result = !defaultMTLS
 		}
 
-		zap.L().Debug("mTLS decision",
-			zap.String("url", u.String()),
-			zap.Bool("requireMTLS", result),
-			zap.Bool("defaultMTLS", defaultMTLS),
-			zap.Bool("matchesException", matchesException),
-		)
-
+		if ce := zap.L().Check(zap.DebugLevel, "mTLS decision"); ce != nil {
+			ce.Write(
+				zap.String("url", u.String()),
+				zap.Bool("requireMTLS", result),
+				zap.Bool("defaultMTLS", defaultMTLS),
+				zap.Bool("matchesException", matchesException),
+			)
+		}
 		return result
 	}
 }

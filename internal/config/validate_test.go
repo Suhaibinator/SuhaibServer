@@ -26,6 +26,7 @@ func TestLoadConfigStrict(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
+			cfg.MaxIdleConns != 256 || cfg.MaxIdleConnsPerHost != 128 ||
 			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 4096 || cfg.SniSniffer.Timeout.Duration != 5*time.Second {
 			t.Fatalf("unexpected settings: %+v", cfg)
 		}
@@ -55,6 +56,8 @@ func TestInvalidConfigurations(t *testing.T) {
 		{"SniSniffer.MaxReadSize", "SniSniffer: {MaxReadSize: -1}"},
 		{"SniSniffer.MaxReadSize", "SniSniffer: {MaxReadSize: 61}"},
 		{"SniSniffer.Timeout", "SniSniffer: {Timeout: -1s}"},
+		{"MaxIdleConns", "MaxIdleConns: -1"},
+		{"MaxIdleConnsPerHost", "MaxIdleConnsPerHost: -1"},
 		{"LogLevel", "LogLevel: noisy"},
 		{"OriginServer", "Backends: [{Hostname: example.com, OriginServer: 'http://example.com'}]"},
 		{"OriginScheme", "Backends: [{Hostname: example.com, OriginScheme: ftp}]"},
