@@ -67,22 +67,20 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 
 	zap.S().Infof("Connection from %s with SNI=%q", conn.RemoteAddr(), sni)
 
-	// Create a PeekedConn so further reads see the same initial bytes
-	pconn := proxy_router.NewPeekedConn(conn, peekedData)
-
 	// Look up the matching backend
-	chosenBackend := p.lookupBackend(sni)
+	chosenBackend := p.LookupSNI(sni)
 	if chosenBackend == nil {
 		if p.defaultBck != nil {
 			chosenBackend = p.defaultBck
 			zap.S().Infof("No direct match for SNI=%q, using default backend", sni)
 		} else {
 			zap.S().Warnf("No route for SNI=%q; closing connection.", sni)
-			pconn.Close()
+			conn.Close()
 			return
 		}
 	}
 
+	pconn := chosenBackend.replayConn(conn, peekedData)
 	// A terminating backend still needs the handshake deadline. A tunnel
 	// must outlive both the read deadline from SniffSNI and the write deadline.
 	if !chosenBackend.TerminateTLS {
@@ -99,6 +97,14 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 	}
 }
 
+func (b *Backend) replayConn(conn net.Conn, prefix []byte) net.Conn {
+	pc := proxy_router.NewPeekedConn(conn, prefix)
+	if b.TCPSplice && !b.TerminateTLS {
+		return pc.WithSplice()
+	}
+	return pc
+}
+
 // GetBackend resolves an HTTP host, which may include an explicit port.
 func (p *Proxy) GetBackend(host string) *Backend {
 	name, port, hasPort := strings.Cut(host, ":")
@@ -107,12 +113,12 @@ func (p *Proxy) GetBackend(host string) *Backend {
 			return nil
 		}
 	}
-	return p.lookupBackend(name)
+	return p.LookupSNI(name)
 }
 
-// lookupBackend matches SNI and HTTP using the same DNS rules. Only the
+// LookupSNI matches SNI and HTTP using the same DNS rules. Only the
 // leftmost label can be replaced, so there is at most one wildcard candidate.
-func (p *Proxy) lookupBackend(host string) *Backend {
+func (p *Proxy) LookupSNI(host string) *Backend {
 	name, ok := config.NormalizeHostname(host)
 	if !ok {
 		return nil

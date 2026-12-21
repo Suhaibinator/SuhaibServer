@@ -9,6 +9,7 @@ import (
 
 // Configuration types for programs embedding SuhaibServer.
 type (
+	ACMEConfig       = config.ACMEConfig
 	Config           = config.Config
 	BackendConfig    = config.BackendConfig
 	OriginConfig     = config.OriginConfig

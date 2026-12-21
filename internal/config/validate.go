@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,6 +35,12 @@ func (c *Config) Prepared() (*Config, error) {
 	if cfg.SniSniffer.Timeout.Duration == 0 {
 		cfg.SniSniffer.Timeout.Duration = 5 * time.Second
 	}
+	if cfg.MaxIdleConns == 0 {
+		cfg.MaxIdleConns = 256
+	}
+	if cfg.MaxIdleConnsPerHost == 0 {
+		cfg.MaxIdleConnsPerHost = 128
+	}
 	if cfg.CertsPath == "" {
 		cfg.CertsPath = "/etc/certs"
 	}
@@ -51,6 +58,15 @@ func (c *Config) Prepared() (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if c.ReusePort && runtime.GOOS != "linux" {
+		return fmt.Errorf("ReusePort requires Linux")
+	}
+	if c.MaxIdleConns < 0 {
+		return fmt.Errorf("MaxIdleConns must not be negative")
+	}
+	if c.MaxIdleConnsPerHost < 0 {
+		return fmt.Errorf("MaxIdleConnsPerHost must not be negative")
+	}
 	if c.LogLevel != "" {
 		if _, err := zapcore.ParseLevel(strings.ToLower(c.LogLevel)); err != nil {
 			return fmt.Errorf("LogLevel: %w", err)
@@ -100,6 +116,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	for i, b := range c.Backends {
+		if c.ReusePort && b.ACME != nil {
+			return fmt.Errorf("Backends[%d].ACME cannot share challenge state between ReusePort workers", i)
+		}
 		if err := validateBackend(b); err != nil {
 			return fmt.Errorf("Backends[%d] (%s): %w", i, b.Hostname, err)
 		}
@@ -134,6 +153,9 @@ func validateOrigin(b BackendConfig) error {
 }
 
 func validateBackend(b BackendConfig) error {
+	if err := b.ValidateACME(); err != nil {
+		return err
+	}
 	if err := b.ValidateOrigins(); err != nil {
 		return err
 	}
@@ -146,7 +168,10 @@ func validateBackend(b BackendConfig) error {
 		}
 		return nil
 	}
-	if b.TLSCertFile == "" || b.TLSKeyFile == "" {
+	if b.TCPSplice {
+		return fmt.Errorf("TCPSplice requires TerminateTLS: false")
+	}
+	if b.ACME == nil && (b.TLSCertFile == "" || b.TLSKeyFile == "") {
 		return fmt.Errorf("TlsCertFile and TlsKeyFile are required for TerminateTLS")
 	}
 	if b.MTLSEnabled && b.RootCAFile == "" {

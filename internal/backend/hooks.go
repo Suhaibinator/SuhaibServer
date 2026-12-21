@@ -1,0 +1,97 @@
+package backend
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"go.uber.org/zap"
+)
+
+func (b *Backend) buildRequestContext(r *http.Request, remoteIP string, peerCerts []*x509.Certificate) hooks.RequestCtx {
+	var clientCert *hooks.ClientCert
+	if len(peerCerts) > 0 {
+		fp := sha256.Sum256(peerCerts[0].Raw)
+		clientCert = &hooks.ClientCert{
+			Leaf:        peerCerts[0],
+			Chain:       peerCerts,
+			Fingerprint: hex.EncodeToString(fp[:]),
+		}
+	}
+
+	traceID := r.Header.Get("X-Request-Id")
+	if traceID == "" {
+		traceID = fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+
+	return hooks.RequestCtx{
+		Req:        r,
+		Host:       r.Host,
+		Path:       r.URL.Path,
+		TraceID:    traceID,
+		ClientIP:   remoteIP,
+		Meta:       map[string]string{},
+		ClientCert: clientCert,
+	}
+}
+
+func (b *Backend) runRequestHooks(ctx context.Context, reqCtx hooks.RequestCtx) error {
+	for _, rh := range b.hookPlan.Request {
+		if !rh.Matcher.Matches(reqCtx) {
+			continue
+		}
+		if err := b.executeHook(ctx, rh, reqCtx, hooks.ResponseCtx{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Backend) runCompletionHooks(ctx context.Context, respCtx hooks.ResponseCtx) {
+	for _, rh := range b.hookPlan.Completion {
+		if !rh.Matcher.Matches(respCtx.ReqCtx) {
+			continue
+		}
+		if err := b.executeHook(ctx, rh, respCtx.ReqCtx, respCtx); err != nil {
+			zap.L().Warn("completion hook failed", zap.String("hook", rh.Registration.Name), zap.Error(err))
+		}
+	}
+}
+
+func (b *Backend) executeHook(ctx context.Context, rh hooks.ResolvedHook, reqCtx hooks.RequestCtx, respCtx hooks.ResponseCtx) (err error) {
+	hookCtx := ctx
+	cancel := func() {}
+	if rh.Timeout > 0 {
+		hookCtx, cancel = context.WithTimeout(ctx, rh.Timeout)
+	}
+	defer cancel()
+
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("hook %s panicked: %v", rh.Registration.Name, r)
+		}
+	}()
+
+	switch rh.Registration.Kind {
+	case hooks.OnRequestReceived:
+		err = rh.Registration.Handler.(hooks.RequestHook)(hookCtx, reqCtx)
+	case hooks.OnRequestCompleted:
+		err = rh.Registration.Handler.(hooks.CompletionHook)(hookCtx, respCtx)
+	default:
+		err = fmt.Errorf("unknown hook kind %s", rh.Registration.Kind)
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("hook %s timed out", rh.Registration.Name)
+	}
+	if err != nil {
+		return fmt.Errorf("hook %s: %w", rh.Registration.Name, err)
+	}
+	return nil
+}

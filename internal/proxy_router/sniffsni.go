@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"time"
 
 	"golang.org/x/crypto/cryptobyte"
@@ -14,116 +15,66 @@ type SniSniffer struct {
 	Timeout     time.Duration // e.g., 5 * time.Second
 }
 
-// sniffSNI will read one or more TLS records from conn until
-// it obtains a complete ClientHello handshake message. It returns:
-//
-//   - sni: the ServerName from the ClientHello (empty if none)
-//   - allData: all bytes read from the connection (record headers + payload)
-//   - error if something goes wrong
+// SniffSNI reads complete TLS records until the ClientHello is available.
+// Return the original bytes, including record headers, for replay to the
+// terminating server or passthrough origin.
 func (s *SniSniffer) SniffSNI(conn net.Conn) (sni string, allData []byte, err error) {
-	// We accumulate handshake bytes here.
-	var handshakeBuf []byte
-
-	// We'll track how many bytes we need for the ClientHello message
-	// (1 byte for handshake type + 3 bytes for handshake length + the message itself)
-	clientHelloNeeded := -1
-
+	var header [5]byte
+	var handshake []byte
 	for {
-		// ---------------------------------------------------------------------
-		// 1) Read the 5-byte TLS record header
-		// ---------------------------------------------------------------------
 		if s.Timeout > 0 {
-			// Set a read deadline so we don't block forever
 			_ = conn.SetReadDeadline(time.Now().Add(s.Timeout))
 		}
-
-		header := make([]byte, 5)
-		if _, err := io.ReadFull(conn, header); err != nil {
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
 			return "", allData, fmt.Errorf("failed reading record header: %v", err)
 		}
-		allData = append(allData, header...)
 
-		recordType := header[0] // 0x16 == Handshake
-		// versionMajor := header[1] // e.g. 0x03
-		// versionMinor := header[2] // e.g. 0x03 (TLS 1.2), 0x04 (TLS 1.3)
-
-		recordLen := int(header[3])<<8 | int(header[4])
-
-		if recordLen == 0 {
-			return "", allData, fmt.Errorf("TLS record length is 0")
+		size := int(header[3])<<8 | int(header[4])
+		if size == 0 {
+			return "", append(allData, header[:]...), fmt.Errorf("TLS record length is 0")
+		}
+		if len(allData)+len(header)+size > s.MaxReadSize {
+			return "", append(allData, header[:]...), fmt.Errorf("too much data without completing ClientHello, possible attack")
 		}
 
-		// Optional check: block very old TLS versions (just an example)
-		// if versionMajor == 0x01 && versionMinor < 0x03 {
-		//     return "", allData, fmt.Errorf("TLS version too old, min is TLS 1.3")
-		// }
-
-		// ---------------------------------------------------------------------
-		// 2) Read the record payload
-		// ---------------------------------------------------------------------
+		// Read directly into the replay buffer, retaining only completed
+		// payloads in allData in the event of a short read.
+		allData = slices.Grow(allData, len(header)+size)
+		allData = append(allData, header[:]...)
+		end := len(allData) + size
+		payload := allData[len(allData):end:end]
 		if s.Timeout > 0 {
-			// Reset the read deadline for the payload read
 			_ = conn.SetReadDeadline(time.Now().Add(s.Timeout))
 		}
-
-		if len(allData)+recordLen > s.MaxReadSize {
-			return "", allData, fmt.Errorf("too much data without completing ClientHello, possible attack")
-		}
-
-		payload := make([]byte, recordLen)
 		if _, err := io.ReadFull(conn, payload); err != nil {
 			return "", allData, fmt.Errorf("failed reading record payload: %v", err)
 		}
-		allData = append(allData, payload...)
-
-		if len(allData) > s.MaxReadSize {
-			return "", allData, fmt.Errorf("too much data without completing ClientHello, possible attack")
+		allData = allData[:end]
+		if header[0] != 0x16 {
+			return "", allData, fmt.Errorf("expected handshake record (type=0x16), got 0x%02x", header[0])
 		}
 
-		// ---------------------------------------------------------------------
-		// 3) We only care about Handshake records for the ClientHello
-		// ---------------------------------------------------------------------
-		if recordType != 0x16 {
-			return "", allData, fmt.Errorf("expected handshake record (type=0x16), got 0x%02x", recordType)
+		// Most handshakes fit in one record. Capping payload at end above
+		// forces append to detach before joining fragments across headers.
+		if handshake == nil {
+			handshake = payload
+		} else {
+			handshake = append(handshake, payload...)
 		}
-
-		// Accumulate handshake bytes
-		handshakeBuf = append(handshakeBuf, payload...)
-
-		// ---------------------------------------------------------------------
-		// 4) Check if we can determine the total ClientHello length
-		// ---------------------------------------------------------------------
-		// If we haven't yet figured out how big the ClientHello is, try to parse
-		// the first 4 bytes of handshakeBuf:
-		if clientHelloNeeded < 0 && len(handshakeBuf) >= 4 {
-			// The first byte must be handshake type = 0x01 (ClientHello)
-			if handshakeBuf[0] != 0x01 {
-				return "", allData, fmt.Errorf("not a ClientHello (handshake type=%d)", handshakeBuf[0])
-			}
-			// Next 3 bytes are the handshake message length
-			msgLen := int(handshakeBuf[1])<<16 |
-				int(handshakeBuf[2])<<8 |
-				int(handshakeBuf[3])
-			clientHelloNeeded = 4 + msgLen
+		if len(handshake) < 4 {
+			continue
 		}
-
-		// ---------------------------------------------------------------------
-		// 5) If we have enough data for the entire ClientHello, parse the SNI
-		// ---------------------------------------------------------------------
-		if clientHelloNeeded > 0 && len(handshakeBuf) >= clientHelloNeeded {
-			clientHello := handshakeBuf[:clientHelloNeeded]
-
-			sni, err := parseSNI(clientHello)
+		if handshake[0] != 0x01 {
+			return "", allData, fmt.Errorf("not a ClientHello (handshake type=%d)", handshake[0])
+		}
+		msgLen := int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+		if len(handshake) >= 4+msgLen {
+			sni, err := parseSNI(handshake[:4+msgLen])
 			if err != nil {
 				return "", allData, fmt.Errorf("failed to parse SNI from ClientHello: %v", err)
 			}
-
-			// Done: return the SNI plus all data we read.
 			return sni, allData, nil
 		}
-
-		// If we still don’t have enough data for the ClientHello, loop again to read another record.
-		// For safety, also check an upper bound on how large allData can get (which we did earlier).
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +25,9 @@ var errNoHealthyOrigins = errors.New("no healthy origins")
 // Each backend owns the pools for its fallback and path-specific routes.
 // Nothing runs in the background when a backend is idle or replaced.
 type originRouter struct {
-	fallback *originPool
-	routes   map[string]*originPool
+	transport http.RoundTripper
+	fallback  *originPool
+	routes    map[string]*originPool
 }
 
 type originPool struct {
@@ -44,7 +46,7 @@ type origin struct {
 }
 
 func newOriginRouter(b config.BackendConfig) *originRouter {
-	router := &originRouter{routes: make(map[string]*originPool)}
+	router := &originRouter{transport: http.DefaultTransport, routes: make(map[string]*originPool)}
 	if len(b.Origins) > 0 {
 		router.fallback = newOriginPool(b.Origins)
 	}
@@ -69,6 +71,49 @@ func newOriginPool(origins []config.OriginConfig) *originPool {
 	return pool
 }
 
+// SetOriginTransport wires the generation's shared HTTP transport before serving.
+// The router still selects the destination for each request.
+func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
+	if b.origins != nil {
+		b.origins.transport = transport
+	} else {
+		b.ReverseProxy.Transport = transport
+		b.direct = nil
+		if t, ok := transport.(*http.Transport); ok && b.directMaxIdle > 0 && supportsIdleCheck {
+			addr := net.JoinHostPort(b.OriginServer, b.OriginPort)
+			if canConnectDirectly(t, addr) {
+				b.direct = &directTransport{base: t, maxIdle: b.directMaxIdle, idleTimeout: t.IdleConnTimeout}
+			}
+		}
+	}
+}
+
+// A fixed HTTP destination allows Go's environment rule to be checked once.
+// A custom proxy selector can inspect the request or change its decision.
+// Leave it entirely to Transport, including any error it returns.
+func canConnectDirectly(t *http.Transport, addr string) bool {
+	if t.DialContext == nil || t.DisableKeepAlives || t.ResponseHeaderTimeout != 0 ||
+		t.MaxConnsPerHost != 0 || t.Protocols != nil {
+		return false
+	}
+	if t.Proxy == nil {
+		return true
+	}
+	if reflect.ValueOf(t.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		return false
+	}
+	proxy, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: "http", Host: addr}})
+	return proxy == nil && err == nil
+}
+
+// CloseDirectConnections retires a backend's optional dedicated HTTP pool
+// once both TCP and QUIC sessions have drained.
+func (b *Backend) CloseDirectConnections() {
+	if b.direct != nil {
+		b.direct.shutdown()
+	}
+}
+
 // The longest matching segment prefix wins, independent of declaration order.
 func (router *originRouter) poolFor(path string) *originPool {
 	pool := router.fallback
@@ -87,18 +132,26 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 	pool := router.poolFor(req.URL.Path)
 	if pool == nil {
 		// Unmatched path with a legacy single-origin fallback.
-		return http.DefaultTransport.RoundTrip(req)
+		return router.transport.RoundTrip(req)
 	}
 	ctx := req.Context()
 	start := pool.start()
 	for i := range pool.members {
 		o := pool.members[(start+i)%len(pool.members)]
-		if !o.available(ctx) {
+		if !o.available(ctx, router.transport) {
 			continue
 		}
-		out := req.Clone(ctx)
-		out.URL.Scheme, out.URL.Host = o.target.Scheme, o.target.Host
-		resp, err := http.DefaultTransport.RoundTrip(out)
+		// ReverseProxy already cloned the client request. Only copy the
+		// request and URL if this member changes the destination. Headers,
+		// trailers and form data are read-only under the RoundTripper contract.
+		out := req
+		if req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
+			out = req.WithContext(ctx)
+			target := *req.URL
+			target.Scheme, target.Host = o.target.Scheme, o.target.Host
+			out.URL = &target
+		}
+		resp, err := router.transport.RoundTrip(out)
 		if err != nil && ctx.Err() == nil {
 			o.markFailed()
 		}
@@ -152,7 +205,7 @@ func (o *origin) markFailed() {
 
 // Share one on-demand check among concurrent requests. A cancelled waiter can
 // leave immediately, and cancelling the probe owner does not poison the cache.
-func (o *origin) available(ctx context.Context) bool {
+func (o *origin) available(ctx context.Context, transport http.RoundTripper) bool {
 	for ctx.Err() == nil {
 		o.mu.Lock()
 		if time.Now().Before(o.until) {
@@ -172,7 +225,7 @@ func (o *origin) available(ctx context.Context) bool {
 		o.checking = make(chan struct{})
 		o.mu.Unlock()
 
-		healthy := o.probe(ctx)
+		healthy := o.probe(ctx, transport)
 
 		o.mu.Lock()
 		// Keep failures reported by an in-flight request during the probe.
@@ -187,7 +240,7 @@ func (o *origin) available(ctx context.Context) bool {
 	return false
 }
 
-func (o *origin) probe(parent context.Context) bool {
+func (o *origin) probe(parent context.Context, transport http.RoundTripper) bool {
 	ctx, cancel := context.WithTimeout(parent, healthTimeout)
 	defer cancel()
 	if o.healthPath == "" {
@@ -205,7 +258,7 @@ func (o *origin) probe(parent context.Context) bool {
 	if err != nil {
 		return false
 	}
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		return false
 	}
