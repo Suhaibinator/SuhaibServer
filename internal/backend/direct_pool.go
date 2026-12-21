@@ -10,6 +10,7 @@ import (
 // connection belongs exclusively to its request until put returns it.
 type directTransport struct {
 	base        *http.Transport
+	originAddr  string
 	maxIdle     int
 	idleTimeout time.Duration
 
@@ -48,7 +49,9 @@ func (p *directTransport) put(c *directConn) {
 		_ = c.Close()
 		return
 	}
-	c.used = time.Now()
+	if p.idleTimeout > 0 {
+		c.used = time.Now()
+	}
 	p.idle = append(p.idle, c)
 	if p.timer == nil && p.idleTimeout > 0 {
 		p.timer = time.AfterFunc(p.idleTimeout, p.expire)

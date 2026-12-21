@@ -19,29 +19,44 @@ type backendHTTPServer struct {
 	err      error // readable after done closes
 }
 
+type altSvcHandler struct {
+	b   *Backend
+	val []string
+}
+
+func (h altSvcHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header()["Alt-Svc"] = h.val
+	h.b.serveHTTP(w, r)
+}
+
+func (b *Backend) newHTTPHandler(localAddr net.Addr) http.Handler {
+	if b.AdvertiseHTTP3 && localAddr != nil {
+		_, port, _ := net.SplitHostPort(localAddr.String())
+		alt := `h3=":` + port + `"; ma=86400`
+		return altSvcHandler{b: b, val: []string{alt}[:1:1]}
+	}
+	return http.HandlerFunc(b.serveHTTP)
+}
+
 func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.Conn) error {
 	if b.InboundTLSConfig == nil {
 		return errors.New("inboundTLSConfig is nil; cannot terminate TLS")
 	}
 
+	if b.canServeDirectH1() {
+		return b.serveDirectConnection(ctx, conn)
+	}
+
 	b.startHTTP.Do(func() {
 		s := &backendHTTPServer{
 			server: &http.Server{
-				Handler:           http.HandlerFunc(b.serveHTTP),
+				Handler:           b.newHTTPHandler(conn.LocalAddr()),
 				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),
-		}
-		if b.AdvertiseHTTP3 {
-			_, port, _ := net.SplitHostPort(conn.LocalAddr().String())
-			alt := `h3=":` + port + `"; ma=86400`
-			s.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Alt-Svc", alt)
-				b.serveHTTP(w, r)
-			})
 		}
 		if b.metrics != nil {
 			s.server.ConnState = b.metrics.connState
@@ -75,15 +90,101 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 	}
 }
 
+// handoffToPlainHTTP passes an already-handshaked TLS connection (HTTP/2 or an
+// HTTP/1.1 connection that sent a complex request) to net/http.Server.Serve.
+func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, state tls.ConnectionState, prefix []byte) error {
+	b.startPlainHTTP.Do(func() {
+		s := &backendHTTPServer{
+			server: &http.Server{
+				Handler:           b.newHTTPHandler(tlsConn.LocalAddr()),
+				ConnContext:       plainConnectionContext,
+				ReadHeaderTimeout: 10 * time.Second,
+			},
+			listener: newConnectionListener(tlsConn.LocalAddr()),
+			done:     make(chan struct{}),
+		}
+		b.plainHTTPServer = s
+		go func() {
+			defer close(s.done)
+			defer s.listener.Close()
+			s.err = s.server.Serve(s.listener)
+		}()
+	})
+	s := b.plainHTTPServer
+	if s == nil {
+		_ = tlsConn.Close()
+		return http.ErrServerClosed
+	}
+
+	c := &replayTLSConn{
+		Conn:    tlsConn,
+		tlsConn: tlsConn,
+		peeked:  prefix,
+		state:   state,
+		ctx:     ctx,
+		done:    make(chan struct{}),
+	}
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	select {
+	case s.listener.incoming <- c:
+		<-c.done
+		return nil
+	case <-s.listener.closed:
+		_ = tlsConn.Close()
+		<-s.done
+		if errors.Is(s.err, http.ErrServerClosed) {
+			return nil
+		}
+		return s.err
+	}
+}
+
 // Shutdown rejects future TLS handoffs and drains active HTTP requests.
 // A cancelled context forces any remaining HTTP connections closed.
 func (b *Backend) Shutdown(ctx context.Context) error {
-	// Don't start a server on a backend that never received a connection.
-	b.startHTTP.Do(func() {})
-	s := b.httpServer
-	if s == nil {
-		return nil
+	// Reject new direct connections and wake idle ones immediately.
+	b.directMu.Lock()
+	b.draining.Store(true)
+	for h := range b.directConns {
+		if h.idle.Load() {
+			_ = h.tlsConn.Close()
+		}
 	}
+	b.directMu.Unlock()
+
+	// Don't start servers on a backend that never received a connection.
+	b.startHTTP.Do(func() {})
+	b.startPlainHTTP.Do(func() {})
+
+	var err error
+	if s := b.httpServer; s != nil {
+		err = errors.Join(err, shutdownHTTPServer(ctx, s))
+	}
+	if s := b.plainHTTPServer; s != nil {
+		err = errors.Join(err, shutdownHTTPServer(ctx, s))
+	}
+
+	done := make(chan struct{})
+	go func() {
+		b.directWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		err = errors.Join(err, ctx.Err())
+		b.directMu.Lock()
+		for h := range b.directConns {
+			h.forceClose()
+		}
+		b.directMu.Unlock()
+		<-done
+	}
+	return err
+}
+
+func shutdownHTTPServer(ctx context.Context, s *backendHTTPServer) error {
 	err := s.server.Shutdown(ctx)
 	if err != nil {
 		_ = s.server.Close()
@@ -100,6 +201,11 @@ func (b *Backend) Shutdown(ctx context.Context) error {
 // matters after hijacking, when net/http no longer cancels a stalled upgrade.
 func connectionContext(base context.Context, conn net.Conn) context.Context {
 	raw := conn.(*tls.Conn).NetConn().(*trackedConn)
+	return context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
+}
+
+func plainConnectionContext(base context.Context, conn net.Conn) context.Context {
+	raw := conn.(*replayTLSConn)
 	return context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
 }
 

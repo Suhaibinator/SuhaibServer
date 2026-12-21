@@ -82,7 +82,7 @@ func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
 		if t, ok := transport.(*http.Transport); ok && b.directMaxIdle > 0 && supportsIdleCheck {
 			addr := net.JoinHostPort(b.OriginServer, b.OriginPort)
 			if canConnectDirectly(t, addr) {
-				b.direct = &directTransport{base: t, maxIdle: b.directMaxIdle, idleTimeout: t.IdleConnTimeout}
+				b.direct = &directTransport{base: t, originAddr: addr, maxIdle: b.directMaxIdle, idleTimeout: t.IdleConnTimeout}
 			}
 		}
 	}

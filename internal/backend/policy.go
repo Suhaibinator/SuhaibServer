@@ -2,11 +2,20 @@ package backend
 
 import (
 	"net/url"
+	"reflect"
 	"strings"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"go.uber.org/zap"
 )
+
+func noMTLS(_ *url.URL) bool { return false }
+
+var noMTLSPtr = reflect.ValueOf(noMTLS).Pointer()
+
+func (b *Backend) hasNoMTLS() bool {
+	return b.UseMTLS == nil || reflect.ValueOf(b.UseMTLS).Pointer() == noMTLSPtr
+}
 
 // buildMTLSLogic returns a function that decides whether a given path/query requires mTLS.
 // This encapsulates the "default plus exceptions" logic.
@@ -16,12 +25,7 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 	// If mTLS isn’t enabled globally, always return false.
 	if !bcfg.MTLSEnabled {
 		zap.L().Debug("mTLS not enabled globally; returning false always.")
-		return func(u *url.URL) bool {
-			if ce := zap.L().Check(zap.DebugLevel, "mTLSLogic => false"); ce != nil {
-				ce.Write(zap.String("url", u.String()))
-			}
-			return false
-		}
+		return noMTLS
 	}
 
 	// If we *are* enabled but have no policy, always return true.

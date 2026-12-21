@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"reflect"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
@@ -13,6 +14,26 @@ import (
 )
 
 func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
+	// stream goroutines avoid growing their initial 2 KiB stacks.
+	if b.direct != nil && b.hasNoMTLS() && b.metrics == nil &&
+		len(b.hookPlan.Request) == 0 && len(b.hookPlan.Completion) == 0 {
+		if r.ProtoMajor == 1 && r.ProtoMinor == 0 && r.Host == "" && r.TLS != nil {
+			r.Host = r.TLS.ServerName
+		}
+		remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if b.serveBodyless(w, r, remoteIP) {
+			return
+		}
+		r.Header.Set("X-Original-Remote-Ip", remoteIP)
+		r.Header.Set("X-Forwarded-Proto", "https")
+		b.ReverseProxy.ServeHTTP(w, r)
+		return
+	}
+	b.serveHTTPFull(w, r)
+}
+
+func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 	logger := zap.L()
 	if ce := logger.Check(zap.DebugLevel, "mTLS check details"); ce != nil {
 		ce.Write(zap.Bool("hasMTLSFunc", b.UseMTLS != nil), zap.String("url", r.URL.String()))
@@ -102,6 +123,8 @@ func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
 	proxy.BufferPool = &responseBuffers
 	proxy.ErrorHandler = writeProxyError
+	b.defaultDirectorPtr = reflect.ValueOf(proxy.Director).Pointer()
+	b.defaultErrorHandlerPtr = reflect.ValueOf(proxy.ErrorHandler).Pointer()
 	zap.L().Debug("Exiting buildReverseProxy with success.")
 	return proxy, nil
 }
