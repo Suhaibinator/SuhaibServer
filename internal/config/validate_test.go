@@ -1,0 +1,96 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func loadFixture(t *testing.T, data string) (*Config, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return LoadConfig(path)
+}
+
+func TestLoadConfigStrict(t *testing.T) {
+	const yaml = "Backends:\n  - Hostname: example.com\n    OriginServer: localhost\n    OriginPort: 443\n"
+	const json = `{"Backends":[{"Hostname":"example.com","OriginServer":"localhost","OriginPort":"443"}]}`
+	for _, data := range []string{yaml, json} {
+		cfg, err := loadFixture(t, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
+			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 4096 || cfg.SniSniffer.Timeout.Duration != 5*time.Second {
+			t.Fatalf("unexpected settings: %+v", cfg)
+		}
+	}
+	for _, tc := range []struct{ data, want string }{
+		{yaml + "    TlsKey: key.pem", "TlsKey"},
+		{yaml + "    Hostname: other.com", "Hostname"},
+		{yaml + "---\n" + yaml, "one configuration document"},
+		{strings.Replace(json, "OriginServer", "OriginServr", 1), "OriginServr"},
+		{strings.Replace(json, "Hostname", "hostname", 1), "hostname"},
+		{yaml + "SniSniffer:\n  Timeout: blah", "blah"},
+	} {
+		if _, err := loadFixture(t, tc.data); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("load %q: expected %q in error, got %v", tc.data, tc.want, err)
+		}
+	}
+}
+
+func TestInvalidConfigurations(t *testing.T) {
+	for _, tc := range []struct{ field, settings string }{
+		{"Backends", "Backends: []"},
+		{"Hostname", "Backends: [{}]"},
+		{"Hostname", "Backends: [{Hostname: example.com}, {Hostname: Example.COM.}]"},
+		{"HttpPort", "HttpPort: -1"},
+		{"HttpsPort", "HttpsPort: 65536"},
+		{"HttpsPort", "HttpsPort: 080\nHttpPort: 80"},
+		{"SniSniffer.MaxReadSize", "SniSniffer: {MaxReadSize: -1}"},
+		{"SniSniffer.MaxReadSize", "SniSniffer: {MaxReadSize: 61}"},
+		{"SniSniffer.Timeout", "SniSniffer: {Timeout: -1s}"},
+		{"LogLevel", "LogLevel: noisy"},
+		{"OriginServer", "Backends: [{Hostname: example.com, OriginServer: 'http://example.com'}]"},
+		{"OriginScheme", "Backends: [{Hostname: example.com, OriginScheme: ftp}]"},
+		{"OriginPort", "Backends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 0}]"},
+		{"TerminateTLS", "Backends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 443, MtlsEnabled: true}]"},
+		{"Hooks", "Backends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 443, Hooks: {on_request_received: [audit]}}]"},
+		{"TlsKeyFile", "Backends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 443, TerminateTLS: true}]"},
+		{"RootCAFile", "Backends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 443, TerminateTLS: true, TlsCertFile: c, TlsKeyFile: k, MtlsEnabled: true}]"},
+	} {
+		if _, err := loadFixture(t, tc.settings); err == nil || !strings.Contains(err.Error(), tc.field) {
+			t.Errorf("load %q: expected field %q in error, got %v", tc.settings, tc.field, err)
+		}
+	}
+}
+
+func TestPreparedDoesNotMutateOrResolvePathsTwice(t *testing.T) {
+	cfg := Config{
+		CertsPath: "certs",
+		Backends: []BackendConfig{{
+			Hostname: "example.com", OriginServer: "localhost", OriginPort: "80",
+			TerminateTLS: true, TLSCertFile: "c.pem", TLSKeyFile: "k.pem",
+		}},
+	}
+	first, err := cfg.Prepared()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := first.Prepared()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.Abs("certs/c.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Backends[0].TLSCertFile != "c.pem" || cfg.HttpPort != "" || first.Backends[0].TLSCertFile != want || second.Backends[0].TLSCertFile != want {
+		t.Fatalf("unexpected path resolution: original=%+v first=%+v second=%+v", cfg, first, second)
+	}
+}
