@@ -77,7 +77,7 @@ func (c *Config) validate() error {
 	if len(c.Backends) == 0 {
 		return fmt.Errorf("Backends: at least one backend is required")
 	}
-	if err := validateBackendHostnames(c.Backends); err != nil {
+	if err := ValidateBackendHostnames(c.Backends); err != nil {
 		return err
 	}
 	for i, b := range c.Backends {
@@ -96,43 +96,16 @@ func (c *Config) validate() error {
 	return nil
 }
 
-func validateBackendHostnames(backends []BackendConfig) error {
-	seen := make(map[string]int)
-	for i, b := range backends {
-		host := strings.ToLower(strings.TrimSuffix(b.Hostname, "."))
-		if !validHost(host) {
-			return fmt.Errorf("Backends[%d].Hostname: expected a hostname without a port", i)
-		}
-		if previous, ok := seen[host]; ok {
-			return fmt.Errorf("Backends[%d].Hostname duplicates Backends[%d].Hostname %q", i, previous, host)
-		}
-		seen[host] = i
-	}
-	return nil
-}
-
 func validHost(host string) bool {
-	if len(host) == 0 || len(host) > 253 {
-		return false
-	}
-	for label := range strings.SplitSeq(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, ch := range label {
-			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
-				return false
-			}
-		}
-	}
-	return true
+	_, ok := NormalizeHostname(host)
+	return ok
 }
 
 func validateOrigin(b BackendConfig) error {
 	if b.OriginScheme != "" && b.OriginScheme != "http" && b.OriginScheme != "https" {
 		return fmt.Errorf("OriginScheme must be http or https")
 	}
-	if _, err := netip.ParseAddr(b.OriginServer); err != nil && !validHost(strings.TrimSuffix(b.OriginServer, ".")) {
+	if _, err := netip.ParseAddr(b.OriginServer); err != nil && !validHost(b.OriginServer) {
 		return fmt.Errorf("OriginServer must be a hostname or IP address without a scheme, port or path")
 	}
 	if port, err := strconv.ParseUint(b.OriginPort, 10, 16); err != nil || port == 0 {
