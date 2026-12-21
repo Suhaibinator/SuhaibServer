@@ -35,10 +35,10 @@ func (c *Config) Prepared() (*Config, error) {
 		cfg.SniSniffer.Timeout.Duration = 5 * time.Second
 	}
 	if cfg.MaxIdleConns == 0 {
-		cfg.MaxIdleConns = 100
+		cfg.MaxIdleConns = 256
 	}
 	if cfg.MaxIdleConnsPerHost == 0 {
-		cfg.MaxIdleConnsPerHost = 64
+		cfg.MaxIdleConnsPerHost = 128
 	}
 	if cfg.CertsPath == "" {
 		cfg.CertsPath = "/etc/certs"
