@@ -1,0 +1,26 @@
+# HTTP versions
+
+For a backend with `TerminateTLS: true`, the proxy chooses the backend from TLS SNI. A client must send a matching SNI name even if it also supplies an HTTP host. The proxy applies mTLS policy and hooks to individual requests, including requests on a reused connection.
+
+| Client protocol | How to connect | Connection behavior |
+| --- | --- | --- |
+| HTTP/1.0 | Send a versioned request over TLS. If the request omits `Host`, hooks and the origin receive the concrete SNI name, including on wildcard routes. | Closes by default. Request `Connection: keep-alive` for reuse when the response length is known. |
+| HTTP/1.1 | Supply `Host` over TLS. The server supports ALPN `http/1.1`. | Persistent by default. Use `Connection: close` to end the connection. |
+| HTTP/2 | Negotiate ALPN `h2` over TLS. | Multiple streams share one TCP connection. |
+| HTTP/3 | See [HTTP/3 setup](http3.md). | Uses QUIC over UDP. |
+
+The plaintext HTTP listener redirects recognized hosts to HTTPS. It needs a host for this lookup because there is no TLS handshake. It does not serve cleartext HTTP/2 (`h2c`).
+
+## Origin connections
+
+The proxy negotiates the origin protocol independently. An `http` origin receives HTTP/1.1. With `https`, the default Go transport can negotiate HTTP/2 with an origin that advertises `h2`, or use HTTP/1.1. For example, a client can send HTTP/1.0 and receive an HTTP/1.0 response even when the proxy uses HTTP/2 upstream.
+
+With `TerminateTLS: false`, the proxy relays the TCP stream after SNI routing. The client and origin negotiate TLS and HTTP directly. The proxy cannot inspect these HTTP requests or apply per-path rules.
+
+## Why HTTP/0.9 is excluded
+
+HTTP/0.9 lacks a version token, request headers and a response status line. The terminating proxy requires a versioned request and uses status codes and headers for redirects, policy decisions and origin responses. [RFC 9112, Appendix C.1](https://www.rfc-editor.org/rfc/rfc9112.html#appendix-C.1) recommends disabling HTTP/0.9 on servers with name-based virtual hosts.
+
+## Local verification
+
+Run `go test -race ./server -run '^TestHTTPVersions$' -v` for the TCP protocol matrix. The tests use temporary certificates and loopback origins. They check request bodies, hook metadata, upstream negotiation, status forwarding, mTLS decisions and connection reuse.
