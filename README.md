@@ -221,6 +221,8 @@ func main() {
 
 See [configuration validation and embedding](docs/configuration.md) for the `--validate` command, default values, migration guidance and the public Go API.
 
+To monitor proxy connections and request latency, enable the optional [Prometheus metrics endpoint](docs/metrics.md).
+
 ## Contributing
 
 1. **Fork** this repository and create a branch for your feature or bugfix.  

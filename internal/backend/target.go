@@ -23,6 +23,7 @@ import (
 )
 
 type Backend struct {
+	metrics      *Metrics
 	TerminateTLS bool
 	UseMTLS      func(*url.URL) bool
 
@@ -235,6 +236,14 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 		zap.Bool("terminateTLS", b.TerminateTLS),
 	)
 
+	if b.metrics != nil {
+		active := &b.metrics.activeTCP
+		if b.TerminateTLS {
+			active = &b.metrics.activeHTTP
+		}
+		active.Add(1)
+		defer active.Add(-1)
+	}
 	if b.TerminateTLS {
 		zap.L().Debug("TerminateTLS => will terminate TLS locally and proxy via HTTP")
 		err := b.terminateTLSAndProxyHTTPContext(ctx, conn)
@@ -243,6 +252,12 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 	} else {
 		zap.L().Debug("TerminateTLS=false => tunnel raw TCP directly to origin")
 		err := b.tunnel(ctx, conn)
+		if err != nil && ctx.Err() == nil && b.metrics != nil {
+			var op *net.OpError
+			if errors.Is(err, errNoHealthyOrigins) || (errors.As(err, &op) && op.Op == "dial") {
+				b.metrics.tcpErrors.Add(1)
+			}
+		}
 		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
 		return err
 	}
