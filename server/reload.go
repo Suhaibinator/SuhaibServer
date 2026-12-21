@@ -73,12 +73,12 @@ func (r *reloadableRoutes) release(routes *staticRoutes) {
 func retireRoutes(routes *staticRoutes) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultGrace)
 	defer cancel()
-	if err := routes.Shutdown(ctx); err != nil {
+	if err := routes.shutdown(ctx, nil); err != nil {
 		zap.S().Warnf("Retiring old routes: %v", err)
 	}
 }
 
-func (r *reloadableRoutes) Shutdown(ctx context.Context) error {
+func (r *reloadableRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) error {
 	r.mu.Lock()
 	all := r.refs
 	r.refs, r.current = nil, nil
@@ -87,7 +87,7 @@ func (r *reloadableRoutes) Shutdown(ctx context.Context) error {
 	// Drain all generations concurrently within the same shutdown deadline.
 	results := make(chan error, len(all))
 	for routes := range all {
-		go func() { results <- routes.Shutdown(ctx) }()
+		go func() { results <- routes.shutdown(ctx, http3Done) }()
 	}
 	var err error
 	for range all {

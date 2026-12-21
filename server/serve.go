@@ -21,7 +21,7 @@ type routing interface {
 	release(*staticRoutes)
 	GetBackend(string) *backend.Backend
 	HandleConnectionContext(context.Context, net.Conn)
-	Shutdown(context.Context) error
+	shutdown(context.Context, <-chan struct{}) error
 }
 
 type staticRoutes struct {
@@ -58,7 +58,7 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 func (r *staticRoutes) acquire() *staticRoutes { return r }
 func (r *staticRoutes) release(*staticRoutes)  {}
 
-func (r *staticRoutes) Shutdown(ctx context.Context) error {
+func (r *staticRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) error {
 	// Start draining every backend immediately, sharing one deadline.
 	var wg sync.WaitGroup
 	errs := make(chan error, len(r.backends))
@@ -70,6 +70,11 @@ func (r *staticRoutes) Shutdown(ctx context.Context) error {
 		})
 	}
 	wg.Wait()
+	// Both listeners use this pool. A draining QUIC stream may still
+	// issue an origin request after the last TCP connection has closed.
+	if http3Done != nil {
+		<-http3Done
+	}
 	if r.transport != nil {
 		r.transport.CloseIdleConnections()
 	}
@@ -154,8 +159,11 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 	grace, cancel := context.WithTimeout(context.Background(), gracePeriod)
 	defer cancel()
 	context.AfterFunc(grace, forceClose)
+	var http3Done chan struct{}
 	if h3 != nil {
+		http3Done = make(chan struct{})
 		workers.Go(func() {
+			defer close(http3Done)
 			_ = h3.listener.Close()
 			if err := h3.server.Shutdown(grace); err != nil {
 				zap.S().Warnf("Closing HTTP/3 connections: %v", err)
@@ -168,7 +176,7 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 			zap.S().Warnf("Closing HTTP redirect connections: %v", err)
 		}
 	})
-	if err := routes.Shutdown(grace); err != nil {
+	if err := routes.shutdown(grace, http3Done); err != nil {
 		zap.S().Warnf("Shutdown: %v", err)
 	}
 	workers.Wait()
