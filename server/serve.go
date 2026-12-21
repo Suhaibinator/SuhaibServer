@@ -24,7 +24,8 @@ type routing interface {
 
 type staticRoutes struct {
 	*backend.Proxy
-	backends map[string]*backend.Backend
+	backends  map[string]*backend.Backend
+	transport *http.Transport
 }
 
 func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticRoutes {
@@ -32,7 +33,23 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 		MaxReadSize: cfg.SniSniffer.MaxReadSize,
 		Timeout:     cfg.SniSniffer.Timeout.Duration,
 	}
-	return &staticRoutes{Proxy: backend.NewProxy(sniffer, backends, nil), backends: backends}
+	routes := &staticRoutes{Proxy: backend.NewProxy(sniffer, backends, nil), backends: backends}
+	// Clone the standard transport to retain its dial, proxy and HTTP/2
+	// settings. A custom RoundTripper installed by an embedder stays caller-owned.
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		for _, b := range backends {
+			if !b.TerminateTLS || b.ReverseProxy == nil {
+				continue
+			}
+			if routes.transport == nil {
+				routes.transport = base.Clone()
+				routes.transport.MaxIdleConns = cfg.MaxIdleConns
+				routes.transport.MaxIdleConnsPerHost = cfg.MaxIdleConnsPerHost
+			}
+			b.SetOriginTransport(routes.transport)
+		}
+	}
+	return routes
 }
 
 func (r *staticRoutes) Shutdown(ctx context.Context) error {
@@ -47,6 +64,9 @@ func (r *staticRoutes) Shutdown(ctx context.Context) error {
 		})
 	}
 	wg.Wait()
+	if r.transport != nil {
+		r.transport.CloseIdleConnections()
+	}
 	close(errs)
 	var result error
 	for err := range errs {

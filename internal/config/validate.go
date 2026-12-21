@@ -34,6 +34,12 @@ func (c *Config) Prepared() (*Config, error) {
 	if cfg.SniSniffer.Timeout.Duration == 0 {
 		cfg.SniSniffer.Timeout.Duration = 5 * time.Second
 	}
+	if cfg.MaxIdleConns == 0 {
+		cfg.MaxIdleConns = 100
+	}
+	if cfg.MaxIdleConnsPerHost == 0 {
+		cfg.MaxIdleConnsPerHost = 64
+	}
 	if cfg.CertsPath == "" {
 		cfg.CertsPath = "/etc/certs"
 	}
@@ -51,6 +57,12 @@ func (c *Config) Prepared() (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if c.MaxIdleConns < 0 {
+		return fmt.Errorf("MaxIdleConns must not be negative")
+	}
+	if c.MaxIdleConnsPerHost < 0 {
+		return fmt.Errorf("MaxIdleConnsPerHost must not be negative")
+	}
 	if c.LogLevel != "" {
 		if _, err := zapcore.ParseLevel(strings.ToLower(c.LogLevel)); err != nil {
 			return fmt.Errorf("LogLevel: %w", err)

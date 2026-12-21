@@ -24,8 +24,9 @@ var errNoHealthyOrigins = errors.New("no healthy origins")
 // Each backend owns the pools for its fallback and path-specific routes.
 // Nothing runs in the background when a backend is idle or replaced.
 type originRouter struct {
-	fallback *originPool
-	routes   map[string]*originPool
+	transport http.RoundTripper
+	fallback  *originPool
+	routes    map[string]*originPool
 }
 
 type originPool struct {
@@ -44,7 +45,7 @@ type origin struct {
 }
 
 func newOriginRouter(b config.BackendConfig) *originRouter {
-	router := &originRouter{routes: make(map[string]*originPool)}
+	router := &originRouter{transport: http.DefaultTransport, routes: make(map[string]*originPool)}
 	if len(b.Origins) > 0 {
 		router.fallback = newOriginPool(b.Origins)
 	}
@@ -69,6 +70,16 @@ func newOriginPool(origins []config.OriginConfig) *originPool {
 	return pool
 }
 
+// SetOriginTransport wires the generation's shared HTTP transport before serving.
+// The router still selects the destination for each request.
+func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
+	if b.origins != nil {
+		b.origins.transport = transport
+	} else {
+		b.ReverseProxy.Transport = transport
+	}
+}
+
 // The longest matching segment prefix wins, independent of declaration order.
 func (router *originRouter) poolFor(path string) *originPool {
 	pool := router.fallback
@@ -87,18 +98,18 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 	pool := router.poolFor(req.URL.Path)
 	if pool == nil {
 		// Unmatched path with a legacy single-origin fallback.
-		return http.DefaultTransport.RoundTrip(req)
+		return router.transport.RoundTrip(req)
 	}
 	ctx := req.Context()
 	start := pool.start()
 	for i := range pool.members {
 		o := pool.members[(start+i)%len(pool.members)]
-		if !o.available(ctx) {
+		if !o.available(ctx, router.transport) {
 			continue
 		}
 		out := req.Clone(ctx)
 		out.URL.Scheme, out.URL.Host = o.target.Scheme, o.target.Host
-		resp, err := http.DefaultTransport.RoundTrip(out)
+		resp, err := router.transport.RoundTrip(out)
 		if err != nil && ctx.Err() == nil {
 			o.markFailed()
 		}
@@ -152,7 +163,7 @@ func (o *origin) markFailed() {
 
 // Share one on-demand check among concurrent requests. A cancelled waiter can
 // leave immediately, and cancelling the probe owner does not poison the cache.
-func (o *origin) available(ctx context.Context) bool {
+func (o *origin) available(ctx context.Context, transport http.RoundTripper) bool {
 	for ctx.Err() == nil {
 		o.mu.Lock()
 		if time.Now().Before(o.until) {
@@ -172,7 +183,7 @@ func (o *origin) available(ctx context.Context) bool {
 		o.checking = make(chan struct{})
 		o.mu.Unlock()
 
-		healthy := o.probe(ctx)
+		healthy := o.probe(ctx, transport)
 
 		o.mu.Lock()
 		// Keep failures reported by an in-flight request during the probe.
@@ -187,7 +198,7 @@ func (o *origin) available(ctx context.Context) bool {
 	return false
 }
 
-func (o *origin) probe(parent context.Context) bool {
+func (o *origin) probe(parent context.Context, transport http.RoundTripper) bool {
 	ctx, cancel := context.WithTimeout(parent, healthTimeout)
 	defer cancel()
 	if o.healthPath == "" {
@@ -205,7 +216,7 @@ func (o *origin) probe(parent context.Context) bool {
 	if err != nil {
 		return false
 	}
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		return false
 	}
