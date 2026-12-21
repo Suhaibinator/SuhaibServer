@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"github.com/Suhaibinator/SuhaibServer/server"
@@ -26,8 +27,8 @@ func TestValidationMatchesStartup(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("Validate: expected %q in error, got %v", want, err)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
 		if runErr := server.Run(ctx, c); runErr == nil || runErr.Error() != err.Error() {
 			t.Fatalf("Run: got %v, expected %v", runErr, err)
 		}
@@ -53,6 +54,13 @@ require github.com/Suhaibinator/SuhaibServer v0.0.0
 replace github.com/Suhaibinator/SuhaibServer => %q
 `, root)
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(mod), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sums, err := os.ReadFile("../go.sum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), sums, 0600); err != nil {
 		t.Fatal(err)
 	}
 	src, err := os.ReadFile("testdata/embed/main.go")
