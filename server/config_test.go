@@ -72,7 +72,7 @@ replace github.com/Suhaibinator/SuhaibServer => %q
 	}
 	cmd := exec.Command("go", "build", "-mod=mod", ".")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+	cmd.Env = append(os.Environ(), "GOWORK=off")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build external embedding program: %v\n%s", err, output)
 	}
