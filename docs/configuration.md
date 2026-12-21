@@ -21,6 +21,7 @@ CLI cannot resolve hook handlers from an embedding application.
 | --- | --- | --- |
 | `HttpPort` | `"80"` | 0–65535 |
 | `HttpsPort` | `"443"` | 0–65535 |
+| `ReusePort` | `false` | Linux only. Incompatible with ACME. |
 | `CertsPath` | `/etc/certs` | Relative paths start at the process working directory. |
 | `SniSniffer.MaxReadSize` | 4096 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Allow more space for real clients. |
 | `SniSniffer.Timeout` | `5s` | A Go duration such as `500ms`. |
@@ -46,6 +47,53 @@ All TLS-terminating backends and their HTTP health checks share one pool per
 configuration. A reload starts a new pool. Existing sessions continue on the
 old one until they drain, when its idle connections are closed. Account for
 both pools when sizing file descriptor limits.
+
+## Multiple Linux workers
+
+To distribute incoming connections across processes, set `ReusePort: true`
+at the top level. Run multiple copies of the server under a process
+supervisor with the same effective user ID, fixed public ports, certificates
+and routing policies. The server does not spawn additional processes.
+[Linux SO_REUSEPORT](https://man7.org/linux/man-pages/man7/socket.7.html)
+applies to the HTTP and HTTPS TCP sockets and the optional HTTP/3 UDP socket.
+A persistent connection stays on one worker, so distribution can be uneven.
+
+For a two-core host, try two processes with `GOMAXPROCS=1` each. Measure
+throughput, tail latency and memory before deploying. Raising `GOGC` (for
+example to `300`) trades more memory for less frequent garbage collection.
+See the [Go garbage collector guide](https://go.dev/doc/gc-guide#GOGC).
+
+Each worker has its own heap, origin pool, health checks and metrics.
+Leave `MetricsAddr` empty or assign a distinct address per worker. Use
+externally managed certificates because ACME challenges need process-local
+state. [Reload](reload.md) every worker when changing configuration. Changes
+to `ReusePort` require a restart.
+
+With HTTP/3, a change in client address or port, or adding or removing a
+worker, can send packets to a worker lacking that connection's QUIC state.
+Use a single process if sessions must survive client address changes.
+Drain HTTP/3 connections before changing the worker set.
+
+## TCP pass-through
+
+By default, tunnels use buffered copying. For backends carrying large
+transfers, try enabling Linux TCP splice to reduce CPU spent copying data
+between sockets. Small requests can cost more CPU with splice enabled.
+Measure your workload before switching.
+
+```yaml
+Backends:
+  - Hostname: files.example.com
+    TerminateTLS: false
+    TCPSplice: true
+    OriginServer: files.internal
+    OriginPort: "443"
+```
+
+`TCPSplice: true` requires `TerminateTLS: false`. On Linux, budget four extra
+file descriptors per active tunnel for two pipes. Go may retain idle pipes
+for reuse after connections close. On other operating systems, Go falls
+back to ordinary copying.
 
 ## Migrating existing files
 

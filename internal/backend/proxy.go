@@ -67,9 +67,6 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 
 	zap.S().Infof("Connection from %s with SNI=%q", conn.RemoteAddr(), sni)
 
-	// Create a PeekedConn so further reads see the same initial bytes
-	pconn := proxy_router.NewPeekedConn(conn, peekedData)
-
 	// Look up the matching backend
 	chosenBackend := p.LookupSNI(sni)
 	if chosenBackend == nil {
@@ -78,11 +75,12 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 			zap.S().Infof("No direct match for SNI=%q, using default backend", sni)
 		} else {
 			zap.S().Warnf("No route for SNI=%q; closing connection.", sni)
-			pconn.Close()
+			conn.Close()
 			return
 		}
 	}
 
+	pconn := chosenBackend.replayConn(conn, peekedData)
 	// A terminating backend still needs the handshake deadline. A tunnel
 	// must outlive both the read deadline from SniffSNI and the write deadline.
 	if !chosenBackend.TerminateTLS {
@@ -97,6 +95,14 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 		zap.S().Errorf("Error handling backend for SNI=%q: %v", sni, err)
 		pconn.Close()
 	}
+}
+
+func (b *Backend) replayConn(conn net.Conn, prefix []byte) net.Conn {
+	pc := proxy_router.NewPeekedConn(conn, prefix)
+	if b.TCPSplice && !b.TerminateTLS {
+		return pc.WithSplice()
+	}
+	return pc
 }
 
 // GetBackend resolves an HTTP host, which may include an explicit port.

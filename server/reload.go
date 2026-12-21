@@ -97,6 +97,9 @@ func (r *reloadableRoutes) shutdown(ctx context.Context, http3Done <-chan struct
 }
 
 func checkRestartRequired(old, candidate *Config) error {
+	if old.ReusePort != candidate.ReusePort {
+		return errors.New("changing ReusePort requires a restart")
+	}
 	if old.HTTP3 != candidate.HTTP3 {
 		return errors.New("changing HTTP3 requires a restart")
 	}

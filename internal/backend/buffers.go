@@ -2,9 +2,9 @@ package backend
 
 import "sync"
 
-// Match ReverseProxy's default copy size. Share scratch space across backends
-// and allow the runtime to discard idle buffers during garbage collection.
-const responseBufferSize = 32 << 10
+// One maximum TLS plaintext record per copy. This halves scratch space
+// and clearing work compared with ReverseProxy's default 32 KiB buffer.
+const responseBufferSize = 16 << 10
 
 var responseBuffers responseBufferPool
 

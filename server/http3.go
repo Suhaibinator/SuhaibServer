@@ -30,7 +30,11 @@ func listenHTTP3(addr string, routes routing) (*http3Service, error) {
 	if !initial.http3 {
 		return nil, nil
 	}
-	socket, err := net.ListenPacket("udp", addr)
+	var lc net.ListenConfig
+	if initial.reusePort {
+		lc = reusePortConfig()
+	}
+	socket, err := lc.ListenPacket(context.Background(), "udp", addr)
 	if err != nil {
 		return nil, err
 	}

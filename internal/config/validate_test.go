@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -25,13 +26,21 @@ func TestLoadConfigStrict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
+		if cfg.ReusePort || cfg.Backends[0].TCPSplice || cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
 			cfg.MaxIdleConns != 256 || cfg.MaxIdleConnsPerHost != 128 ||
 			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 4096 || cfg.SniSniffer.Timeout.Duration != 5*time.Second {
 			t.Fatalf("unexpected settings: %+v", cfg)
 		}
 	}
+	cfg, err := loadFixture(t, yaml+"    TCPSplice: true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Backends[0].TCPSplice {
+		t.Fatal("TCPSplice was ignored")
+	}
 	for _, tc := range []struct{ data, want string }{
+		{yaml + "    TCPSplice: true\n    TerminateTLS: true", "TCPSplice"},
 		{yaml + "    TlsKey: key.pem", "TlsKey"},
 		{yaml + "    Hostname: other.com", "Hostname"},
 		{yaml + "---\n" + yaml, "one configuration document"},
@@ -95,5 +104,28 @@ func TestPreparedDoesNotMutateOrResolvePathsTwice(t *testing.T) {
 	}
 	if cfg.Backends[0].TLSCertFile != "c.pem" || cfg.HttpPort != "" || first.Backends[0].TLSCertFile != want || second.Backends[0].TLSCertFile != want {
 		t.Fatalf("unexpected path resolution: original=%+v first=%+v second=%+v", cfg, first, second)
+	}
+}
+
+func TestReusePortConfig(t *testing.T) {
+	for _, data := range []string{
+		"ReusePort: true\nBackends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 443}]",
+		`{"ReusePort":true,"Backends":[{"Hostname":"example.com","OriginServer":"localhost","OriginPort":"443"}]}`,
+	} {
+		cfg, err := loadFixture(t, data)
+		if runtime.GOOS != "linux" {
+			if err == nil || !strings.Contains(err.Error(), "ReusePort requires Linux") {
+				t.Fatalf("expected unsupported platform error, got %v", err)
+			}
+			continue
+		}
+		if err != nil || !cfg.ReusePort {
+			t.Fatalf("loading ReusePort: cfg=%+v, err=%v", cfg, err)
+		}
+		cfg.Backends[0].TerminateTLS = true
+		cfg.Backends[0].ACME = &ACMEConfig{}
+		if _, err := cfg.Prepared(); err == nil || !strings.Contains(err.Error(), "ReusePort") {
+			t.Fatalf("expected ACME incompatibility, got %v", err)
+		}
 	}
 }
