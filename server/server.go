@@ -52,6 +52,10 @@ func Run(ctx context.Context, cfg *Config) error {
 		ctx = context.Background()
 	}
 
+	if err := config.ValidateBackendHostnames(cfg.Backends); err != nil {
+		return err
+	}
+
 	lvl := parseLogLevel(cfg.LogLevel)
 
 	zapCfg := zap.NewProductionConfig()
