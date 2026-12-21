@@ -17,14 +17,18 @@ import (
 )
 
 type routing interface {
+	acquire() *staticRoutes
+	release(*staticRoutes)
 	GetBackend(string) *backend.Backend
 	HandleConnectionContext(context.Context, net.Conn)
-	Shutdown(context.Context) error
+	shutdown(context.Context, <-chan struct{}) error
 }
 
 type staticRoutes struct {
 	*backend.Proxy
-	backends map[string]*backend.Backend
+	backends  map[string]*backend.Backend
+	transport *http.Transport
+	http3     bool
 }
 
 func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticRoutes {
@@ -32,10 +36,29 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 		MaxReadSize: cfg.SniSniffer.MaxReadSize,
 		Timeout:     cfg.SniSniffer.Timeout.Duration,
 	}
-	return &staticRoutes{Proxy: backend.NewProxy(sniffer, backends, nil), backends: backends}
+	routes := &staticRoutes{Proxy: backend.NewProxy(sniffer, backends, nil), backends: backends, http3: cfg.HTTP3}
+	// Clone the standard transport to retain its dial, proxy and HTTP/2
+	// settings. A custom RoundTripper installed by an embedder stays caller-owned.
+	base, _ := http.DefaultTransport.(*http.Transport)
+	for _, b := range backends {
+		b.AdvertiseHTTP3 = cfg.HTTP3 && b.TerminateTLS
+		if base == nil || !b.TerminateTLS || b.ReverseProxy == nil {
+			continue
+		}
+		if routes.transport == nil {
+			routes.transport = base.Clone()
+			routes.transport.MaxIdleConns = cfg.MaxIdleConns
+			routes.transport.MaxIdleConnsPerHost = cfg.MaxIdleConnsPerHost
+		}
+		b.SetOriginTransport(routes.transport)
+	}
+	return routes
 }
 
-func (r *staticRoutes) Shutdown(ctx context.Context) error {
+func (r *staticRoutes) acquire() *staticRoutes { return r }
+func (r *staticRoutes) release(*staticRoutes)  {}
+
+func (r *staticRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) error {
 	// Start draining every backend immediately, sharing one deadline.
 	var wg sync.WaitGroup
 	errs := make(chan error, len(r.backends))
@@ -47,6 +70,14 @@ func (r *staticRoutes) Shutdown(ctx context.Context) error {
 		})
 	}
 	wg.Wait()
+	// Both listeners use this pool. A draining QUIC stream may still
+	// issue an origin request after the last TCP connection has closed.
+	if http3Done != nil {
+		<-http3Done
+	}
+	if r.transport != nil {
+		r.transport.CloseIdleConnections()
+	}
 	close(errs)
 	var result error
 	for err := range errs {
@@ -73,7 +104,7 @@ func redirectHandler(routes routing, httpsPort string) http.Handler {
 	})
 }
 
-// serve owns both listeners and waits for all connection handlers to exit.
+// serve owns all listeners and waits for all connection handlers to exit.
 func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gracePeriod time.Duration) error {
 	_, httpsPort, err := net.SplitHostPort(httpsLn.Addr().String())
 	if err != nil {
@@ -88,7 +119,19 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 	connections, forceClose := context.WithCancel(context.WithoutCancel(ctx))
 	defer forceClose()
 	var workers sync.WaitGroup
-	stopped := make(chan error, 2)
+	stopped := make(chan error, 3)
+	h3, err := listenHTTP3(httpsLn.Addr().String(), routes)
+	if err != nil {
+		_ = httpLn.Close()
+		_ = httpsLn.Close()
+		return fmt.Errorf("listen HTTP/3 on UDP port %s: %w", httpsPort, err)
+	}
+	if h3 != nil {
+		defer h3.close()
+		workers.Go(func() {
+			stopped <- fmt.Errorf("serve HTTP/3: %w", h3.server.ServeListener(h3.listener))
+		})
+	}
 	workers.Go(func() {
 		stopped <- fmt.Errorf("serve HTTP: %w", redirects.Serve(httpLn))
 	})
@@ -116,13 +159,24 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 	grace, cancel := context.WithTimeout(context.Background(), gracePeriod)
 	defer cancel()
 	context.AfterFunc(grace, forceClose)
+	var http3Done chan struct{}
+	if h3 != nil {
+		http3Done = make(chan struct{})
+		workers.Go(func() {
+			defer close(http3Done)
+			_ = h3.listener.Close()
+			if err := h3.server.Shutdown(grace); err != nil {
+				zap.S().Warnf("Closing HTTP/3 connections: %v", err)
+			}
+		})
+	}
 	workers.Go(func() {
 		if err := redirects.Shutdown(grace); err != nil {
 			_ = redirects.Close()
 			zap.S().Warnf("Closing HTTP redirect connections: %v", err)
 		}
 	})
-	if err := routes.Shutdown(grace); err != nil {
+	if err := routes.shutdown(grace, http3Done); err != nil {
 		zap.S().Warnf("Shutdown: %v", err)
 	}
 	workers.Wait()

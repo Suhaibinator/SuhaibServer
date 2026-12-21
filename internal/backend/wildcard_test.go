@@ -36,7 +36,7 @@ func TestWildcardRoutes(t *testing.T) {
 			{"xx..example.com", nil},
 			{"", nil},
 		} {
-			if got := p.lookupBackend(tc.host); got != tc.want {
+			if got := p.LookupSNI(tc.host); got != tc.want {
 				t.Errorf("wildcard TerminateTLS=%t: SNI %q got %p, want %p", terminate, tc.host, got, tc.want)
 			}
 			for _, host := range []string{tc.host, tc.host + ":8080"} {
@@ -45,7 +45,7 @@ func TestWildcardRoutes(t *testing.T) {
 				}
 			}
 		}
-		if p.lookupBackend("api.example.com:443") != nil {
+		if p.LookupSNI("api.example.com:443") != nil {
 			t.Error("port in SNI should not be accepted")
 		}
 		for _, host := range []string{"api.example.com:", "www.example.com:abc", "api.example.com:65536"} {

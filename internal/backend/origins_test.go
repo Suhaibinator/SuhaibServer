@@ -210,7 +210,7 @@ func TestOriginSharedProbe(t *testing.T) {
 	o := newOriginPool([]config.OriginConfig{cfg}).members[0]
 	results := make(chan bool, 16)
 	for range cap(results) {
-		go func() { results <- o.available(t.Context()) }()
+		go func() { results <- o.available(t.Context(), http.DefaultTransport) }()
 	}
 	for range cap(results) {
 		require.True(t, <-results)

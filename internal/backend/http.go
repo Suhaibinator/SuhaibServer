@@ -1,0 +1,104 @@
+package backend
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"time"
+
+	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"go.uber.org/zap"
+)
+
+func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	logger := zap.L()
+	if ce := logger.Check(zap.DebugLevel, "mTLS check details"); ce != nil {
+		ce.Write(zap.Bool("hasMTLSFunc", b.UseMTLS != nil), zap.String("url", r.URL.String()))
+	}
+
+	if b.UseMTLS != nil {
+		requiresMTLS := b.UseMTLS(r.URL)
+		if ce := logger.Check(zap.DebugLevel, "mTLS requirement check"); ce != nil {
+			ce.Write(
+				zap.Bool("requiresMTLS", requiresMTLS),
+				zap.Bool("hasTLSInfo", r.TLS != nil),
+				zap.Int("numPeerCerts", len(r.TLS.PeerCertificates)),
+			)
+		}
+
+		if requiresMTLS && len(r.TLS.PeerCertificates) == 0 {
+			logger.Warn("No client cert provided; returning 401",
+				zap.String("remoteAddr", r.RemoteAddr),
+				zap.String("url", r.URL.String()),
+			)
+			http.Error(w, "client certificate required", http.StatusUnauthorized)
+			return
+		}
+	}
+
+	// HTTP/1.0 permits requests without Host. Use the concrete SNI name
+	// that selected this backend for both hook matching and forwarding.
+	if r.ProtoMajor == 1 && r.ProtoMinor == 0 && r.Host == "" && r.TLS != nil {
+		r.Host = r.TLS.ServerName
+	}
+
+	remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	// Only hooks consume request metadata, including certificate fingerprints.
+	var reqCtx hooks.RequestCtx
+	if len(b.hookPlan.Request) != 0 || len(b.hookPlan.Completion) != 0 {
+		reqCtx = b.buildRequestContext(r, remoteIP, r.TLS.PeerCertificates)
+	}
+
+	observe := b.metrics != nil || len(b.hookPlan.Completion) != 0
+	var start time.Time
+	if observe {
+		start = time.Now()
+	}
+
+	if len(b.hookPlan.Request) != 0 {
+		if err := b.runRequestHooks(r.Context(), reqCtx); err != nil {
+			logger.Warn("request hook blocked request", zap.Error(err))
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+	}
+
+	r.Header.Set("X-Original-Remote-Ip", remoteIP)
+	r.Header.Set("X-Forwarded-Proto", "https")
+
+	if !observe {
+		b.ReverseProxy.ServeHTTP(w, r)
+		return
+	}
+	b.serveProxy(w, r, reqCtx, start)
+}
+
+// buildReverseProxy constructs an httputil.ReverseProxy for the origin server.
+func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
+	zap.L().Debug("Entering buildReverseProxy",
+		zap.String("OriginScheme", b.OriginScheme),
+		zap.String("OriginServer", b.OriginServer),
+		zap.String("OriginPort", b.OriginPort),
+	)
+
+	rawURL := fmt.Sprintf("%s://%s", b.OriginScheme, net.JoinHostPort(b.OriginServer, b.OriginPort))
+	zap.L().Debug("Constructed raw origin URL", zap.String("rawURL", rawURL))
+
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		zap.L().Error("Failed to parse origin URL",
+			zap.String("rawURL", rawURL),
+			zap.Error(err),
+		)
+		return nil, fmt.Errorf("failed to parse origin URL %q: %w", rawURL, err)
+	}
+
+	zap.L().Debug("Creating httputil.NewSingleHostReverseProxy", zap.String("parsedURL", parsed.String()))
+	proxy := httputil.NewSingleHostReverseProxy(parsed)
+	proxy.BufferPool = &responseBuffers
+	proxy.ErrorHandler = writeProxyError
+	zap.L().Debug("Exiting buildReverseProxy with success.")
+	return proxy, nil
+}

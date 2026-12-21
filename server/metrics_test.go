@@ -98,7 +98,7 @@ Backends:
 	m := &backend.Metrics{}
 	initial.SetMetrics(m)
 	routes := newReloadableRoutes(initial)
-	defer routes.Shutdown(t.Context())
+	defer routes.shutdown(t.Context(), nil)
 	failSniff := func() {
 		a, b := net.Pipe()
 		go func() {

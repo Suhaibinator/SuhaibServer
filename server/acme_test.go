@@ -23,7 +23,7 @@ func TestReloadPreservesACME(t *testing.T) {
 	sentinel := &tls.Certificate{}
 	original.InboundTLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return sentinel, nil }
 	routes := newReloadableRoutes(newStaticRoutes(cfg, backends))
-	defer routes.Shutdown(t.Context())
+	defer routes.shutdown(t.Context(), nil)
 	path := filepath.Join(dir, "config.yaml")
 	writeConfig := func(host, cache string) {
 		t.Helper()
