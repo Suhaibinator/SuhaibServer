@@ -73,31 +73,59 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 	}
 
 	defer resp.Body.Close()
-	h := w.Header()
-	for name, values := range resp.Header {
-		if len(h[name]) == 0 {
-			h[name] = values
-		} else {
-			h[name] = append(h[name], values...)
+	if err := s.writeResponse(resp); err != nil {
+		// Match ReverseProxy: log origin read errors and abort partial
+		// responses only when net/http will recover ErrAbortHandler.
+		if !s.writeFailed && err != context.Canceled {
+			log.Printf("httputil: ReverseProxy read error during body copy: %v", err)
 		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	if resp.Body != http.NoBody {
-		buf := responseBuffers.Get()
-		defer responseBuffers.Put(buf)
-		if _, err := io.CopyBuffer(s, resp.Body, buf); err != nil {
-			// Match ReverseProxy: log origin read errors and abort partial
-			// responses only when net/http will recover ErrAbortHandler.
-			if !s.writeFailed && err != context.Canceled {
-				log.Printf("httputil: ReverseProxy read error during body copy: %v", err)
-			}
-			if r.Context().Value(http.ServerContextKey) != nil {
-				panic(http.ErrAbortHandler)
-			}
-			log.Printf("proxy response copy failed outside net/http: %v", err)
+		if r.Context().Value(http.ServerContextKey) != nil {
+			panic(http.ErrAbortHandler)
 		}
+		log.Printf("proxy response copy failed outside net/http: %v", err)
 	}
 	return true
+}
+
+func (s *directRequest) writeResponse(resp *http.Response) error {
+	h := s.w.Header()
+	if len(h) == 0 {
+		maps.Copy(h, resp.Header)
+	} else {
+		for name, values := range resp.Header {
+			if prior := h[name]; len(prior) == 0 {
+				h[name] = values
+			} else {
+				h[name] = append(prior, values...)
+			}
+		}
+	}
+	s.w.WriteHeader(resp.StatusCode)
+	if resp.Body == http.NoBody {
+		return nil
+	}
+	// The request has been flushed and this goroutine owns the origin
+	// writer until Body.Close. Borrow only the space a small reply needs,
+	// and clear it before the connection can return to the idle pool.
+	if body, ok := resp.Body.(*directBody); ok {
+		scratch := body.c.bw.AvailableBuffer()
+		// HEAD may advertise a large length. Still read through EOF so
+		// Close can reuse the socket even when there is no body.
+		n := max(1, resp.ContentLength)
+		if body.ReadCloser == http.NoBody {
+			n = 1
+		}
+		if n <= responseBufferSize && n <= int64(cap(scratch)) {
+			buf := scratch[:n:n]
+			defer clear(buf)
+			_, err := io.CopyBuffer(s, body, buf)
+			return err
+		}
+	}
+	buf := responseBuffers.Get()
+	defer responseBuffers.Put(buf)
+	_, err := io.CopyBuffer(s, resp.Body, buf)
+	return err
 }
 
 // Both net/http's server and transport deliver canonical header names.
@@ -137,9 +165,10 @@ func (s *directRequest) informational(code int, header textproto.MIMEHeader) err
 	return nil
 }
 
-// Hide ReaderFrom so the server uses our pooled copy buffer.
+// Hide ReaderFrom so the server uses our copy buffer. Do not expose
+// unused bytes from the origin writer on a short read.
 func (s *directRequest) Write(p []byte) (int, error) {
-	n, err := s.w.Write(p)
+	n, err := s.w.Write(p[:len(p):len(p)])
 	s.writeFailed = err != nil || n != len(p)
 	return n, err
 }

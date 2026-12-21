@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -184,4 +185,45 @@ func TestDirectFlowInterimResponseAndPost(t *testing.T) {
 	require.Equal(t, "upload", string(body))
 	require.NotEqual(t, peer, resp.Header.Get("X-Origin-Peer"))
 	require.Equal(t, int32(2), calls.Load(), "response handoff must not replay requests")
+}
+
+// A direct-enabled backend can also be observed. Hooks and metrics must
+// still see a complete response through the regular proxy and its own pool.
+func TestDirectFlowObservedRequests(t *testing.T) {
+	b := directFlowBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Origin-Peer", r.RemoteAddr)
+		io.WriteString(w, "ok")
+	})
+	send := func() string {
+		t.Helper()
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://edge.test/get", nil)
+		r.Header.Set("Accept-Encoding", "identity")
+		w := httptest.NewRecorder()
+		b.serveHTTP(w, r)
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, "ok", w.Body.String())
+		peer := w.Header().Get("X-Origin-Peer")
+		require.NotEmpty(t, peer)
+		return peer
+	}
+
+	direct := send()
+	b.metrics = &Metrics{}
+	require.NotEqual(t, direct, send())
+	require.Equal(t, uint64(1), b.metrics.requests.count)
+	b.metrics = nil
+
+	var completed hooks.ResponseCtx
+	b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{
+		Kind: hooks.OnRequestCompleted,
+		Handler: hooks.CompletionHook(func(_ context.Context, rc hooks.ResponseCtx) error {
+			completed = rc
+			return nil
+		}),
+	}}}
+	observed := send()
+	require.NotEqual(t, direct, observed)
+	require.Equal(t, http.StatusOK, completed.Status)
+	require.Equal(t, observed, completed.Headers.Get("X-Origin-Peer"))
+	require.NoError(t, completed.Err)
 }
