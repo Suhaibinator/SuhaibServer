@@ -1,0 +1,101 @@
+package backend
+
+import (
+	"net/url"
+	"strings"
+
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"go.uber.org/zap"
+)
+
+// buildMTLSLogic returns a function that decides whether a given path/query requires mTLS.
+// This encapsulates the "default plus exceptions" logic.
+func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
+	zap.L().Debug("Entering buildMTLSLogic", zap.Any("backendConfig", bcfg))
+
+	// If mTLS isn’t enabled globally, always return false.
+	if !bcfg.MTLSEnabled {
+		zap.L().Debug("mTLS not enabled globally; returning false always.")
+		return func(u *url.URL) bool {
+			zap.L().Debug("mTLSLogic => false", zap.String("url", u.String()))
+			return false
+		}
+	}
+
+	// If we *are* enabled but have no policy, always return true.
+	if bcfg.MTLSPolicy == nil {
+		zap.L().Debug("mTLS is enabled but policy is nil; returning true always.")
+		return func(u *url.URL) bool {
+			zap.L().Debug("mTLSLogic => true", zap.String("url", u.String()))
+			return true
+		}
+	}
+
+	// Extract the default and the exceptions from MTLSPolicy.
+	defaultMTLS := bcfg.MTLSPolicy.Default
+	pathSet := sliceToSet(bcfg.MTLSPolicy.Paths)
+	querySet := sliceToSet(bcfg.MTLSPolicy.Queries)
+
+	zap.L().Debug("mTLS enabled with policy",
+		zap.Bool("defaultMTLS", defaultMTLS),
+		zap.Any("pathSet", pathSet),
+		zap.Any("querySet", querySet),
+	)
+
+	return func(u *url.URL) bool {
+		zap.L().Debug("Checking mTLS requirement for URL", zap.String("url", u.String()))
+
+		matchesException := false
+
+		// Check path prefixes
+		for prefix := range pathSet {
+			if strings.HasPrefix(u.Path, prefix) {
+				zap.L().Debug("URL path has prefix => exception match",
+					zap.String("path", u.Path),
+					zap.String("prefix", prefix),
+				)
+				matchesException = true
+				break
+			}
+		}
+
+		// If no path matched, check query params
+		if !matchesException {
+			q := u.Query()
+			for param := range querySet {
+				if q.Has(param) {
+					zap.L().Debug("URL query has param => exception match",
+						zap.Any("query", q),
+						zap.String("param", param),
+					)
+					matchesException = true
+					break
+				}
+			}
+		}
+
+		result := defaultMTLS
+		if matchesException {
+			result = !defaultMTLS
+		}
+
+		zap.L().Debug("mTLS decision",
+			zap.String("url", u.String()),
+			zap.Bool("requireMTLS", result),
+			zap.Bool("defaultMTLS", defaultMTLS),
+			zap.Bool("matchesException", matchesException),
+		)
+
+		return result
+	}
+}
+
+func sliceToSet(items []string) map[string]struct{} {
+	zap.L().Debug("Entering sliceToSet", zap.Strings("items", items))
+	set := make(map[string]struct{}, len(items))
+	for _, v := range items {
+		set[v] = struct{}{}
+	}
+	zap.L().Debug("Exiting sliceToSet", zap.Any("set", set))
+	return set
+}
