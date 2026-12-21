@@ -9,36 +9,46 @@ import (
 
 type PeekedConn struct {
 	net.Conn
-
-	// The sniffed bytes that we already read
-	peeked []byte
-
-	// How far we've consumed from peeked
-	offset int
+	peeked []byte // unread prefix consumed by the SNI sniffer
 }
 
-// NewPeekedConn wraps the original connection with the peeked data at the front.
+// NewPeekedConn replays peeked before reading subsequent bytes from conn.
 func NewPeekedConn(conn net.Conn, peeked []byte) *PeekedConn {
-	return &PeekedConn{
-		Conn:   conn,
-		peeked: peeked,
-		offset: 0,
+	return &PeekedConn{Conn: conn, peeked: peeked}
+}
+
+func (pc *PeekedConn) consume(n int) {
+	pc.peeked = pc.peeked[n:]
+	if len(pc.peeked) == 0 {
+		pc.peeked = nil // release the ClientHello buffer for long-lived connections
 	}
 }
 
-// Read first serves data from the peeked buffer, then from the underlying conn.
-func (pc *PeekedConn) Read(b []byte) (n int, err error) {
-	// If we still have unconsumed peeked data, serve that first.
-
-	if pc.offset < len(pc.peeked) {
-		n = copy(b, pc.peeked[pc.offset:])
-		pc.offset += n
-		return n, nil
-
+func (pc *PeekedConn) Read(b []byte) (int, error) {
+	if len(pc.peeked) == 0 {
+		return pc.Conn.Read(b)
 	}
-	// Otherwise read from the underlying connection
-	return pc.Conn.Read(b)
+	n := copy(b, pc.peeked)
+	pc.consume(n)
+	return n, nil
+}
 
+// WriteTo replays the unread prefix once, then exposes both sockets to
+// io.Copy so it can use native TCP forwarding (e.g. splice on Linux).
+func (pc *PeekedConn) WriteTo(w io.Writer) (int64, error) {
+	n, err := bytes.NewReader(pc.peeked).WriteTo(w)
+	pc.consume(int(n))
+	if err != nil {
+		return n, err
+	}
+	copied, err := io.Copy(w, pc.Conn)
+	return n + copied, err
+}
+
+// ReadFrom forwards traffic in the opposite direction directly to the
+// underlying socket. The peeked prefix belongs only to the read side.
+func (pc *PeekedConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(pc.Conn, r)
 }
 
 // multiReaderConn wraps a net.Conn so that its Read() method

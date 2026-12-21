@@ -140,7 +140,7 @@ func TestRelayTCPHalfClose(t *testing.T) {
 			origin, outbound := tunnelPair(t)
 			done := make(chan error, 1)
 			go func() {
-				done <- relayTCP(t.Context(), proxy_router.NewPeekedConn(inbound, nil), outbound)
+				done <- relayTCP(t.Context(), proxy_router.NewPeekedConn(inbound, []byte("prefix")), outbound)
 			}()
 
 			sendAndFinish := func(src, dst *net.TCPConn, message string) {
@@ -150,6 +150,9 @@ func TestRelayTCPHalfClose(t *testing.T) {
 				require.NoError(t, src.CloseWrite())
 				data, err := io.ReadAll(dst)
 				require.NoError(t, err)
+				if dst == origin {
+					message = "prefix" + message
+				}
 				require.Equal(t, message, string(data))
 			}
 			a, b := client, origin
@@ -217,4 +220,28 @@ func TestTunnelCanceledBeforeDial(t *testing.T) {
 	require.ErrorIs(t, tunnelTCPContext(ctx, inbound, "127.0.0.1:0"), context.Canceled)
 	_, err := client.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestRelayTCPCancellationAfterReplay(t *testing.T) {
+	client, inbound := tunnelPair(t)
+	origin, outbound := tunnelPair(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- relayTCP(ctx, proxy_router.NewPeekedConn(inbound, []byte("hello ")), outbound)
+	}()
+	_, err := client.Write([]byte("world"))
+	require.NoError(t, err)
+	buf := make([]byte, len("hello world"))
+	_, err = io.ReadFull(origin, buf)
+	require.NoError(t, err)
+	require.Equal(t, "hello world", string(buf))
+
+	cancel()
+	require.ErrorIs(t, waitForTunnel(t, done), context.Canceled)
+	for _, peer := range []*net.TCPConn{client, origin} {
+		_, err := peer.Read(buf)
+		require.ErrorIs(t, err, io.EOF)
+	}
 }

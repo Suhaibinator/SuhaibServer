@@ -411,3 +411,69 @@ func TestMultiReaderConn_EarlyServerClose(t *testing.T) {
 		t.Errorf("early close mismatch:\n got  %q\n want %q", got, want)
 	}
 }
+
+// Record use of the optional io.Copy methods that net.TCPConn implements.
+type copyConn struct {
+	*mockedConn2
+	readFrom, wroteTo bool
+}
+
+func (c *copyConn) ReadFrom(r io.Reader) (int64, error) {
+	c.readFrom = true
+	return c.Buffer.ReadFrom(r)
+}
+
+func (c *copyConn) WriteTo(w io.Writer) (int64, error) {
+	c.wroteTo = true
+	return c.Buffer.WriteTo(w)
+}
+
+func TestPeekedConnDelegatesCopy(t *testing.T) {
+	underlying := &copyConn{mockedConn2: &mockedConn2{new(bytes.Buffer)}}
+	pc := NewPeekedConn(underlying, []byte("hello"))
+	prefix := make([]byte, 2)
+	_, err := io.ReadFull(pc, prefix)
+	require.NoError(t, err)
+	require.Equal(t, "he", string(prefix))
+
+	// A response must not consume any of the request prefix. Hide the
+	// source's WriteTo so io.Copy exercises the destination's ReadFrom.
+	n, err := io.Copy(pc, io.LimitReader(bytes.NewBufferString("reply"), 5))
+	require.NoError(t, err)
+	require.Equal(t, int64(5), n)
+	require.True(t, underlying.readFrom)
+	require.Equal(t, "reply", underlying.String())
+
+	underlying.Reset()
+	underlying.WriteString(" world")
+	var dst bytes.Buffer
+	n, err = io.Copy(&dst, pc)
+	require.NoError(t, err)
+	require.Equal(t, int64(9), n)
+	require.True(t, underlying.wroteTo)
+	require.Equal(t, "llo world", dst.String())
+	require.Nil(t, pc.peeked)
+}
+
+type partialPrefixWriter struct{ err error }
+
+func (w partialPrefixWriter) Write(p []byte) (int, error) { return 2, w.err }
+
+func TestPeekedConnCopyResumesAfterPartialWrite(t *testing.T) {
+	for _, writeErr := range []error{nil, io.ErrClosedPipe} {
+		pc := NewPeekedConn(&mockedConn2{bytes.NewBufferString(" world")}, []byte("hello"))
+		n, err := io.Copy(partialPrefixWriter{writeErr}, pc)
+		wantErr := writeErr
+		if wantErr == nil {
+			wantErr = io.ErrShortWrite
+		}
+		require.ErrorIs(t, err, wantErr)
+		require.Equal(t, int64(2), n)
+
+		var dst bytes.Buffer
+		n, err = io.Copy(&dst, pc)
+		require.NoError(t, err)
+		require.Equal(t, int64(9), n)
+		require.Equal(t, "llo world", dst.String())
+	}
+}
