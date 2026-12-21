@@ -74,6 +74,9 @@ func resolveHookNames(names []string, definitions map[string]HookConfig, expecte
 		if !found {
 			return nil, fmt.Errorf("hook %q not registered", name)
 		}
+		if reg.Kind != expectedKind {
+			return nil, fmt.Errorf("hook %q registered as %s, expected %s", name, reg.Kind, expectedKind)
+		}
 		matcher := hooks.Matcher{
 			Host:       def.Match.Host,
 			PathPrefix: def.Match.PathPrefix,

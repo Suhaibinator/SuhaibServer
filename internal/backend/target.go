@@ -333,12 +333,7 @@ func (b *Backend) terminateTLSAndProxyHTTP(conn net.Conn) error {
 			remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 			reqCtx := b.buildRequestContext(r, remoteIP, tlsConn.ConnectionState().PeerCertificates)
 
-			ctx := context.WithValue(r.Context(), hookContextKey{}, hookContext{
-				reqCtx: reqCtx,
-				start:  time.Now(),
-			})
-			r = r.WithContext(ctx)
-
+			start := time.Now()
 			if err := b.runRequestHooks(r.Context(), reqCtx); err != nil {
 				zap.L().Warn("request hook blocked request", zap.Error(err))
 				http.Error(w, err.Error(), http.StatusForbidden)
@@ -348,7 +343,7 @@ func (b *Backend) terminateTLSAndProxyHTTP(conn net.Conn) error {
 			r.Header.Set("X-Original-Remote-IP", remoteIP)
 			r.Header.Set("X-Forwarded-Proto", "https")
 
-			b.ReverseProxy.ServeHTTP(w, r)
+			b.serveProxy(w, r, reqCtx, start)
 		}),
 	}
 
@@ -446,17 +441,8 @@ func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
 
 	zap.L().Debug("Creating httputil.NewSingleHostReverseProxy", zap.String("parsedURL", parsed.String()))
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
-	proxy.ModifyResponse = b.handleProxyResponse
-	proxy.ErrorHandler = b.handleProxyError
 	zap.L().Debug("Exiting buildReverseProxy with success.")
 	return proxy, nil
-}
-
-type hookContextKey struct{}
-
-type hookContext struct {
-	reqCtx hooks.RequestCtx
-	start  time.Time
 }
 
 func (b *Backend) buildRequestContext(r *http.Request, remoteIP string, peerCerts []*x509.Certificate) hooks.RequestCtx {
@@ -539,36 +525,6 @@ func (b *Backend) executeHook(ctx context.Context, rh hooks.ResolvedHook, reqCtx
 		return fmt.Errorf("hook %s: %w", rh.Registration.Name, err)
 	}
 	return nil
-}
-
-func (b *Backend) handleProxyResponse(resp *http.Response) error {
-	hc, ok := resp.Request.Context().Value(hookContextKey{}).(hookContext)
-	if !ok {
-		return nil
-	}
-	respCtx := hooks.ResponseCtx{
-		ReqCtx:  hc.reqCtx,
-		Status:  resp.StatusCode,
-		Headers: resp.Header.Clone(),
-		Latency: time.Since(hc.start),
-	}
-	b.runCompletionHooks(resp.Request.Context(), respCtx)
-	return nil
-}
-
-func (b *Backend) handleProxyError(w http.ResponseWriter, r *http.Request, err error) {
-	http.Error(w, err.Error(), http.StatusBadGateway)
-	hc, ok := r.Context().Value(hookContextKey{}).(hookContext)
-	if !ok {
-		return
-	}
-	respCtx := hooks.ResponseCtx{
-		ReqCtx:  hc.reqCtx,
-		Status:  http.StatusBadGateway,
-		Err:     err,
-		Latency: time.Since(hc.start),
-	}
-	b.runCompletionHooks(r.Context(), respCtx)
 }
 
 // Helper to load a CA cert file into an *x509.CertPool.
