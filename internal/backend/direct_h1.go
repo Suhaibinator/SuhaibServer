@@ -213,13 +213,14 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 	ticker := time.NewTicker(directH1MonitorInterval)
 	defer ticker.Stop()
 	var conns []*directH1Conn
+	var h2conns []*directH2Conn
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
 			b.directMu.Lock()
-			if len(b.directConns) == 0 {
+			if len(b.directConns) == 0 && len(b.directH2Conns) == 0 {
 				if b.directMonStop == stop {
 					b.directMonStop = nil
 				}
@@ -230,7 +231,30 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 			for h := range b.directConns {
 				conns = append(conns, h)
 			}
+			h2conns = h2conns[:0]
+			for c := range b.directH2Conns {
+				h2conns = append(h2conns, c)
+			}
 			b.directMu.Unlock()
+
+			// Let HTTP/2 connections that have been idle for two ticks keep
+			// a single parked worker goroutine.
+			for _, c := range h2conns {
+				c.mu.Lock()
+				busy := c.handlers > 0
+				c.mu.Unlock()
+				if busy {
+					c.idleTicks = 0
+					continue
+				}
+				if c.idleTicks < 2 {
+					c.idleTicks++
+					continue
+				}
+				c.trimIdleWorkers()
+				c.reclaimIdleBuffers()
+			}
+			clear(h2conns)
 
 			for _, h := range conns {
 				// Reclaim per-connection scratch buffers after sitting idle for
@@ -362,12 +386,6 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 
 	state := tlsConn.ConnectionState()
-	if state.NegotiatedProtocol == "h2" {
-		unregister()
-		cancelDial()
-		return b.handoffToPlainHTTP(ctx, tlsConn, state, nil)
-	}
-
 	var remoteIP string
 	if ra := tlsConn.RemoteAddr(); ra != nil {
 		remoteIP, _, _ = net.SplitHostPort(ra.String())
@@ -376,6 +394,12 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 		unregister()
 		cancelDial()
 		return b.handoffToPlainHTTP(ctx, tlsConn, state, nil)
+	}
+	if state.NegotiatedProtocol == "h2" {
+		unregister()
+		b.serveDirectH2(ctx, dialCtx, cancelDial, tlsConn, state, remoteIP)
+		_ = tlsConn.Close()
+		return nil
 	}
 
 	h.rbuf = make([]byte, directH1MaxFastHeader)
@@ -802,7 +826,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 
 	hdrBytes := buffered[:parsed.headerEnd+2]
 	out := h.outBuf[:0]
-	if len(altSvcLine) == 0 && parsed.hasDate {
+	if len(altSvcLine) == 0 && parsed.hasDate && parsed.skipEnd == 0 {
 		out = append(out, hdrBytes...)
 		out = append(out, '\r', '\n')
 	} else {
@@ -813,7 +837,12 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 		if !parsed.hasDate {
 			out = append(out, cachedDateHeader()...)
 		}
-		out = append(out, hdrBytes[parsed.headersStart:]...)
+		if parsed.skipEnd != 0 {
+			out = append(out, hdrBytes[parsed.headersStart:parsed.skipStart]...)
+			out = append(out, hdrBytes[parsed.skipEnd:]...)
+		} else {
+			out = append(out, hdrBytes[parsed.headersStart:]...)
+		}
 		out = append(out, '\r', '\n')
 	}
 

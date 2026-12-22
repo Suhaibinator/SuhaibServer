@@ -362,7 +362,7 @@ func TestDirectH1FallbackAndHTTP2Handoff(t *testing.T) {
 	require.Equal(t, "one.test", resp.Header.Get("X-Host"))
 	require.Equal(t, "GET:/h10:", string(body))
 
-	// 4. ALPN h2 hands off cleanly to plainHTTPServer and serves HTTP/2 requests.
+	// 4. ALPN h2 on the same listener is served by the direct HTTP/2 loop.
 	h2Conn := dialDirectH1TLS(t, addr, roots, "h2")
 	require.Equal(t, "h2", h2Conn.ConnectionState().NegotiatedProtocol)
 	cc, err := (&http2.Transport{}).NewClientConn(h2Conn)

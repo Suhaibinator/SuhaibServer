@@ -1,0 +1,15 @@
+# Builds the benchmark wrapper around whatever source tree is the build
+# context (the working tree, or a worktree of another commit with bench/
+# copied in).
+FROM golang:1.27.5-alpine3.24 AS builder
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -o /bin/benchserver ./bench/benchserver
+
+FROM alpine:3.25
+RUN apk add --no-cache curl
+COPY --from=builder /bin/benchserver /usr/local/bin/benchserver
+EXPOSE 443 6060
+CMD ["/usr/local/bin/benchserver", "/etc/suhaibserver/config.yaml"]

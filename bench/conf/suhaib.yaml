@@ -1,0 +1,21 @@
+# One configuration for both SuhaibServer builds; each container answers
+# for its own service name as the SNI hostname.
+HttpsPort: "443"
+HttpPort: "80"
+LogLevel: error
+MaxIdleConnsPerHost: 512
+Backends:
+  - Hostname: suhaib
+    TerminateTLS: true
+    TlsCertFile: /certs/bench.crt
+    TlsKeyFile: /certs/bench.key
+    OriginServer: origin
+    OriginPort: "8080"
+    DirectHTTPMaxIdle: 512
+  - Hostname: suhaib-base
+    TerminateTLS: true
+    TlsCertFile: /certs/bench.crt
+    TlsKeyFile: /certs/bench.key
+    OriginServer: origin
+    OriginPort: "8080"
+    DirectHTTPMaxIdle: 512

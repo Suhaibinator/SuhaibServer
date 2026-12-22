@@ -61,6 +61,28 @@ func TestParseOriginResponseHeaderValid(t *testing.T) {
 	})
 }
 
+func TestParseOriginResponseHeaderDropsConnectionKeepAlive(t *testing.T) {
+	for _, v := range []string{"keep-alive", "Keep-Alive", " keep-alive ,KEEP-ALIVE", "keep-alive,"} {
+		raw := []byte("HTTP/1.1 200 OK\r\nServer: nginx\r\nContent-Length: 3\r\nConnection: " + v + "\r\nETag: \"x\"\r\n\r\nabc")
+		p, f, ok := parseOriginResponseHeader(raw, false, make([]rawHeaderField, 0, 8))
+		require.True(t, ok, v)
+		require.Equal(t, int64(3), p.bodyLen)
+		require.Len(t, f, 3, "Connection must not be collected")
+		for _, fld := range f {
+			require.NotEqual(t, "Connection", canonicalHeaderKey(fld.name))
+		}
+		require.Equal(t, "Connection: "+v+"\r\n", string(raw[p.skipStart:p.skipEnd]))
+	}
+	for _, v := range []string{"", ",", "close", "keep-alive, close", "keep-alive, X-Secret", "keepalive"} {
+		raw := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: " + v + "\r\n\r\n")
+		_, _, ok := parseOriginResponseHeader(raw, false, nil)
+		require.False(t, ok, "%q", v)
+	}
+	raw := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\nConnection: keep-alive\r\n\r\n")
+	_, _, ok := parseOriginResponseHeader(raw, false, nil)
+	require.False(t, ok, "a repeated Connection header takes the full path")
+}
+
 func TestParseOriginResponseHeaderRejectsUnsafeOrComplex(t *testing.T) {
 	cases := map[string]struct {
 		raw    string

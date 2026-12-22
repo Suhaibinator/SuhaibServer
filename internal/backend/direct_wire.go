@@ -168,6 +168,9 @@ type parsedRespHeader struct {
 	headersStart int   // byte offset of the first header line (right after status line CRLF)
 	bodyLen      int64 // exact body bytes to read from origin (>= 0)
 	hasDate      bool
+	// skipStart:skipEnd is a "Connection: keep-alive" line (with its CRLF)
+	// that must not be forwarded; both are 0 when there is none.
+	skipStart, skipEnd int
 }
 
 func findCRLF(b []byte) int {
@@ -181,6 +184,30 @@ func findCRLF(b []byte) int {
 // parseOriginResponseHeader validates a complete buffered HTTP/1.1 response header block
 // without allocating. Any unusual status, framing, hop-by-hop header, SSE stream or syntax
 // deviation returns ok=false so the caller falls back to http.ReadResponse untouched.
+// onlyKeepAliveTokens reports whether a Connection value is a non-empty
+// comma-separated list whose every element is "keep-alive" (any case).
+func onlyKeepAliveTokens(v []byte) bool {
+	seen := false
+	for len(v) > 0 {
+		i := bytes.IndexByte(v, ',')
+		tok := v
+		if i >= 0 {
+			tok, v = v[:i], v[i+1:]
+		} else {
+			v = nil
+		}
+		tok = trimOWSBytes(tok)
+		if len(tok) == 0 {
+			continue
+		}
+		if !equalFoldLower(tok, "keep-alive") {
+			return false
+		}
+		seen = true
+	}
+	return seen
+}
+
 func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField) (parsedRespHeader, []rawHeaderField, bool) {
 	end := bytes.Index(buf, wireCRLFCRLF)
 	if end < 0 {
@@ -211,6 +238,7 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 	var hasContentLength bool
 	var contentLength int64
 	var hasDate bool
+	var skipStart, skipEnd int
 	collect := fields != nil
 	if collect {
 		fields = fields[:0]
@@ -221,6 +249,7 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 		if rel <= 0 {
 			return parsedRespHeader{}, fields, false
 		}
+		lineStart := pos
 		line := buf[pos : pos+rel]
 		pos += rel + 2
 
@@ -254,7 +283,20 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 				return parsedRespHeader{}, fields, false
 			}
 		case 10:
-			if equalFoldLower(name, "connection") || equalFoldLower(name, "keep-alive") {
+			if equalFoldLower(name, "connection") {
+				// Most HTTP/1.1 servers (nginx, Apache, ...) send
+				// "Connection: keep-alive" on every persistent response.
+				// It only restates the HTTP/1.1 default and nominates no
+				// other header, so drop it the way ReverseProxy would.
+				// Any other token (close, or a header to strip) needs the
+				// full path.
+				if skipEnd != 0 || !onlyKeepAliveTokens(val) {
+					return parsedRespHeader{}, fields, false
+				}
+				skipStart, skipEnd = lineStart, pos
+				continue
+			}
+			if equalFoldLower(name, "keep-alive") {
 				return parsedRespHeader{}, fields, false
 			}
 		case 12:
@@ -327,6 +369,8 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 		headersStart: headersStart,
 		bodyLen:      bodyLen,
 		hasDate:      hasDate,
+		skipStart:    skipStart,
+		skipEnd:      skipEnd,
 	}, fields, true
 }
 

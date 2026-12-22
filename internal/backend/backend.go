@@ -56,6 +56,7 @@ type Backend struct {
 	draining      atomic.Bool
 	directMu      sync.Mutex
 	directConns   map[*directH1Conn]struct{}
+	directH2Conns map[*directH2Conn]struct{}
 	directMonStop chan struct{}
 	directWG      sync.WaitGroup
 }
