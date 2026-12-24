@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 )
 
 func loadFixture(t *testing.T, data string) (*Config, error) {
@@ -79,6 +81,62 @@ func TestInvalidConfigurations(t *testing.T) {
 		if _, err := loadFixture(t, tc.settings); err == nil || !strings.Contains(err.Error(), tc.field) {
 			t.Errorf("load %q: expected field %q in error, got %v", tc.settings, tc.field, err)
 		}
+	}
+}
+
+// A policy or hook that cannot match what it was written for would otherwise
+// leave a backend open without any sign of it.
+func TestPolicyEntries(t *testing.T) {
+	backend := func(policy MTLSPolicy) Config {
+		return Config{Backends: []BackendConfig{{
+			Hostname: "example.com", OriginServer: "localhost", OriginPort: "80", TerminateTLS: true,
+			TLSCertFile: "c.pem", TLSKeyFile: "k.pem", MTLSEnabled: true, RootCAFile: "ca.pem", MTLSPolicy: &policy,
+		}}}
+	}
+	check := func(cfg Config, field string) {
+		t.Helper()
+		_, err := cfg.Prepared()
+		if field == "" && err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		if field != "" && (err == nil || !strings.Contains(err.Error(), field)) {
+			t.Errorf("expected %s error, got %v", field, err)
+		}
+	}
+
+	badPaths := []string{
+		"", "admin", " /admin", "/admin ", "https://example.com/admin", "*", "/my%20admin", "/admin?x", "/admin#x", "/admin;x",
+		"//admin", "/admin//", "/./admin", "/x/../admin", "/x/./", `/x\y`,
+	}
+	goodPaths := []string{"/", "/admin", "/admin/", "/my admin", "/caf\u00e9", "/a.b/..c", "/.", "/.git"}
+	for _, byDefault := range []bool{false, true} {
+		for _, p := range badPaths {
+			check(backend(MTLSPolicy{Default: byDefault, Paths: []string{"/ok", p}}), "MtlsPolicy.Paths[1]")
+		}
+		for _, p := range goodPaths {
+			check(backend(MTLSPolicy{Default: byDefault, Paths: []string{p}}), "")
+		}
+		for _, q := range []string{"", " token", "token ", "token=1", "?token", "a&b", "my%20token", "#x", "a;b"} {
+			check(backend(MTLSPolicy{Default: byDefault, Queries: []string{"ok", q}}), "MtlsPolicy.Queries[1]")
+		}
+		for _, q := range []string{"token", "user.name", "list[]", "my token"} {
+			check(backend(MTLSPolicy{Default: byDefault, Queries: []string{q}}), "")
+		}
+	}
+	check(backend(MTLSPolicy{}), "MtlsPolicy")
+	check(backend(MTLSPolicy{Default: true}), "")
+
+	hook := func(prefix string) Config {
+		return Config{
+			Backends: []BackendConfig{{Hostname: "example.com", OriginServer: "localhost", OriginPort: "443"}},
+			Hooks:    []HookConfig{{Name: "audit", Kind: hooks.OnRequestReceived, Match: HookMatchConfig{PathPrefix: prefix}}},
+		}
+	}
+	for _, p := range badPaths[1:] {
+		check(hook(p), "Hooks[0].match.path_prefix")
+	}
+	for _, p := range append(goodPaths, "") {
+		check(hook(p), "")
 	}
 }
 

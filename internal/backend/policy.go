@@ -3,6 +3,7 @@ package backend
 import (
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
@@ -41,57 +42,28 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 
 	// Extract the default and the exceptions from MTLSPolicy.
 	defaultMTLS := bcfg.MTLSPolicy.Default
-	pathSet := sliceToSet(bcfg.MTLSPolicy.Paths)
-	querySet := sliceToSet(bcfg.MTLSPolicy.Queries)
+	paths := slices.Clone(bcfg.MTLSPolicy.Paths)
+	queries := slices.Clone(bcfg.MTLSPolicy.Queries)
 
 	zap.L().Debug("mTLS enabled with policy",
 		zap.Bool("defaultMTLS", defaultMTLS),
-		zap.Any("pathSet", pathSet),
-		zap.Any("querySet", querySet),
+		zap.Strings("paths", paths),
+		zap.Strings("queries", queries),
 	)
 
 	return func(u *url.URL) bool {
-		if ce := zap.L().Check(zap.DebugLevel, "Checking mTLS requirement for URL"); ce != nil {
-			ce.Write(zap.String("url", u.String()))
+		matchesException, sure := false, true
+		if len(paths) != 0 {
+			matchesException, sure = matchPath(u, paths)
 		}
-
-		matchesException := false
-
-		// Check path prefixes
-		for prefix := range pathSet {
-			if strings.HasPrefix(u.Path, prefix) {
-				if ce := zap.L().Check(zap.DebugLevel, "URL path has prefix => exception match"); ce != nil {
-					ce.Write(
-						zap.String("path", u.Path),
-						zap.String("prefix", prefix),
-					)
-				}
-				matchesException = true
-				break
-			}
-		}
-
 		// If no path matched, check query params
-		if !matchesException && len(querySet) != 0 && u.RawQuery != "" {
-			q := u.Query()
-			for param := range querySet {
-				if q.Has(param) {
-					if ce := zap.L().Check(zap.DebugLevel, "URL query has param => exception match"); ce != nil {
-						ce.Write(
-							zap.Any("query", q),
-							zap.String("param", param),
-						)
-					}
-					matchesException = true
-					break
-				}
-			}
+		if sure && !matchesException && len(queries) != 0 && u.RawQuery != "" {
+			matchesException, sure = matchQuery(u.RawQuery, queries)
 		}
 
-		result := defaultMTLS
-		if matchesException {
-			result = !defaultMTLS
-		}
+		// Fail closed. The origin gets the request as the client wrote it, so
+		// one that it may read differently needs a certificate in any case.
+		result := !sure || matchesException != defaultMTLS
 
 		if ce := zap.L().Check(zap.DebugLevel, "mTLS decision"); ce != nil {
 			ce.Write(
@@ -99,18 +71,105 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 				zap.Bool("requireMTLS", result),
 				zap.Bool("defaultMTLS", defaultMTLS),
 				zap.Bool("matchesException", matchesException),
+				zap.Bool("ambiguous", !sure),
 			)
 		}
 		return result
 	}
 }
 
-func sliceToSet(items []string) map[string]struct{} {
-	zap.L().Debug("Entering sliceToSet", zap.Strings("items", items))
-	set := make(map[string]struct{}, len(items))
-	for _, v := range items {
-		set[v] = struct{}{}
+// matchPath reports whether the path of u starts with one of the prefixes.
+// It is not sure if an origin could take the path for another one, or if the
+// path matches for origins that ignore case or parameters.
+func matchPath(u *url.URL, prefixes []string) (match, sure bool) {
+	readings := []string{u.Path}
+	if strings.Contains(u.Path, ";") {
+		// Java servers ignore "/;v=1" parameters, before or after decoding.
+		decoded, err := url.PathUnescape(withoutPathParams(u.EscapedPath()))
+		if err != nil {
+			return false, false
+		}
+		readings = append(readings, withoutPathParams(u.Path), decoded)
 	}
-	zap.L().Debug("Exiting sliceToSet", zap.Any("set", set))
-	return set
+	for _, p := range readings {
+		if !config.CanonicalPath(p) || hasEscape(p) {
+			return false, false
+		}
+	}
+	// Entries contain no ";", so one that matches here matches every reading.
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(u.Path, prefix) {
+			return true, true
+		}
+	}
+	// Many frameworks ignore case.
+	for _, p := range readings {
+		for _, prefix := range prefixes {
+			if len(p) >= len(prefix) && strings.EqualFold(p[:len(prefix)], prefix) {
+				return false, false
+			}
+		}
+	}
+	return false, true
+}
+
+// hasEscape reports whether s, which has been decoded, still contains a
+// percent-encoded byte that another proxy or the origin may decode as well.
+func hasEscape(s string) bool {
+	for i := range len(s) - 2 {
+		if s[i] == '%' && isHexDigit(s[i+1]) && isHexDigit(s[i+2]) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutPathParams removes everything from ";" to the end of each segment.
+func withoutPathParams(p string) string {
+	segments := strings.Split(p, "/")
+	for i, segment := range segments {
+		segments[i], _, _ = strings.Cut(segment, ";")
+	}
+	return strings.Join(segments, "/")
+}
+
+// matchQuery reports whether the query has one of the keys. It is not sure if
+// the query is invalid, which many origins tolerate, or if a key differs from
+// one of them only in ways that some origins ignore.
+func matchQuery(rawQuery string, keys []string) (match, sure bool) {
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return false, false
+	}
+	for _, key := range keys {
+		if query.Has(key) {
+			return true, true
+		}
+	}
+	for name := range query {
+		if hasEscape(name) {
+			return false, false
+		}
+		for _, key := range keys {
+			if sameQueryKey(name, key) {
+				return false, false
+			}
+		}
+	}
+	return false, true
+}
+
+// sameQueryKey reports whether some origin could read name as key. ASP.NET
+// ignores case. PHP drops leading spaces, turns spaces and dots into "_" and
+// ends the name at a NUL. PHP, Rack and Node's qs read "token[]" as token, and
+// some of them "[token]" as well.
+func sameQueryKey(name, key string) bool {
+	rest, ok := strings.CutPrefix(looseQueryKey(name), looseQueryKey(key))
+	return ok && (rest == "" || strings.IndexByte("[]\x00", rest[0]) >= 0)
+}
+
+var queryKeySeparators = strings.NewReplacer(" ", "_", ".", "_")
+
+func looseQueryKey(key string) string {
+	return strings.ToLower(queryKeySeparators.Replace(strings.TrimLeft(key, " []")))
 }

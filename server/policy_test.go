@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,6 +133,36 @@ func (p *policyProxy) sendRaw(t *testing.T, host, line string) int {
 func (p *policyProxy) received() string {
 	target, _ := p.target.Swap("").(string)
 	return target
+}
+
+// The policy decision itself is covered by TestMTLSPolicy. This checks that it
+// applies on every protocol to the target that the origin would receive.
+func TestPolicyFailsClosedOnEveryProtocol(t *testing.T) {
+	policy := &MTLSPolicy{Paths: []string{"/admin"}, Queries: []string{"token"}}
+	p := startPolicyProxy(t, nil,
+		BackendConfig{Hostname: "standard.test", MTLSPolicy: policy},
+		BackendConfig{Hostname: "direct.test", MTLSPolicy: policy, DirectHTTPMaxIdle: 8},
+	)
+	for _, host := range []string{"standard.test", "direct.test"} {
+		for _, proto := range []string{"h1", "h2", "h3"} {
+			t.Run(host+"/"+proto, func(t *testing.T) {
+				anonymous := p.transport(t, host, proto)
+				signed := p.transport(t, host, proto, p.client)
+				require.Equal(t, http.StatusOK, p.send(t, anonymous, host, "GET", "/public"))
+				require.Equal(t, "/public", p.received())
+				for _, target := range []string{
+					"/admin", "//admin", "/./admin", "/x/../admin", "/x/%2e%2e/admin", "/x/..%2fadmin", "/x/..;/admin", "/Admin",
+					"/?token=1", "/?token=%", "/?a=1;token=1", "/?token[]=1", "/?token=1" + strings.Repeat("&", 10000),
+				} {
+					require.Equal(t, http.StatusUnauthorized, p.send(t, anonymous, host, "GET", target), "%.60s", target)
+					require.Empty(t, p.received())
+					// With a certificate, the request passes unchanged.
+					require.Equal(t, http.StatusOK, p.send(t, signed, host, "GET", target), "%.60s", target)
+					require.Equal(t, target, p.received())
+				}
+			})
+		}
+	}
 }
 
 func TestInvalidRequestTargets(t *testing.T) {

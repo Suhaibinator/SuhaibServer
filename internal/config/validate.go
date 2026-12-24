@@ -130,6 +130,11 @@ func (c *Config) validate() error {
 		if h.Timeout.Duration < 0 {
 			return fmt.Errorf("Hooks[%d].timeout must not be negative", i)
 		}
+		if h.Match.PathPrefix != "" {
+			if err := checkPathPrefix(h.Match.PathPrefix); err != nil {
+				return fmt.Errorf("Hooks[%d].match.path_prefix: %w", i, err)
+			}
+		}
 	}
 	return nil
 }
@@ -179,6 +184,28 @@ func validateBackend(b BackendConfig) error {
 	}
 	if !b.MTLSEnabled && (b.MTLSPolicy != nil || b.RootCAFile != "") {
 		return fmt.Errorf("MtlsPolicy and RootCAFile require MtlsEnabled")
+	}
+	if b.MTLSPolicy != nil {
+		return b.MTLSPolicy.validate()
+	}
+	return nil
+}
+
+// validate rejects entries that cannot match and policies that never require a
+// certificate, because either would leave a backend open that sets MtlsEnabled.
+func (p *MTLSPolicy) validate() error {
+	if !p.Default && len(p.Paths) == 0 && len(p.Queries) == 0 {
+		return fmt.Errorf("MtlsPolicy without Default: true, Paths or Queries never requires a certificate. Omit it to require one for every request")
+	}
+	for i, prefix := range p.Paths {
+		if err := checkPathPrefix(prefix); err != nil {
+			return fmt.Errorf("MtlsPolicy.Paths[%d]: %w", i, err)
+		}
+	}
+	for i, key := range p.Queries {
+		if key == "" || strings.TrimSpace(key) != key || strings.ContainsAny(key, "%&=?#;") {
+			return fmt.Errorf("MtlsPolicy.Queries[%d]: %q must be a decoded parameter name without a value, %%, &, =, ?, # or ;", i, key)
+		}
 	}
 	return nil
 }

@@ -87,10 +87,13 @@ type MTLSPolicy struct {
 	// These are path prefixes for which we will *invert* the default.
 	// e.g. if Default=true => these paths will *not* require mTLS
 	// if Default=false => these paths *will* require mTLS.
+	// They are compared with the decoded path. A path that an origin could
+	// read differently requires mTLS in either case.
 	Paths []string `yaml:"Paths" json:"Paths"`
 
 	// Same logic as Paths, but for query parameters: if any of these
 	// query params are present, invert the default behavior.
+	// With Default=true, clients can exempt any request by adding one.
 	Queries []string `yaml:"Queries" json:"Queries"`
 }
 
