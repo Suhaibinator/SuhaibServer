@@ -408,7 +408,7 @@ func TestDirectH2DifferentialAgainstNetHTTP(t *testing.T) {
 			{fields: h2Req("GET", "/cookies", ae, [2]string{"cookie", "a=1"}, [2]string{"x-mid", "m"}, [2]string{"cookie", "b=2"}), wantFast: true},
 			{fields: h2Req("GET", "/one-cookie", ae, [2]string{"cookie", "solo=1"}), wantFast: true},
 			{fields: h2Req("GET", "/xff", ae, [2]string{"x-forwarded-for", "198.51.100.1"}), wantSlow: true},
-			{fields: h2Req("GET", "/no-ae"), wantSlow: true},
+			{fields: h2Req("GET", "/no-ae"), wantFast: true},
 			{fields: h2Req("GET", "/empty-ae", [2]string{"accept-encoding", ""}), wantSlow: true},
 			{fields: h2Req("GET", "/te", ae, [2]string{"te", "trailers"}), wantSlow: true},
 			{fields: h2Req("GET", "/host-hdr", ae, [2]string{"host", "one.test"}), wantSlow: true},
@@ -456,7 +456,15 @@ func TestDirectH2DifferentialAgainstNetHTTP(t *testing.T) {
 			// Go 1.27's server rejects differing Content-Length values; Go 1.26
 			// serves the request using the first. The direct path always rejects.
 			{fields: h2Req("POST", "/dup-cl", [2]string{"content-length", "2"}, [2]string{"content-length", "3"}), body: []byte("ab"), rstOK: true, directRST: true},
+			{fields: [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "one.test\r\nX: y"}, {":path", "/"}, ae}, rstOK: true},
+			{fields: [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "one\x00test"}, {":path", "/"}, ae}, rstOK: true},
+			{fields: [][2]string{{":method", "G\x00T"}, {":scheme", "https"}, {":authority", "one.test"}, {":path", "/"}, ae}, rstOK: true},
 			{fields: h2Req("GET", "/ok-after-errors", ae), wantFast: true},
+		}},
+		{"options_asterisk", []h2Step{
+			{fields: h2Req("OPTIONS", "*", ae), wantSlow: true},
+			{fields: h2Req("OPTIONS", "*"), body: []byte("ignored"), wantSlow: true},
+			{fields: h2Req("OPTIONS", "/path", ae), wantSlow: true},
 		}},
 	}
 
@@ -527,6 +535,8 @@ func TestDirectH2OriginRequestBytes(t *testing.T) {
 			h2Req("HEAD", "/head", [2]string{"cookie", "a=1"}, [2]string{"cookie", "b=2"}, [2]string{"x-forwarded-proto", "http"}),
 			h2Req("GET", "/dup-ua", ae, [2]string{"user-agent", "first"}, [2]string{"user-agent", "second"}, [2]string{"x-original-remote-ip", "1.2.3.4"}),
 			h2Req("GET", "/empty-ua", ae, [2]string{"user-agent", ""}),
+			h2Req("GET", "/no-ae", [2]string{"x-z", "last"}),
+			h2Req("GET", "/no-ae-range", [2]string{"range", "bytes=0-1"}),
 		}
 		for _, f := range reqs {
 			r := c.wait(c.send(f, true))
@@ -685,7 +695,7 @@ func startBackendForOrigin(t *testing.T, host, port string, directIdle int) (*Ba
 		DirectHTTPMaxIdle: directIdle,
 	}, config.BackendHookPlan{})
 	require.NoError(t, err)
-	tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}
+	tr := &http.Transport{DialContext: dialLoopback}
 	b.SetOriginTransport(tr)
 	t.Cleanup(tr.CloseIdleConnections)
 	t.Cleanup(b.CloseDirectConnections)
@@ -735,10 +745,15 @@ func TestDirectH2HTTP2TransportEndToEnd(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 200)
+	// Stay well below macOS's default listen backlog of 128: each stream may
+	// dial the test origin.
+	slots := make(chan struct{}, 64)
 	for i := range 200 {
 		wg.Add(1)
+		slots <- struct{}{}
 		go func() {
 			defer wg.Done()
+			defer func() { <-slots }()
 			path := fmt.Sprintf("/item/%d?q=%d", i, i*7)
 			if i%10 == 0 {
 				path = "/large"
@@ -929,8 +944,21 @@ func TestDirectH2ConnectionErrors(t *testing.T) {
 		conn := dialDirectH1TLS(t, addr, roots, "h2")
 		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 		require.NoError(t, err)
-		_, err = io.ReadAll(conn)
-		_ = err // closed after GOAWAY
+		// The server's SETTINGS, then GOAWAY, then a clean close.
+		fr := http2.NewFramer(io.Discard, conn)
+		var last http2.Frame
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				require.ErrorIs(t, err, io.EOF)
+				break
+			}
+			last = f
+			if g, ok := f.(*http2.GoAwayFrame); ok {
+				require.Equal(t, http2.ErrCodeProtocol, g.ErrCode)
+			}
+		}
+		require.IsType(t, &http2.GoAwayFrame{}, last)
 	})
 }
 
@@ -998,13 +1026,25 @@ func TestDirectH2StreamLimitsAndResets(t *testing.T) {
 	// The 251st concurrent stream is refused.
 	c2 := newRawH2Client(t, addr, roots)
 	ids := make([]uint32, 0, h2MaxConcurrentStreams+1)
-	for range h2MaxConcurrentStreams {
-		ids = append(ids, c2.get("/block"))
+	// Open them in batches: 250 simultaneous origin dials overflow macOS's
+	// default listen backlog of 128.
+	for len(ids) < h2MaxConcurrentStreams {
+		for range 50 {
+			ids = append(ids, c2.get("/block"))
+		}
+		for deadline := time.Now().Add(30 * time.Second); int(inflight.Load()) != len(ids); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				n := inflight.Load()
+				require.NoError(t, c2.fr.WritePing(false, [8]byte{}))
+				for len(c2.pingAcks) == 0 && c2.readFrame() {
+				}
+				for id, r := range c2.resps {
+					t.Logf("stream %d: status %d reset %v %s", id, r.status, r.rst, r.body)
+				}
+				t.Fatalf("%d of %d requests reached the origin", n, len(ids))
+			}
+		}
 	}
-	// 250 concurrent origin dials can overflow a 128-entry listen backlog
-	// and wait on SYN retransmits, so allow generous time.
-	require.Eventually(t, func() bool { return inflight.Load() == h2MaxConcurrentStreams }, 30*time.Second, 5*time.Millisecond,
-		"inflight=%d", inflight.Load())
 	extra := c2.get("/block")
 	r = c2.wait(extra)
 	require.True(t, r.rst)

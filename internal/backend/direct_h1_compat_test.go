@@ -57,7 +57,7 @@ func startTLSBackendMode(t *testing.T, handler http.HandlerFunc, directMaxIdle i
 	}, config.BackendHookPlan{})
 	require.NoError(t, err)
 	b.AdvertiseHTTP3 = advertiseH3
-	tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}
+	tr := &http.Transport{DialContext: dialLoopback}
 	b.SetOriginTransport(tr)
 	t.Cleanup(tr.CloseIdleConnections)
 	t.Cleanup(b.CloseDirectConnections)

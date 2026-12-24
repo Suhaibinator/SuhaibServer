@@ -29,12 +29,14 @@ import (
 type h2TrailerSink struct {
 	header    http.Header
 	size      int
+	count     int
 	malformed bool
 }
 
 func (s *h2TrailerSink) hpackField(name, value []byte) error {
 	s.size += len(name) + len(value) + hpackEntryOverhead
-	if s.malformed || s.size > h2MaxHeaderListSize {
+	s.count++
+	if s.malformed || s.size > h2MaxHeaderListSize || s.count > h2MaxHeaderFields {
 		s.malformed = true
 		return nil
 	}
@@ -207,6 +209,8 @@ func (c *directH2Conn) serveSlow(st *h2Stream) {
 		handler = func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
+	} else if req.Method == http.MethodOptions && req.RequestURI == "*" {
+		handler = handleServerOptions
 	}
 	rw := &h2ResponseWriter{c: c, st: st, req: req, isHEAD: req.Method == http.MethodHead}
 	c.runHandler(st, rw, req, handler)
@@ -278,6 +282,9 @@ func (c *directH2Conn) serveReceived(st *h2Stream, oc *directConn, limit int64) 
 		stop:       func() bool { return st.activeOrigin.CompareAndSwap(oc, nil) },
 		keep:       !resp.Close,
 	}
+	if st.addGzip {
+		decodeImplicitGzip(resp)
+	}
 	proxy := *c.b.ReverseProxy
 	proxy.Director = func(*http.Request) {}
 	proxy.Transport = receivedResponse{resp}
@@ -287,6 +294,15 @@ func (c *directH2Conn) serveReceived(st *h2Stream, oc *directConn, limit int64) 
 func handleH2HeaderListTooLong(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusRequestHeaderFieldsTooLarge)
 	_, _ = io.WriteString(w, "<h1>HTTP Error 431</h1><p>Request Header Field(s) Too Large</p>")
+}
+
+// handleServerOptions answers "OPTIONS *", which asks about the server itself.
+// net/http's server answers it the same way without calling its handler.
+func handleServerOptions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Length", "0")
+	if r.ContentLength != 0 {
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 4<<10))
+	}
 }
 
 var h2ConnHeaders = []string{"Connection", "Keep-Alive", "Proxy-Connection", "Transfer-Encoding", "Upgrade"}
@@ -307,10 +323,8 @@ func checkValidH2RequestHeaders(h http.Header) error {
 func (c *directH2Conn) write100Continue(st *h2Stream) {
 	blk := appendHpackStatus(nil, http.StatusContinue)
 	c.mu.Lock()
-	if c.appendHeadersLocked(st, blk, false) == nil {
-		_ = c.flushLocked()
-	}
-	c.mu.Unlock()
+	_ = c.appendHeadersLocked(st, blk, false)
+	c.unlockQueued()
 }
 
 // writeHeaderBlock encodes a response or trailer header block the way

@@ -64,6 +64,7 @@ type directH1Conn struct {
 	rbuf         []byte
 	originReqBuf []byte
 	outBuf       []byte
+	addedGzip    bool // the current request asked for gzip on the client's behalf
 
 	scratch      atomic.Pointer[directH1Scratch]
 	idle         atomic.Bool
@@ -243,7 +244,10 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 				c.mu.Lock()
 				busy := c.handlers > 0
 				c.mu.Unlock()
-				if busy {
+				// Steady traffic also leaves nothing in flight most of the
+				// time, so look for streams served since the last tick.
+				if served := c.fastStreams.Load() + c.slowStreams.Load(); busy || served != c.lastServed {
+					c.lastServed = served
 					c.idleTicks = 0
 					continue
 				}
@@ -566,7 +570,7 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 // parseAndStageOriginReq strictly validates a bodyless HTTP/1.1 GET or HEAD
 // request and serializes the outbound origin request into h.originReqBuf in one
 // pass with zero allocations. Any non-standard syntax, smuggling risk,
-// hop-by-hop header, body framing, prior X-Forwarded-For or implicit gzip
+// hop-by-hop header, body framing or prior X-Forwarded-For
 // returns eligible=false so the raw bytes are handed off to net/http.
 func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disableCompression bool) (method string, isHEAD bool, eligible bool) {
 	end := len(raw) - 4
@@ -602,9 +606,14 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 	dst := append(h.originReqBuf[:0], raw[:lineEnd+2]...)
 	hostCount := 0
 	hasAcceptEncoding := false
+	sawAcceptEncoding, sawRange := false, false
 	headersLimit := end + 2
+	numFields := 0
 
 	for pos := lineEnd + 2; pos < headersLimit; {
+		if numFields++; numFields > h2MaxHeaderFields {
+			return "", false, false // net/http applies its own limit
+		}
 		rel := findCRLF(raw[pos:headersLimit])
 		if rel <= 0 {
 			return "", false, false
@@ -644,6 +653,10 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 				dst = append(dst, '\r', '\n')
 				continue
 			}
+		case 5:
+			if equalFoldLower(name, "range") {
+				sawRange = true
+			}
 		case 6:
 			if equalFoldLower(name, "expect") {
 				return "", false, false
@@ -662,6 +675,7 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 			}
 		case 15:
 			if equalFoldLower(name, "accept-encoding") {
+				sawAcceptEncoding = true
 				if len(val) > 0 {
 					hasAcceptEncoding = true
 				}
@@ -702,8 +716,17 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 	if hostCount != 1 {
 		return "", false, false
 	}
+	h.addedGzip = false
 	if !isHEAD && !hasAcceptEncoding && !disableCompression {
-		return "", false, false
+		if sawAcceptEncoding {
+			return "", false, false // empty value: leave it to http.Transport
+		}
+		// Like http.Transport, ask for gzip on the client's behalf and
+		// decompress the reply, except for range requests.
+		if !sawRange {
+			h.addedGzip = true
+			dst = append(dst, implicitGzipLine...)
+		}
 	}
 
 	dst = append(dst, fwdSuffix...)
@@ -820,7 +843,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 
 	buffered, _ := c.br.Peek(c.br.Buffered())
 	parsed, _, ok := parseOriginResponseHeader(buffered, isHEAD, nil)
-	if !ok || int64(parsed.headerEnd+4) > limit {
+	if !ok || int64(parsed.headerEnd+4) > limit || (h.addedGzip && parsed.gzip) {
 		return h.forwardSlowOriginResponse(dt, c, method, isHEAD, limit, altSvcLine)
 	}
 
@@ -1006,6 +1029,9 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 		}
 		_ = resp.Body.Close()
 		c.in.N = limit
+	}
+	if h.addedGzip {
+		decodeImplicitGzip(resp)
 	}
 	defer resp.Body.Close()
 

@@ -56,7 +56,7 @@ func startDirectH1Backend(t *testing.T, handler http.HandlerFunc, advertiseH3 bo
 	}, config.BackendHookPlan{})
 	require.NoError(t, err)
 	b.AdvertiseHTTP3 = advertiseH3
-	tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}
+	tr := &http.Transport{DialContext: dialLoopback}
 	b.SetOriginTransport(tr)
 	t.Cleanup(tr.CloseIdleConnections)
 	t.Cleanup(b.CloseDirectConnections)
@@ -92,9 +92,12 @@ func dialDirectH1TLS(t *testing.T, addr string, roots *x509.CertPool, alpn strin
 		ServerName: "one.test",
 		NextProtos: []string{alpn},
 	}
-	c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, cfg)
+	raw, err := dialLoopback(t.Context(), "tcp", addr)
 	require.NoError(t, err)
-	require.NoError(t, c.SetDeadline(time.Now().Add(5*time.Second)))
+	c := tls.Client(raw, cfg)
+	// Generous, because loopback on macOS can stall for several seconds.
+	_ = raw.SetDeadline(time.Now().Add(30 * time.Second))
+	require.NoError(t, c.Handshake())
 	t.Cleanup(func() { _ = c.Close() })
 	return c
 }

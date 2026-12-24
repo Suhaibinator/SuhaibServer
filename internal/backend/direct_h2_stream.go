@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"strconv"
 	"sync"
@@ -45,13 +46,18 @@ type h2Stream struct {
 	slow       bool // needs net/http handler semantics
 	sawAE      bool
 	hasAE      bool
+	sawRange   bool
+	addGzip    bool // the proxy, not the client, asks the origin for gzip
+	numFields  int
+	numTrailer int
 	noPool     bool // referenced by an http.Request; leave it to the GC
 
 	// Guarded by c.mu.
 	sendWindow   int64
 	recvAvail    int64
 	recvUnsent   int64
-	remoteClosed bool
+	remoteClosed bool // client sent END_STREAM
+	localClosed  bool // END_STREAM queued
 	reset        bool
 	body         *h2Body
 	declBodyLen  int64
@@ -146,14 +152,20 @@ func (st *h2Stream) hpackField(name, value []byte) error {
 		return nil
 	}
 	st.listSize += len(name) + len(value) + hpackEntryOverhead
-	if st.listSize > h2MaxHeaderListSize {
+	// Like net/http, count names listed in Trailer separately.
+	if string(name) == "trailer" {
+		st.numTrailer += bytes.Count(value, []byte{','}) + 1
+	} else {
+		st.numFields++
+	}
+	if st.listSize > h2MaxHeaderListSize || st.numFields > h2MaxHeaderFields || st.numTrailer > h2MaxHeaderFields {
 		st.truncated = true
 		return nil
 	}
 	if st.malformed {
 		return nil
 	}
-	if len(name) == 0 {
+	if len(name) == 0 || !validHeaderValueBytes(value) {
 		st.malformed = true
 		return nil
 	}
@@ -186,10 +198,6 @@ func (st *h2Stream) hpackField(name, value []byte) error {
 			return nil
 		}
 	}
-	if !validHeaderValueBytes(value) {
-		st.malformed = true
-		return nil
-	}
 	switch string(name) {
 	case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade",
 		"te", "host", "expect", "x-forwarded-for", "trailer",
@@ -202,6 +210,8 @@ func (st *h2Stream) hpackField(name, value []byte) error {
 		}
 	case "cookie":
 		st.cookies++
+	case "range":
+		st.sawRange = true
 	case "accept-encoding":
 		if !st.sawAE {
 			st.sawAE = true
@@ -293,7 +303,15 @@ func (st *h2Stream) fastEligible() bool {
 	if dt == nil {
 		return false
 	}
-	return !isGET || st.hasAE || dt.base.DisableCompression
+	if isGET && !st.hasAE && !dt.base.DisableCompression {
+		if st.sawAE {
+			return false // empty value: leave the odd case to http.Transport
+		}
+		// Like http.Transport, ask for gzip on the client's behalf and
+		// decompress the reply, except for range requests.
+		st.addGzip = !st.sawRange
+	}
+	return true
 }
 
 var (
@@ -427,6 +445,9 @@ func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
 		out = append(out, trimOWSBytes(kv.val)...)
 		out = append(out, '\r', '\n')
 	}
+	if st.addGzip {
+		out = append(out, implicitGzipLine...)
+	}
 	out = append(out, '\r', '\n')
 	st.originReq = out
 	return out
@@ -440,6 +461,25 @@ func bodyAllowedForStatus(code int) bool {
 		return false
 	}
 	return true
+}
+
+// dialOrigin opens an origin connection for st. A client reset cancels the
+// dial, which could otherwise hold one of the connection's handler slots until
+// the dialer's own timeout.
+func (c *directH2Conn) dialOrigin(st *h2Stream, dt *directTransport) (*directConn, error) {
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	c.mu.Lock()
+	st.cancel = cancel
+	if st.reset {
+		cancel()
+	}
+	c.mu.Unlock()
+	oc, err := dt.dialDirect(ctx, dt.originAddr)
+	c.mu.Lock()
+	st.cancel = nil
+	c.mu.Unlock()
+	return oc, err
 }
 
 // serveFast forwards a simple GET or HEAD over the direct origin pool and
@@ -468,7 +508,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		}
 		if oc == nil {
 			var err error
-			oc, err = dt.dialDirect(c.ctx, dt.originAddr)
+			oc, err = c.dialOrigin(st, dt)
 			if err != nil {
 				lastErr = err
 				break
@@ -506,7 +546,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 
 	buffered, _ := oc.br.Peek(oc.br.Buffered())
 	parsed, fields, ok := parseOriginResponseHeader(buffered, isHEAD, st.respFields[:0])
-	if !ok || int64(parsed.headerEnd+4) > limit {
+	if !ok || int64(parsed.headerEnd+4) > limit || (st.addGzip && parsed.gzip) {
 		c.serveReceived(st, oc, limit)
 		return
 	}
@@ -555,7 +595,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		st.releaseOrigin(oc, dt)
 		c.mu.Lock()
 		if c.appendHeadersLocked(st, blk, true) == nil {
-			_ = c.flushLocked()
+			_ = c.flushSmallLocked()
 		}
 		c.mu.Unlock()
 		return
@@ -572,9 +612,10 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 				c.connSendWindow -= rem
 				c.wbuf = appendH2FrameHeader(c.wbuf, int(rem), h2FrameData, h2FlagEndStream, st.id)
 				c.wbuf = append(c.wbuf, body...)
+				c.localEndLocked(st)
 				_, _ = oc.br.Discard(int(rem))
 				st.releaseOrigin(oc, dt)
-				_ = c.flushLocked()
+				_ = c.flushSmallLocked()
 				c.mu.Unlock()
 				return
 			}

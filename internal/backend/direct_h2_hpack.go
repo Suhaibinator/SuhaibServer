@@ -134,6 +134,13 @@ func (w *hpackAppendWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// shrink drops a buffer that one unusually large field grew.
+func (w *hpackAppendWriter) shrink() {
+	if cap(w.b) > 16<<10 {
+		w.b = nil
+	}
+}
+
 type hpackDecoder struct {
 	ring  []hpackEntry // circular buffer, ring[first] is the oldest entry
 	first int
@@ -341,6 +348,9 @@ func (d *hpackDecoder) decode(p []byte, sink hpackSink) error {
 			}
 		}
 	}
+	// One huge field must not pin its decoded size for the connection's life.
+	d.nameBuf.shrink()
+	d.valBuf.shrink()
 	return nil
 }
 

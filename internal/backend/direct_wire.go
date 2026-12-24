@@ -168,6 +168,7 @@ type parsedRespHeader struct {
 	headersStart int   // byte offset of the first header line (right after status line CRLF)
 	bodyLen      int64 // exact body bytes to read from origin (>= 0)
 	hasDate      bool
+	gzip         bool // Content-Encoding is gzip
 	// skipStart:skipEnd is a "Connection: keep-alive" line (with its CRLF)
 	// that must not be forwarded; both are 0 when there is none.
 	skipStart, skipEnd int
@@ -181,9 +182,6 @@ func findCRLF(b []byte) int {
 	return nl - 1
 }
 
-// parseOriginResponseHeader validates a complete buffered HTTP/1.1 response header block
-// without allocating. Any unusual status, framing, hop-by-hop header, SSE stream or syntax
-// deviation returns ok=false so the caller falls back to http.ReadResponse untouched.
 // onlyKeepAliveTokens reports whether a Connection value is a non-empty
 // comma-separated list whose every element is "keep-alive" (any case).
 func onlyKeepAliveTokens(v []byte) bool {
@@ -208,6 +206,9 @@ func onlyKeepAliveTokens(v []byte) bool {
 	return seen
 }
 
+// parseOriginResponseHeader validates a complete buffered HTTP/1.1 response header block
+// without allocating. Any unusual status, framing, hop-by-hop header, SSE stream or syntax
+// deviation returns ok=false so the caller falls back to http.ReadResponse untouched.
 func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField) (parsedRespHeader, []rawHeaderField, bool) {
 	end := bytes.Index(buf, wireCRLFCRLF)
 	if end < 0 {
@@ -237,7 +238,7 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 	headersLimit := end + 2
 	var hasContentLength bool
 	var contentLength int64
-	var hasDate bool
+	var hasDate, gzip bool
 	var skipStart, skipEnd int
 	collect := fields != nil
 	if collect {
@@ -315,7 +316,10 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 				if !ok {
 					return parsedRespHeader{}, fields, false
 				}
-				if hasContentLength && n != contentLength {
+				if hasContentLength {
+					// net/http merges equal repeats into one field and
+					// rejects the rest. Strict HTTP/2 clients (nghttp2,
+					// and so curl) refuse a repeated content-length.
 					return parsedRespHeader{}, fields, false
 				}
 				hasContentLength = true
@@ -324,6 +328,9 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 		case 16:
 			if equalFoldLower(name, "proxy-connection") {
 				return parsedRespHeader{}, fields, false
+			}
+			if equalFoldLower(name, "content-encoding") && equalFoldLower(val, "gzip") {
+				gzip = true
 			}
 		case 17:
 			if equalFoldLower(name, "transfer-encoding") {
@@ -371,6 +378,7 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 		hasDate:      hasDate,
 		skipStart:    skipStart,
 		skipEnd:      skipEnd,
+		gzip:         gzip,
 	}, fields, true
 }
 
