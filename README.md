@@ -158,7 +158,20 @@ MtlsPolicy:
     - token
 ```
 
-With `Default: false`, a matching path prefix or query key requires a certificate. With `Default: true`, matching requests are exempt. A request matching both lists still inverts the default only once.
+With `Default: false`, a matching path prefix or query key requires a certificate. With `Default: true`, matching requests are exempt. A request matching both lists still inverts the default only once. `Default` is `false` if you leave it out, so a list of public paths needs `Default: true`.
+
+> **Do not combine `Default: true` with `Queries`** unless every page may be public. Clients choose the query themselves. With `Queries: [healthz]`, anyone can open `/admin?healthz` without a certificate.
+
+`Paths` are compared with the decoded path, character by character. `/admin` also covers `/administrator`, while `/admin/` covers neither `/administrator` nor `/admin` itself. In the same way, an exemption for `/public` also exempts `/public-drafts`. Write entries decoded, such as `/my files` instead of `/my%20files`, and without wildcards: `/admin/` instead of `/admin/*`. `%2F` counts as `/`, so an exemption for `/public/` includes `/public%2Fx`, even if the origin reads that as a single segment. Entries that cannot match, and a policy without entries or `Default: true`, stop startup and fail `--validate`.
+
+The origin receives the path and query as the client wrote them and may understand them differently. A request therefore needs a certificate, whatever `Default` says, in these cases:
+
+- The backend has `Paths`, and the path contains `//`, a `.` or `..` segment, a backslash, `%00` or a doubly encoded character such as `%2561`. Encoded forms such as `%2e%2e` count too, and so do paths like `/x/;a/y` that contain `//` once `;` parameters are removed. This includes public URLs with another URL in the path, such as `/img/https://cdn.example.com/x.png`.
+- The path matches an entry only if case or `;` parameters are ignored, such as `/Admin` or `/;v=1/admin`.
+- The backend has `Queries`, the path matches no entry, and the query has an invalid `%` sequence, a `;`, a `#`, a doubly encoded key or more than 10,000 parameters.
+- A query key is not an entry, but some origins read it as one, such as `TOKEN`, `token[]` or `%20token` for `token`, and `user.name` or `user[name` for `user_name`.
+
+Other backends forward such requests unchanged. The proxy does not know the origin's own rules, such as a rewrite or an alias that serves a protected page under another path. Where you can, use `Default: true` and list the public paths, so that a path you did not think of needs a certificate.
 
 ## Embedding SuhaibServer
 
@@ -223,6 +236,8 @@ Backends:
       on_request_completed: [metrics]
 ```
 If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
+
+`path_prefix` is compared with the decoded path as the client wrote it. `//api`, `/x/../api` and `/API` do not match `/api`, although the origin may serve the same page for them. Do not rely on it to protect a path. Leave it out for a hook that decides on access, and let the hook handle such spellings.
 
 ### Minimal Go Entrypoint
 

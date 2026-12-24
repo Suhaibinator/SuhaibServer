@@ -8,7 +8,8 @@ the serving error to the caller.
 Plain HTTP requests to any known hostname receive a permanent redirect to
 HTTPS, including when the backend uses TCP pass-through. The redirect uses the
 HTTPS listener's port (omitting 443) and preserves the escaped path and query.
-Unknown hosts receive 404.
+Unknown hosts receive 404, and a request target that is neither a path nor an
+HTTP URL receives 400.
 
 Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 `server.Run` or `server.RunWithConfigFile` in an embedding application. Both

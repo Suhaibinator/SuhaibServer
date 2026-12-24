@@ -7,13 +7,41 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"go.uber.org/zap"
 )
 
+// ValidRequestTarget reports whether r asks for a path, for an http or https
+// URL, or for "*" with OPTIONS. Go also accepts other targets. It parses
+// "x:http://host/admin" into an empty Path, so that policies, hooks and routes
+// would test nothing while the origin is asked for http://host/admin. HTTP/2
+// and HTTP/3 allow a space in the query, which would end the target in the
+// request line that the origin gets.
+func ValidRequestTarget(r *http.Request) bool {
+	u := r.URL
+	if u.Opaque != "" || strings.Contains(u.RawQuery, " ") {
+		return false
+	}
+	switch u.Scheme {
+	case "":
+		return u.Host == "" && (strings.HasPrefix(u.Path, "/") || u.Path == "*" && r.Method == http.MethodOptions)
+	case "http", "https":
+		return u.Host != "" && (u.Path == "" || u.Path[0] == '/')
+	}
+	return false
+}
+
 func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !ValidRequestTarget(r) {
+		http.Error(w, "invalid request target", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Path == "" {
+		r.URL.Path = "/" // What "https://host" means and what the origin gets.
+	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
 	if b.direct != nil && b.hasNoMTLS() && b.metrics == nil &&

@@ -175,6 +175,16 @@ backends. For TLS termination, supply the server certificate and key. For
 mTLS, also enable `MtlsEnabled` and supply `RootCAFile`. Relative certificate
 filenames are resolved under `CertsPath`.
 
+Entries in `MtlsPolicy` and a hook's `path_prefix` are checked as well. Earlier
+versions accepted entries that could never match, which left the backend open
+although `MtlsEnabled` was set. `Paths` and `path_prefix` must start with `/`,
+be decoded, contain no `%`, `?`, `#`, `;`, `*`, backslash or `//`, and have no
+`.` or `..` segments. A final `/.` is allowed because it matches names such as
+`/.git`. `Queries` lists names only, such as `token` instead of `token=1`, and
+`list` instead of `list[]` or `list[a]`. A policy needs `Default: true` or at
+least one entry. Omit `MtlsPolicy` to require a certificate for every request.
+See [mTLS policies](../README.md#mtls-policies) for how entries are matched.
+
 ## Embed from Go
 
 Applications can construct a `server.Config` and call `server.Validate(cfg)`

@@ -47,6 +47,19 @@ func TestRedirectHandler(t *testing.T) {
 	}
 }
 
+func TestRedirectRefusesInvalidTargets(t *testing.T) {
+	routes := newStaticRoutes(&Config{}, map[string]*backend.Backend{"example.com": {}})
+	for _, target := range []string{"x:@other.test/", "x:.other.test/", "x:/a", "http:/a", "*"} {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.Host = "example.com"
+		w := httptest.NewRecorder()
+		redirectHandler(routes, "443").ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest || w.Header().Get("Location") != "" {
+			t.Errorf("%s: got %d redirect to %q, want 400", target, w.Code, w.Header().Get("Location"))
+		}
+	}
+}
+
 func lifecycleListener(t *testing.T) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
