@@ -27,6 +27,7 @@ CLI cannot resolve hook handlers from an embedding application.
 | `SniSniffer.Timeout` | `5s` | Time for the whole ClientHello. A Go duration such as `500ms`. |
 | `ClientIdleTimeout` | `2m` | Time without a request on an HTTP/1.1 or HTTP/2 connection. See [client timeouts](#client-timeouts). |
 | `ClientStallTimeout` | `5m` | Time that a client may leave response data waiting. |
+| `OriginResponseTimeout` | none | Time that an origin may take to start its response. See [origin response timeout](#origin-response-timeout). |
 | `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
 | `TrustedProxies` | none | IP addresses and prefixes of [proxies in front](#behind-another-proxy-or-a-cdn). |
@@ -37,7 +38,8 @@ CLI cannot resolve hook handlers from an embedding application.
 Setting a sniffer field or a client timeout to zero selects its default.
 Listener port `"0"` lets the OS choose an ephemeral port. Other listener ports
 must differ. An origin requires a host and port in the range 1–65535. Omit URL
-schemes, paths and ports from `OriginServer`.
+schemes, paths and ports from `OriginServer`. Unlike `Hostname`, it can contain
+underscores, as in the service names of Docker Compose.
 
 ## Client timeouts
 
@@ -71,6 +73,31 @@ protect a public server from clients that do this on purpose, limit the
 connections per client address in the firewall, for example with the `connlimit`
 match of iptables, or in a load balancer. Many users can share one address, so
 allow for more than one client needs.
+
+## Origin response timeout
+
+By default, a request waits for as long as the origin takes, because the proxy
+cannot know which requests are meant to be slow. If an origin hangs, its
+requests pile up until the clients leave. Set a limit to end them.
+
+```yaml
+OriginResponseTimeout: 60s
+```
+
+This top-level setting applies to all TLS-terminating backends. The time starts
+once the whole request has been sent, so slow uploads do not count. It ends with
+the response header, so downloads and event streams can take any time after it.
+When it runs out, the client gets status 504, and the request is not sent again.
+In a [pool](origins.md#health-and-failure), the member is also set aside.
+
+Choose a value above the slowest response that you expect, and below the time
+after which clients give up. 60 seconds suits most web applications. Allow for
+long polling, reports that take minutes, and gRPC servers that send their header
+with the first message. A [reload](reload.md) applies changes to new
+connections.
+
+Opening the connection has limits of its own: 30 seconds, and 10 more for TLS.
+These also result in status 504.
 
 ## Client address headers
 
@@ -137,6 +164,20 @@ configuration. A reload starts a new pool. Existing sessions continue on the
 old one until they drain, when its idle connections are closed. Account for
 both pools when sizing file descriptor limits.
 
+## Environment proxies
+
+If `HTTPS_PROXY` is set, the server connects to HTTPS origins through that
+proxy, except for loopback addresses and what `NO_PROXY` lists.
+
+Plain HTTP origins are always contacted directly, whatever `HTTP_PROXY` says. A
+proxy would take the destination from the client's `Host` header and not from
+`OriginServer`. If an origin can only be reached through a proxy, use HTTPS for
+it.
+
+TCP pass-through also connects directly, and so do the checks of pool members
+without a `HealthCheckPath`. For a pool of HTTPS origins that can only be
+reached through a proxy, set `HealthCheckPath`. Those checks use the proxy.
+
 ## Direct HTTP forwarding
 
 For workloads dominated by small responses from one HTTP origin, try setting
@@ -192,11 +233,10 @@ as on the standard path.
 
 The standard proxy still handles uploads, upgrades and requests with
 hop-by-hop headers, or with [client address headers](#client-address-headers)
-from a trusted proxy. Request or completion hooks, metrics, an applicable
-environment proxy or a custom proxy selector also keep forwarding on the
-standard path. Direct reuse requires TCP socket checks available on Linux,
-macOS, DragonFly BSD, FreeBSD, NetBSD and OpenBSD. Other platforms use the
-standard proxy.
+from a trusted proxy. Request or completion hooks, metrics or an embedding
+application's own proxy selector also keep forwarding on the standard path.
+Direct reuse requires TCP socket checks available on Linux, macOS, DragonFly
+BSD, FreeBSD, NetBSD and OpenBSD. Other platforms use the standard proxy.
 
 Each process can retain up to `DirectHTTPMaxIdle` extra idle sockets for
 each enabled backend, in addition to the shared pool limits. Each socket
@@ -252,6 +292,10 @@ file descriptors per active tunnel for two pipes. Go may retain idle pipes
 for reuse after connections close. On other operating systems, Go falls
 back to ordinary copying.
 
+If a single origin does not accept the connection within ten seconds, the proxy
+closes the client connection. See [origin pools](origins.md#health-and-failure)
+for several origins.
+
 ## Migrating existing files
 
 Configuration field names are case-sensitive. Unknown or duplicate keys that
@@ -297,6 +341,12 @@ Earlier versions kept idle connections and stalled responses for any time. Check
 the new [client timeouts](#client-timeouts) if a load balancer connects to
 SuhaibServer or if clients pause downloads for minutes.
 
+Earlier versions used the proxy from `HTTP_PROXY` for plain HTTP origins, SOCKS
+proxies included. The server now [connects to them directly](#environment-proxies).
+
+Requests that fail because an origin took too long, for example to accept the
+connection, now get status 504 instead of 502.
+
 ## Embed from Go
 
 Applications can construct a `server.Config` and call `server.Validate(cfg)`
@@ -305,9 +355,14 @@ copy. The file-based equivalents are `server.ValidateFile(path)` and
 `server.RunWithConfigFile(ctx, path)`.
 
 The server clones Go's default HTTP transport for each pool, preserving
-proxy and HTTP/2 settings. If your application replaces `http.DefaultTransport`
+dial and HTTP/2 settings. If your application replaces `http.DefaultTransport`
 with a different implementation of `http.RoundTripper`, it retains control
-of pooling and the two idle connection settings have no effect.
+of pooling, proxies and timeouts. The two idle connection settings and
+`OriginResponseTimeout` then have no effect.
+
+A `Proxy` function that your application sets on the default transport is kept
+and used for all origins. Do not return an HTTP proxy for plain HTTP origins, or
+clients [choose the destination](#environment-proxies).
 
 The [standalone Go example](../server/testdata/embed/main.go) registers an
 audit hook, constructs a terminating backend and supports a validation-only

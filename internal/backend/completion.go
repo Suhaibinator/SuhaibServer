@@ -1,7 +1,9 @@
 package backend
 
 import (
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"time"
 
@@ -9,7 +11,16 @@ import (
 )
 
 func writeProxyError(w http.ResponseWriter, _ *http.Request, err error) {
-	http.Error(w, err.Error(), http.StatusBadGateway)
+	http.Error(w, err.Error(), proxyErrorStatus(err))
+}
+
+// proxyErrorStatus tells an origin that took too long from one that failed.
+func proxyErrorStatus(err error) int {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusBadGateway
 }
 
 // serveProxy runs completion hooks once, even when ReverseProxy aborts a
@@ -38,7 +49,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 		if b.metrics != nil && r.Context().Err() == nil {
 			b.metrics.httpErrors.Add(1)
 		}
-		result.Status = http.StatusBadGateway
+		result.Status = proxyErrorStatus(err)
 		writeProxyError(w, r, err)
 		if withHooks {
 			result.Headers = w.Header().Clone()

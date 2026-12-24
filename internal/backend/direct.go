@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"os"
 	"sync"
 	"time"
 )
@@ -74,6 +75,34 @@ func (p *directTransport) send(r *http.Request, notify func(int, textproto.MIMEH
 	return resp, err
 }
 
+// awaitResponse waits for the first byte of the response to a request that was
+// just sent. Like http.Transport, it limits the time until the final response
+// header is complete, whatever informational responses arrive before. The
+// deadline stays in force until headerDone.
+func (c *directConn) awaitResponse() error {
+	if d := c.owner.base.ResponseHeaderTimeout; d > 0 {
+		if err := c.Conn.SetReadDeadline(time.Now().Add(d)); err != nil {
+			return err
+		}
+	}
+	_, err := c.br.Peek(1)
+	return err
+}
+
+// headerDone ends the limits on the response header. The body has none.
+func (c *directConn) headerDone() {
+	c.in.N = 1<<63 - 1
+	if c.owner.base.ResponseHeaderTimeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Time{})
+	}
+}
+
+// canRetry reports whether a request may be sent again after err on a reused
+// connection. An origin that is slow has the request already.
+func canRetry(err error) bool {
+	return !errors.Is(err, os.ErrDeadlineExceeded)
+}
+
 func bufferSize(size int) int {
 	if size > 0 {
 		return size
@@ -122,7 +151,7 @@ func (c *directConn) readStandardResponse(r *http.Request, limit int64, notify f
 			return nil, false, err
 		}
 		if resp.StatusCode >= 200 {
-			c.in.N = 1<<63 - 1
+			c.headerDone()
 			return resp, false, nil
 		}
 		if resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode < 100 {
@@ -206,7 +235,7 @@ func (p *directTransport) forwardBodyless(
 			writeErr = c.bw.Flush()
 		}
 		if writeErr == nil {
-			_, writeErr = c.br.Peek(1)
+			writeErr = c.awaitResponse()
 		}
 		if writeErr != nil {
 			stop()
@@ -214,7 +243,7 @@ func (p *directTransport) forwardBodyless(
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return true, nil, ctxErr, false
 			}
-			if reused && attempt == 0 {
+			if reused && attempt == 0 && canRetry(writeErr) {
 				continue
 			}
 			return true, nil, writeErr, false
@@ -253,7 +282,7 @@ func (p *directTransport) forwardBodyless(
 		}
 
 		_, _ = c.br.Discard(parsed.headerEnd + 4)
-		c.in.N = 1<<63 - 1
+		c.headerDone()
 		s.w.WriteHeader(parsed.statusCode)
 
 		eof, copyErr := streamFixedBody(s, c, parsed.bodyLen)

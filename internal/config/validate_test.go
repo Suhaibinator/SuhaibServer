@@ -32,7 +32,8 @@ func TestLoadConfigStrict(t *testing.T) {
 		if cfg.ReusePort || cfg.Backends[0].TCPSplice || cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
 			cfg.MaxIdleConns != 256 || cfg.MaxIdleConnsPerHost != 128 ||
 			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 16384 || cfg.SniSniffer.Timeout.Duration != 5*time.Second ||
-			cfg.ClientIdleTimeout.Duration != 2*time.Minute || cfg.ClientStallTimeout.Duration != 5*time.Minute {
+			cfg.ClientIdleTimeout.Duration != 2*time.Minute || cfg.ClientStallTimeout.Duration != 5*time.Minute ||
+			cfg.OriginResponseTimeout.Duration != 0 {
 			t.Fatalf("unexpected settings: %+v", cfg)
 		}
 	}
@@ -71,6 +72,7 @@ func TestInvalidConfigurations(t *testing.T) {
 		{"SniSniffer.Timeout", "SniSniffer: {Timeout: -1s}"},
 		{"ClientIdleTimeout", "ClientIdleTimeout: -1s"},
 		{"ClientStallTimeout", "ClientStallTimeout: -1s"},
+		{"OriginResponseTimeout", "OriginResponseTimeout: -1s"},
 		{"MaxIdleConns", "MaxIdleConns: -1"},
 		{"MaxIdleConnsPerHost", "MaxIdleConnsPerHost: -1"},
 		{"LogLevel", "LogLevel: noisy"},
@@ -147,6 +149,35 @@ func TestPolicyEntries(t *testing.T) {
 	}
 	for _, h := range []string{"example.com", "WWW.Example.com.", "example.com:8443"} {
 		check(hook(HookMatchConfig{Host: h}), "")
+	}
+}
+
+// Docker Compose and others resolve names with underscores, which public
+// hostnames cannot have.
+func TestUnderscoreInOriginServer(t *testing.T) {
+	check := func(b BackendConfig, field string) {
+		t.Helper()
+		b.TerminateTLS, b.TLSCertFile, b.TLSKeyFile = true, "c.pem", "k.pem"
+		_, err := (&Config{Backends: []BackendConfig{b}}).Prepared()
+		if field == "" && err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		if field != "" && (err == nil || !strings.Contains(err.Error(), field)) {
+			t.Errorf("expected %s error, got %v", field, err)
+		}
+	}
+	for _, name := range []string{"web_app", "_web.app_", "my_project_web_1", "a_b.internal", "web_app.internal."} {
+		pool := []OriginConfig{{OriginServer: name, OriginPort: "80"}}
+		check(BackendConfig{Hostname: "example.com", OriginServer: name, OriginPort: "80"}, "")
+		check(BackendConfig{Hostname: "example.com", Origins: pool}, "")
+		check(BackendConfig{Hostname: "example.com", OriginServer: "web", OriginPort: "80", Routes: []RouteConfig{{PathPrefix: "/api", Origins: pool}}}, "")
+		check(BackendConfig{Hostname: name, OriginServer: "web", OriginPort: "80"}, "Hostname")
+	}
+	for _, name := range []string{
+		"", "web app", "web_app:80", "http://web_app", "web_app/api", "web/_app", "-web_app", "web_app-", "web..app", ".web_app",
+		"web_app%", "user@web_app", "[web_app]", "[::1]", strings.Repeat("_", 64), "caf\u00e9_app",
+	} {
+		check(BackendConfig{Hostname: "example.com", OriginServer: name, OriginPort: "80"}, "OriginServer")
 	}
 }
 

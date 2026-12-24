@@ -688,6 +688,11 @@ func TestDirectNginxStyleOriginResponse(t *testing.T) {
 // startBackendForOrigin starts a TLS backend in front of an existing origin.
 func startBackendForOrigin(t *testing.T, host, port string, directIdle int) (*Backend, string, *x509.CertPool) {
 	t.Helper()
+	return startBackendOnTransport(t, host, port, directIdle, &http.Transport{DialContext: dialLoopback})
+}
+
+func startBackendOnTransport(t *testing.T, host, port string, directIdle int, tr *http.Transport) (*Backend, string, *x509.CertPool) {
+	t.Helper()
 	certPEM, keyPEM, err := generateSelfSignedCert()
 	require.NoError(t, err)
 	dir := t.TempDir()
@@ -708,7 +713,6 @@ func startBackendForOrigin(t *testing.T, host, port string, directIdle int) (*Ba
 	}, config.BackendHookPlan{})
 	require.NoError(t, err)
 	routeOneTest(b)
-	tr := &http.Transport{DialContext: dialLoopback}
 	b.SetOriginTransport(tr)
 	t.Cleanup(tr.CloseIdleConnections)
 	t.Cleanup(b.CloseDirectConnections)

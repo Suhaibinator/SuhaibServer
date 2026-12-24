@@ -67,6 +67,7 @@ func TestOriginPathRoutingKeepAlive(t *testing.T) {
 			{PathPrefix: "/api/v2", Origins: []config.OriginConfig{named("v2")}},
 		},
 	})
+	warmOrigins(b.origins.routes["/api"])
 	s := httptest.NewServer(b.ReverseProxy)
 	defer s.Close()
 	client := s.Client()
@@ -99,12 +100,22 @@ func TestOriginPathRoutingKeepAlive(t *testing.T) {
 	}
 }
 
-// Move past the cache interval without sleeping or touching a running probe.
+// Forget earlier results without sleeping or touching a running probe.
 func expireOrigins(pool *originPool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	for _, o := range pool.members {
-		o.mu.Lock()
 		o.until = time.Time{}
-		o.mu.Unlock()
+	}
+}
+
+// warmOrigins makes the rotation start with the first member. Without it, the
+// first request takes whichever member passes its check first.
+func warmOrigins(pool *originPool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, o := range pool.members {
+		o.healthy, o.until = true, time.Now().Add(time.Hour)
 	}
 }
 
@@ -157,6 +168,7 @@ func TestOriginFailureDoesNotReplayPost(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	})
 	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{broken, other}})
+	warmOrigins(b.origins.fallback)
 	for i, status := range []int{502, 201, 201} {
 		w := httptest.NewRecorder()
 		b.ReverseProxy.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("data")))
@@ -214,13 +226,16 @@ func TestOriginSharedProbe(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	cfg.HealthCheckPath = "/ready"
-	o := newOriginPool([]config.OriginConfig{cfg}).members[0]
-	results := make(chan bool, 16)
+	router := newOriginRouter(config.BackendConfig{TerminateTLS: true, Origins: []config.OriginConfig{cfg}})
+	results := make(chan error, 16)
 	for range cap(results) {
-		go func() { results <- o.available(t.Context(), http.DefaultTransport, false) }()
+		go func() {
+			_, err := router.fallback.pick(t.Context(), 0)
+			results <- err
+		}()
 	}
 	for range cap(results) {
-		require.True(t, <-results)
+		require.NoError(t, <-results)
 	}
 	require.Equal(t, int32(1), checks.Load())
 }
@@ -274,7 +289,7 @@ type controlledOrigin struct {
 }
 
 func newControlledOrigin() *controlledOrigin {
-	c := &controlledOrigin{originRouter: newOriginRouter(config.BackendConfig{Origins: []config.OriginConfig{
+	c := &controlledOrigin{originRouter: newOriginRouter(config.BackendConfig{TerminateTLS: true, Origins: []config.OriginConfig{
 		{OriginServer: "origin", OriginPort: "80", HealthCheckPath: "/ready"},
 	}})}
 	c.check = func() int { return http.StatusOK }
@@ -322,7 +337,7 @@ func TestOriginFailureRecovery(t *testing.T) {
 				if tc.wait {
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					checks := c.checks
-					c.fallback.members[0].markFailed(false) // an older request ends
+					c.fallback.markFailed(c.fallback.members[0], false) // an older request ends
 					time.Sleep(healthInterval - 1)
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					require.Equal(t, checks, c.checks, "checked again before its time")
@@ -343,13 +358,13 @@ func TestSuspectOriginSharedCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		status    int
-		meanwhile func(*origin)
+		meanwhile func(*originPool)
 		want      error
 	}{
-		{"healthy", http.StatusOK, func(*origin) {}, nil},
-		{"unhealthy", http.StatusServiceUnavailable, func(*origin) {}, errNoHealthyOrigins},
-		{"older_request_fails", http.StatusOK, func(o *origin) { o.markFailed(false) }, nil},
-		{"dial_fails", http.StatusOK, func(o *origin) { o.markFailed(true) }, errNoHealthyOrigins},
+		{"healthy", http.StatusOK, func(*originPool) {}, nil},
+		{"unhealthy", http.StatusServiceUnavailable, func(*originPool) {}, errNoHealthyOrigins},
+		{"older_request_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], false) }, nil},
+		{"dial_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], true) }, errNoHealthyOrigins},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -367,7 +382,7 @@ func TestSuspectOriginSharedCheck(t *testing.T) {
 				}
 				synctest.Wait()
 				require.Empty(t, results, "a request did not wait for the check")
-				tc.meanwhile(c.fallback.members[0])
+				tc.meanwhile(c.fallback)
 				close(finish)
 				for range cap(results) {
 					require.Equal(t, tc.want, <-results)
@@ -399,7 +414,7 @@ func TestFailedUploadLeavesOriginInService(t *testing.T) {
 		cfg.OriginScheme = scheme
 		b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{cfg}})
 		b.SetOriginTransport(origin.Client().Transport)
-		member := b.origins.fallback.members[0]
+		pool := b.origins.fallback
 		tcp, udp, roots := serveLocalBackend(t, b)
 
 		for proto, upload := range map[string]func(t *testing.T) int{
@@ -430,11 +445,11 @@ func TestFailedUploadLeavesOriginInService(t *testing.T) {
 			},
 		} {
 			t.Run(proto+"_to_"+scheme, func(t *testing.T) {
-				expireOrigins(b.origins.fallback)
+				expireOrigins(pool)
 				require.Equal(t, http.StatusBadGateway, upload(t))
-				member.mu.Lock()
-				defer member.mu.Unlock()
-				require.True(t, member.healthy)
+				pool.mu.Lock()
+				defer pool.mu.Unlock()
+				require.True(t, pool.members[0].healthy)
 			})
 		}
 	}

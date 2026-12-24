@@ -7,11 +7,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -154,4 +156,40 @@ func TestDirectReuseAfterEOFAndTrailers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "two", string(body))
 	require.NoError(t, second.Body.Close())
+}
+
+func TestDirectEligibility(t *testing.T) {
+	if !supportsIdleCheck {
+		t.Skip("direct forwarding unavailable")
+	}
+	base := http.DefaultTransport.(*http.Transport)
+	custom := http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.test:3128"})
+	proxy, err := OriginProxy(custom)(directTestGET(t, t.Context()))
+	require.NoError(t, err)
+	require.Equal(t, "proxy.test:3128", proxy.Host, "lost the selector of an application")
+	require.Nil(t, OriginProxy(nil))
+	for _, tc := range []struct {
+		name string
+		set  func(*http.Transport)
+		want bool
+	}{
+		// What the server uses unless an application has changed the transport.
+		{"default", func(tr *http.Transport) { tr.Proxy = OriginProxy(base.Proxy) }, true},
+		{"no proxy", func(tr *http.Transport) { tr.Proxy = nil }, true},
+		{"response timeout", func(tr *http.Transport) { tr.Proxy, tr.ResponseHeaderTimeout = nil, time.Second }, true},
+		{"custom proxy", func(tr *http.Transport) { tr.Proxy = OriginProxy(custom) }, false},
+		{"unlimited environment proxy", func(tr *http.Transport) { tr.Proxy = http.ProxyFromEnvironment }, false},
+		{"no reuse", func(tr *http.Transport) { tr.Proxy, tr.DisableKeepAlives = nil, true }, false},
+		{"limited connections", func(tr *http.Transport) { tr.Proxy, tr.MaxConnsPerHost = nil, 1 }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := NewBackendFromConfig(config.BackendConfig{OriginServer: "origin.test", OriginPort: "80"}, config.BackendHookPlan{})
+			require.NoError(t, err)
+			b.directMaxIdle = 8
+			tr := base.Clone()
+			tc.set(tr)
+			b.SetOriginTransport(tr)
+			require.Equal(t, tc.want, b.direct != nil)
+		})
+	}
 }
