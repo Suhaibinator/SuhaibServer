@@ -32,4 +32,5 @@ wildcards such as `*.*.example.com` are rejected at startup.
 
 Wildcard routing works with TLS termination and pass-through. The endpoint
 terminating TLS must present a certificate covering the requested name.
-Backend patterns do not change the SDK's separate hook host matching rules.
+A hook's `match.host` is a single hostname, not a pattern. Omit it to run the
+hook for every hostname of a wildcard backend.

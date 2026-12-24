@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -408,5 +409,49 @@ func TestRunCompletionHooks_ErrorLogged(t *testing.T) {
 	b.runCompletionHooks(ctx, respCtx)
 	if !calledAfterError {
 		t.Error("expected hook after error to be called")
+	}
+}
+
+// A path that the origin may read as one below the prefix runs the hook, both
+// before and after the request.
+func TestHookPathPrefix(t *testing.T) {
+	var ran []string
+	hook := func(name string) hooks.ResolvedHook {
+		return hooks.ResolvedHook{
+			Matcher: hooks.Matcher{Host: "example.com", PathPrefix: "/api", Methods: []string{"GET"}},
+			Registration: hooks.Registration{Name: name, Kind: hooks.OnRequestReceived,
+				Handler: hooks.RequestHook(func(context.Context, hooks.RequestCtx) error { ran = append(ran, name); return nil })},
+		}
+	}
+	b := &Backend{hookPlan: config.BackendHookPlan{
+		Request:    []hooks.ResolvedHook{hook("request")},
+		Completion: []hooks.ResolvedHook{hook("completion")},
+	}}
+	for target, want := range map[string]bool{
+		"/api": true, "/api/x": true, "/apis": true, "/%61pi": true,
+		"//api": true, "/./api": true, "/x/..%2fapi": true, "/%2561pi": true, "/API": true, "/;x/api": true,
+		"/": false, "/public": false, "/x/api": false, "/public;x=1": false, "/my%20api": false,
+	} {
+		for _, tc := range []struct{ host, method string }{
+			{"example.com:8443", "GET"}, {"example.com", "POST"}, {"other.test", "GET"},
+		} {
+			ran = nil
+			r := httptest.NewRequest(tc.method, "https://example.com"+target, nil)
+			r.Host = tc.host
+			rc := b.buildRequestContext(r, "192.0.2.1", nil)
+			if err := b.runRequestHooks(t.Context(), rc); err != nil {
+				t.Fatal(err)
+			}
+			// A hook may change the request. The original path still counts.
+			r.URL.Path, r.URL.RawPath = "/public", ""
+			b.runCompletionHooks(t.Context(), hooks.ResponseCtx{ReqCtx: rc})
+			count := 0
+			if want && tc.method == "GET" && tc.host != "other.test" {
+				count = 2
+			}
+			if len(ran) != count {
+				t.Errorf("%s %s%s ran %q, want %d hooks", tc.method, tc.host, target, ran, count)
+			}
+		}
 	}
 }

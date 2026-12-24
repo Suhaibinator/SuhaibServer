@@ -237,6 +237,11 @@ Backends:
       on_request_received: [audit]
       on_request_completed: [metrics]
 ```
+
+`host` is a single hostname. Case, a port and a trailing dot in the request make no difference. Omit it to run the hook for all hostnames of a wildcard backend.
+
+`path_prefix` is compared like an entry in [`Paths`](#mtls-policies). The hook also runs for paths that the origin may read differently, such as `//api` or `/API`, so that clients cannot avoid it. `RequestCtx.Host` and `RequestCtx.Path` contain what the client sent, with the path decoded. Normalize them before you compare them in a hook.
+
 If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
 
 ### Minimal Go Entrypoint

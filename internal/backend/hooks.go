@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
@@ -41,9 +42,25 @@ func (b *Backend) buildRequestContext(r *http.Request, remoteIP string, peerCert
 	}
 }
 
+// hookMatches applies the hook's match rules. A client must not be able to
+// avoid a hook by writing the path in another way, so one that the origin could
+// read differently counts as a match, as it does for mTLS policies.
+func hookMatches(m hooks.Matcher, rc hooks.RequestCtx) bool {
+	if m.PathPrefix != "" {
+		u := url.URL{Path: rc.Path}
+		if rc.Req != nil && rc.Req.URL != nil {
+			u.RawPath = rc.Req.URL.RawPath
+		}
+		if match, sure := matchPath(&u, []string{m.PathPrefix}); match || !sure {
+			m.PathPrefix = ""
+		}
+	}
+	return m.Matches(rc)
+}
+
 func (b *Backend) runRequestHooks(ctx context.Context, reqCtx hooks.RequestCtx) error {
 	for _, rh := range b.hookPlan.Request {
-		if !rh.Matcher.Matches(reqCtx) {
+		if !hookMatches(rh.Matcher, reqCtx) {
 			continue
 		}
 		if err := b.executeHook(ctx, rh, reqCtx, hooks.ResponseCtx{}); err != nil {
@@ -55,7 +72,7 @@ func (b *Backend) runRequestHooks(ctx context.Context, reqCtx hooks.RequestCtx) 
 
 func (b *Backend) runCompletionHooks(ctx context.Context, respCtx hooks.ResponseCtx) {
 	for _, rh := range b.hookPlan.Completion {
-		if !rh.Matcher.Matches(respCtx.ReqCtx) {
+		if !hookMatches(rh.Matcher, respCtx.ReqCtx) {
 			continue
 		}
 		if err := b.executeHook(ctx, rh, respCtx.ReqCtx, respCtx); err != nil {
