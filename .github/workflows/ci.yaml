@@ -4,7 +4,11 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-    branches: [ "main", "codex/**" ]
+    # Stacked pull requests are based on codex/ and claude/ branches.
+    branches: [ "main", "codex/**", "claude/**" ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -12,13 +16,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go-version: [ '1.26.5', '1.27.5' ]
+        go-version: [ '1.26.12', '1.27.5' ]
     steps:
       - name: Check out code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
 
@@ -31,13 +35,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go-version: [ '1.26.5', '1.27.5' ]
+        go-version: [ '1.26.12', '1.27.5' ]
     steps:
       - name: Check out code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
 
@@ -60,6 +64,27 @@ jobs:
           go run ./cmd --validate "$fixtures/config.yaml"
           docker compose config --quiet
 
+  # Fails when a newly published vulnerability affects this code, including one
+  # in the Go versions tested here. Not needed by publish, so that a report
+  # without a fix cannot hold back a release.
+  govulncheck:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version: [ '1.26.12', '1.27.5' ]
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go-version }}
+
+      - name: Scan for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
   publish:
     runs-on: ubuntu-latest
     needs: test
@@ -70,17 +95,17 @@ jobs:
       packages: write
     steps:
       - name: Check out code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and Push Docker Image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true

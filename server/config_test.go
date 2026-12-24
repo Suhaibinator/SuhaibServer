@@ -48,7 +48,7 @@ func TestPublicEmbeddingExampleBuildsOutsideModule(t *testing.T) {
 	dir := t.TempDir()
 	mod := fmt.Sprintf(`module example.org/embed
 
-go 1.26.5
+go 1.26.12
 
 require github.com/Suhaibinator/SuhaibServer v0.0.0
 replace github.com/Suhaibinator/SuhaibServer => %q

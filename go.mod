@@ -1,6 +1,6 @@
 module github.com/Suhaibinator/SuhaibServer
 
-go 1.26.5
+go 1.26.12
 
 require (
 	golang.org/x/crypto v0.62.0
