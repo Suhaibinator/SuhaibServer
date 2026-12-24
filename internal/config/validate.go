@@ -68,6 +68,9 @@ func (c *Config) validate() error {
 	if c.MaxIdleConnsPerHost < 0 {
 		return fmt.Errorf("MaxIdleConnsPerHost must not be negative")
 	}
+	if _, err := c.TrustedProxyPrefixes(); err != nil {
+		return err
+	}
 	if c.LogLevel != "" {
 		if _, err := zapcore.ParseLevel(strings.ToLower(c.LogLevel)); err != nil {
 			return fmt.Errorf("LogLevel: %w", err)
@@ -141,6 +144,28 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// TrustedProxyPrefixes parses TrustedProxies. An address is a prefix of its full
+// length. Entries that match nothing, or more than they seem to, are errors.
+func (c *Config) TrustedProxyPrefixes() ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for i, s := range c.TrustedProxies {
+		prefix, err := netip.ParsePrefix(s)
+		if addr, addrErr := netip.ParseAddr(s); addrErr == nil && addr.Zone() == "" {
+			prefix, err = netip.PrefixFrom(addr, addr.BitLen()), nil
+		}
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("TrustedProxies[%d]: %q must be an IP address or a prefix such as 10.0.0.0/8, without a zone", i, s)
+		case prefix.Addr().Is4In6():
+			return nil, fmt.Errorf("TrustedProxies[%d]: write %q as an IPv4 address or prefix", i, s)
+		case prefix != prefix.Masked():
+			return nil, fmt.Errorf("TrustedProxies[%d]: %q has bits set after the prefix length. Use %s, or the address without a length", i, s, prefix.Masked())
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes, nil
 }
 
 func validHost(host string) bool {

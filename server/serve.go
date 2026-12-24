@@ -43,11 +43,13 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 		http3:     cfg.HTTP3,
 		reusePort: cfg.ReusePort,
 	}
+	trusted, _ := cfg.TrustedProxyPrefixes() // Prepared has checked them.
 	// Clone the standard transport to retain its dial, proxy and HTTP/2
 	// settings. A custom RoundTripper installed by an embedder stays caller-owned.
 	base, _ := http.DefaultTransport.(*http.Transport)
 	for _, b := range backends {
 		b.AdvertiseHTTP3 = cfg.HTTP3 && b.TerminateTLS
+		b.TrustedProxies = trusted
 		if base == nil || !b.TerminateTLS || b.ReverseProxy == nil {
 			continue
 		}

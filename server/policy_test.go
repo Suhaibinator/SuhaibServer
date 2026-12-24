@@ -22,13 +22,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// policyProxy serves one origin that records the host and target it was last
-// asked for.
+// policyProxy serves one origin that records the host, target and headers it was
+// last asked for.
 type policyProxy struct {
 	plain, secure string // listener addresses
 	roots         *x509.CertPool
 	client        tls.Certificate
 	host, target  atomic.Value
+	header        atomic.Value
 	cfg           *Config
 	routes        *reloadableRoutes
 }
@@ -36,18 +37,24 @@ type policyProxy struct {
 // startPolicyProxy runs backends that differ only in what is set in them.
 func startPolicyProxy(t *testing.T, hookList []HookConfig, backends ...BackendConfig) *policyProxy {
 	t.Helper()
+	return startConfigProxy(t, &Config{Hooks: hookList, Backends: backends})
+}
+
+func startConfigProxy(t *testing.T, cfg *Config) *policyProxy {
+	t.Helper()
 	dir := t.TempDir()
 	p := &policyProxy{roots: x509.NewCertPool()}
 	p.client = testIdentity(t, dir, "client.test", x509.ExtKeyUsageClientAuth)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.host.Store(r.Host)
 		p.target.Store(r.RequestURI)
+		p.header.Store(r.Header)
 	}))
 	t.Cleanup(origin.Close)
 	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
 	require.NoError(t, err)
-	for i := range backends {
-		b := &backends[i]
+	for i := range cfg.Backends {
+		b := &cfg.Backends[i]
 		p.roots.AddCert(testIdentity(t, dir, b.Hostname, x509.ExtKeyUsageServerAuth).Leaf)
 		b.TerminateTLS, b.OriginServer, b.OriginPort = true, host, port
 		b.TLSCertFile, b.TLSKeyFile = b.Hostname+".crt", b.Hostname+".key"
@@ -55,7 +62,8 @@ func startPolicyProxy(t *testing.T, hookList []HookConfig, backends ...BackendCo
 			b.MTLSEnabled, b.RootCAFile = true, "client.test.crt"
 		}
 	}
-	cfg, built, err := prepareConfig(&Config{CertsPath: dir, HTTP3: true, Hooks: hookList, Backends: backends})
+	cfg.CertsPath, cfg.HTTP3 = dir, true
+	cfg, built, err := prepareConfig(cfg)
 	require.NoError(t, err)
 	p.cfg, p.routes = cfg, newReloadableRoutes(newStaticRoutes(cfg, built))
 	plain, secure := lifecycleListener(t), lifecycleListener(t)

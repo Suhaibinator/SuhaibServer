@@ -198,9 +198,15 @@ func (st *h2Stream) hpackField(name, value []byte) error {
 			return nil
 		}
 	}
+	if found, exact := forwardingHeader(name); found {
+		if !exact || !st.c.trusted {
+			return nil // The proxy adds its own.
+		}
+		st.slow = true
+	}
 	switch string(name) {
 	case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade",
-		"te", "host", "expect", "x-forwarded-for", "trailer",
+		"te", "host", "expect", "trailer",
 		"proxy-authenticate", "proxy-authorization":
 		st.slow = true
 	case "content-length":
@@ -317,8 +323,10 @@ func (st *h2Stream) fastEligible() bool {
 
 var (
 	h2KeyXForwardedFor   = []byte("X-Forwarded-For")
+	h2KeyXForwardedHost  = []byte("X-Forwarded-Host")
 	h2KeyXForwardedProto = []byte("X-Forwarded-Proto")
 	h2KeyXOriginalIP     = []byte("X-Original-Remote-Ip")
+	h2KeyXRealIP         = []byte("X-Real-Ip")
 	h2KeyCookie          = []byte("Cookie")
 	h2ValHTTPS           = []byte("https")
 )
@@ -358,8 +366,6 @@ func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
 				agent = st.bytesOf(f.value)
 			}
 			continue
-		case "x-forwarded-proto", "x-original-remote-ip":
-			continue
 		case "cookie":
 			if st.cookies > 1 {
 				if cookieKey < 0 {
@@ -380,7 +386,7 @@ func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
 		f := &st.fields[i]
 		name := st.bytesOf(f.name)
 		switch string(name) {
-		case "user-agent", "x-forwarded-proto", "x-original-remote-ip":
+		case "user-agent":
 			continue
 		case "cookie":
 			if st.cookies > 1 {
@@ -397,7 +403,7 @@ func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
 		f := &st.fields[i]
 		name := st.bytesOf(f.name)
 		switch string(name) {
-		case "user-agent", "x-forwarded-proto", "x-original-remote-ip":
+		case "user-agent":
 			continue
 		case "cookie":
 			if st.cookies > 1 {
@@ -413,8 +419,10 @@ func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
 	}
 	kvs = append(kvs,
 		h2KV{key: h2KeyXForwardedFor, val: ip},
+		h2KV{key: h2KeyXForwardedHost, val: st.pseudoBytes(h2PseudoAuthority)},
 		h2KV{key: h2KeyXForwardedProto, val: h2ValHTTPS},
 		h2KV{key: h2KeyXOriginalIP, val: ip},
+		h2KV{key: h2KeyXRealIP, val: ip},
 	)
 	// Stable insertion sort keeps repeated keys in arrival order, like
 	// http.Header values.

@@ -651,7 +651,8 @@ func TestDirectH2HeaderLimits(t *testing.T) {
 	fields := func(n int) [][2]string {
 		f := h2Req("GET", "/", ae)
 		for len(f) < n {
-			f = append(f, [2]string{"x-n", "v"})
+			// The origin has the same limit and gets all of these as one header.
+			f = append(f, [2]string{"cookie", "v"})
 		}
 		return f
 	}

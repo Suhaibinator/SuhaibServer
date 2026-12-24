@@ -58,8 +58,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if b.serveBodyless(w, r, remoteIP) {
 			return
 		}
-		r.Header.Set("X-Original-Remote-Ip", remoteIP)
-		r.Header.Set("X-Forwarded-Proto", "https")
+		b.setForwardingHeaders(r, remoteIP)
 		b.ReverseProxy.ServeHTTP(w, r)
 		return
 	}
@@ -105,13 +104,20 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	observe := b.metrics != nil || len(b.hookPlan.Completion) != 0
+	if !observe && len(b.hookPlan.Request) == 0 && b.serveBodyless(w, r, remoteIP) {
+		return
+	}
+	// Hooks come after this, so they do not see forged headers either, and what
+	// they set for the origin stays.
+	b.setForwardingHeaders(r, remoteIP)
+
 	// Only hooks consume request metadata, including certificate fingerprints.
 	var reqCtx hooks.RequestCtx
 	if len(b.hookPlan.Request) != 0 || len(b.hookPlan.Completion) != 0 {
 		reqCtx = b.buildRequestContext(r, remoteIP, r.TLS.PeerCertificates)
 	}
 
-	observe := b.metrics != nil || len(b.hookPlan.Completion) != 0
 	var start time.Time
 	if observe {
 		start = time.Now()
@@ -124,12 +130,6 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	if !observe && len(b.hookPlan.Request) == 0 && b.serveBodyless(w, r, remoteIP) {
-		return
-	}
-	r.Header.Set("X-Original-Remote-Ip", remoteIP)
-	r.Header.Set("X-Forwarded-Proto", "https")
 
 	if !observe {
 		b.ReverseProxy.ServeHTTP(w, r)

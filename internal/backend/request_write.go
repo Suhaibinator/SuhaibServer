@@ -140,8 +140,8 @@ func writeBodylessOriginRequest(w *bufio.Writer, r *http.Request, ip string, kvs
 		}
 	}
 
-	// Need room for incoming headers plus the 3 synthesized forwarding headers.
-	if len(r.Header)+3 > cap(kvs) {
+	// Need room for incoming headers plus the 5 synthesized forwarding headers.
+	if len(r.Header)+5 > cap(kvs) {
 		return false, nil
 	}
 	const hostPrefix = " HTTP/1.1\r\nHost: "
@@ -157,21 +157,18 @@ func writeBodylessOriginRequest(w *bufio.Writer, r *http.Request, ip string, kvs
 
 	kvs = kvs[:0]
 	for k, vv := range r.Header {
-		if isOriginExcluded(k) || k == "X-Forwarded-For" || k == "X-Forwarded-Proto" || k == "X-Original-Remote-Ip" {
-			continue
-		}
-		if !validHeaderNameString(k) {
+		if found, _ := forwardingHeader(k); found || isOriginExcluded(k) || !validHeaderNameString(k) {
 			continue
 		}
 		kvs = append(kvs, headerKV{key: k, values: vv})
 	}
-	fwdVals[0] = ip
-	fwdVals[1] = "https"
-	fwdVals[2] = ip
+	*fwdVals = [3]string{ip, r.Host, "https"}
 	kvs = append(kvs,
 		headerKV{key: "X-Forwarded-For", values: fwdVals[0:1:1]},
-		headerKV{key: "X-Forwarded-Proto", values: fwdVals[1:2:2]},
-		headerKV{key: "X-Original-Remote-Ip", values: fwdVals[2:3:3]},
+		headerKV{key: "X-Forwarded-Host", values: fwdVals[1:2:2]},
+		headerKV{key: "X-Forwarded-Proto", values: fwdVals[2:3:3]},
+		headerKV{key: "X-Original-Remote-Ip", values: fwdVals[0:1:1]},
+		headerKV{key: "X-Real-Ip", values: fwdVals[0:1:1]},
 	)
 	sortHeaderKVs(kvs)
 

@@ -143,6 +143,7 @@ func TestParseOriginResponseHeaderRejectsUnsafeOrComplex(t *testing.T) {
 
 func TestParseAndStageOriginReq(t *testing.T) {
 	fwd := []byte("X-Forwarded-For: 192.0.2.9\r\nX-Original-Remote-Ip: 192.0.2.9\r\nX-Forwarded-Proto: https\r\n\r\n")
+	wantFwd := "X-Forwarded-Host: edge.test\r\n" + string(fwd)
 
 	t.Run("valid GET strips spoofed forwarding headers and trims OWS", func(t *testing.T) {
 		h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
@@ -152,6 +153,8 @@ func TestParseAndStageOriginReq(t *testing.T) {
 			"Accept-Encoding: identity\r\n" +
 			"X-Forwarded-Proto: http\r\n" +
 			"x-original-remote-ip: 10.0.0.1\r\n" +
+			"X-Forwarded-For: 10.0.0.1\r\n" +
+			"X_Real.IP: 10.0.0.1\r\n" +
 			"X-Custom:   val  \r\n\r\n")
 		method, isHEAD, ok := h.parseAndStageOriginReq(raw, fwd, false)
 		require.True(t, ok)
@@ -162,7 +165,7 @@ func TestParseAndStageOriginReq(t *testing.T) {
 			"User-Agent: proxybench\r\n" +
 			"Accept-Encoding: identity\r\n" +
 			"X-Custom: val\r\n" +
-			string(fwd)
+			wantFwd
 		require.Equal(t, want, string(h.originReqBuf))
 	})
 
@@ -180,13 +183,23 @@ func TestParseAndStageOriginReq(t *testing.T) {
 		_, _, ok := h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n"), fwd, false)
 		require.True(t, ok)
 		require.True(t, h.addedGzip)
-		require.Equal(t, "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: gzip\r\n"+string(fwd), string(h.originReqBuf))
+		require.Equal(t, "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: gzip\r\n"+wantFwd, string(h.originReqBuf))
 
 		// Not for ranges, and the flag must not leak from the last request.
 		_, _, ok = h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\nRange: bytes=0-1\r\n\r\n"), fwd, false)
 		require.True(t, ok)
 		require.False(t, h.addedGzip)
 		require.NotContains(t, string(h.originReqBuf), "gzip")
+	})
+
+	t.Run("a trusted proxy's forwarding headers are left to net/http", func(t *testing.T) {
+		for header, want := range map[string]bool{
+			"X-Forwarded-For": false, "x-real-ip": false, "Forwarded": false, "X_Real_IP": true, "X-Other": true,
+		} {
+			h := &directH1Conn{originReqBuf: make([]byte, 0, 1024), trusted: true}
+			_, _, ok := h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\n"+header+": 1.2.3.4\r\n\r\n"), fwd, false)
+			require.Equal(t, want, ok, header)
+		}
 	})
 
 	rejects := map[string]string{
@@ -204,7 +217,6 @@ func TestParseAndStageOriginReq(t *testing.T) {
 		"Connection close":    "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
 		"Upgrade":             "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nUpgrade: websocket\r\n\r\n",
 		"Expect":              "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nExpect: 100-continue\r\n\r\n",
-		"prior XFF":           "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n",
 		"501 fields":          "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\n" + strings.Repeat("a:\r\n", 499) + "\r\n",
 		"empty Accept-Enc":    "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: \r\n\r\n",
 		"space before colon":  "GET / HTTP/1.1\r\nHost : edge.test\r\nAccept-Encoding: identity\r\n\r\n",

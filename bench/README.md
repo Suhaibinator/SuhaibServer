@@ -45,8 +45,9 @@ writes it, with every per-run sample as JSON, to `bench/results/`.
 The CPUs are the defaults. All proxies share the same ones and only one is under load at a time. TLS 1.3
 with `TLS_AES_128_GCM_SHA256` and an ECDSA P-256 certificate everywhere.
 Every proxy adds `X-Forwarded-For`, `X-Forwarded-Proto` and the client's
-address (`X-Original-Remote-Ip`, or `X-Real-Ip` from Traefik, which also adds
-`X-Forwarded-Host`, `-Port` and `-Server`) and keeps origin connections alive.
+address (`X-Original-Remote-Ip` from NGINX, `X-Real-Ip` from Traefik and both
+from SuhaibServer) and keeps origin connections alive. SuhaibServer and Traefik
+also add `X-Forwarded-Host`, and Traefik adds `-Port` and `-Server`.
 
 ## Method
 
