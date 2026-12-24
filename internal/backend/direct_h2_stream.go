@@ -633,21 +633,75 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		st.discardOrigin(oc)
 		return
 	}
-	if cap(st.out) < h2DataChunk {
-		st.out = make([]byte, h2DataChunk)
+	if large := c.takeLargeBuffer(rem); large != nil {
+		c.putLargeBuffer(large, c.streamBody(st, oc, dt, large[:], rem))
+		return
 	}
-	buf := st.out[:h2DataChunk]
+	if cap(st.out) < h2FrameHeaderLen+h2DataChunk {
+		st.out = make([]byte, h2FrameHeaderLen+h2DataChunk)
+	}
+	c.streamBody(st, oc, dt, st.out[:h2FrameHeaderLen+h2DataChunk], rem)
+}
+
+// h2LargeBuffer holds the payload of h2LargeFrames DATA frames, after room for
+// the first frame's header.
+type h2LargeBuffer [h2FrameHeaderLen + h2LargeFrames*h2DataChunk]byte
+
+var h2LargeBufferPool = sync.Pool{New: func() any { return new(h2LargeBuffer) }}
+
+// takeLargeBuffer returns a large buffer for a body of size bytes, or nil if
+// one frame holds the body or the connection already uses its share.
+func (c *directH2Conn) takeLargeBuffer(size int64) *h2LargeBuffer {
+	if size <= h2DataChunk {
+		return nil
+	}
+	c.mu.Lock()
+	ok := c.largeBuffers < h2MaxLargeBuffers
+	if ok {
+		c.largeBuffers++
+	}
+	c.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return h2LargeBufferPool.Get().(*h2LargeBuffer)
+}
+
+// putLargeBuffer returns b, of which the first used bytes were written.
+func (c *directH2Conn) putLargeBuffer(b *h2LargeBuffer, used int) {
+	clear(b[:used])
+	h2LargeBufferPool.Put(b)
+	c.mu.Lock()
+	c.largeBuffers--
+	c.mu.Unlock()
+}
+
+// streamBody forwards the rem body bytes that follow the response header on
+// oc, then releases oc. buf has room for a frame header and then the data. It
+// returns how many bytes at the start of buf it used.
+func (c *directH2Conn) streamBody(st *h2Stream, oc *directConn, dt *directTransport, buf []byte, rem int64) (used int) {
 	for rem > 0 {
-		want := min(rem, int64(len(buf)))
-		n, rerr := oc.br.Read(buf[:want])
+		data := buf[h2FrameHeaderLen:]
+		data = data[:min(rem, int64(len(data)))]
+		n := 0
+		var rerr error
+		if oc.br.Buffered() > 0 {
+			// Add what else has arrived, but do not hold back data to wait
+			// for more.
+			n, _ = oc.br.Read(data)
+			n += readAvailable(oc.Conn, data[n:])
+		} else {
+			n, rerr = oc.Conn.Read(data)
+		}
 		if n > 0 {
+			used = max(used, h2FrameHeaderLen+n)
 			rem -= int64(n)
 			c.mu.Lock()
-			werr := c.writeDataLocked(st, buf[:n], rem == 0)
+			werr := c.sendBodyLocked(st, buf[:h2FrameHeaderLen+n], rem == 0)
 			c.mu.Unlock()
 			if werr != nil {
 				st.discardOrigin(oc)
-				return
+				return used
 			}
 		}
 		if rerr != nil {
@@ -656,10 +710,11 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 				// Truncated or failed origin body: abort like ReverseProxy.
 				c.resetStream(st, h2ErrInternal)
 			}
-			return
+			return used
 		}
 	}
 	st.releaseOrigin(oc, dt)
+	return used
 }
 
 var (

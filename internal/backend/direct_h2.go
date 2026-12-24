@@ -29,10 +29,13 @@ import (
 //
 // Frames from all streams are appended to one pending buffer. The first
 // goroutine to find no write in progress becomes the flusher and writes the
-// buffer, and any frames appended meanwhile, to the TLS connection. Under
-// load this coalesces frames from many streams into large writes. The reader
-// never writes to or waits for the socket itself: a client may finish sending
-// before it reads, so blocking the reader on output could deadlock both ends.
+// buffer, and any frames appended meanwhile, to the TLS connection. Under load
+// this coalesces frames from many streams into large writes. A stream with a
+// large body that finds no write in progress becomes the flusher and sends its
+// DATA frames from its own buffer, after the pending ones. Either way, the TLS
+// records of one pass share a socket write (see corkConn). The reader never
+// writes to or waits for the socket itself: a client may finish sending before
+// it reads, so blocking the reader on output could deadlock both ends.
 
 const (
 	h2ClientPreface        = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -55,7 +58,11 @@ const (
 	h2MaxPendingWrite = 64 << 10
 	h2ReadBufSize     = h2MinMaxFrameSize + h2FrameHeaderLen + 4096
 	// DATA payload per frame so a frame fills exactly one 16 KiB TLS record.
-	h2DataChunk         = h2MinMaxFrameSize - h2FrameHeaderLen
+	h2DataChunk = h2MinMaxFrameSize - h2FrameHeaderLen
+	// Bodies longer than one frame are read from the origin and sent several
+	// frames at a time, if the connection has a large buffer to spare.
+	h2LargeFrames       = 5
+	h2MaxLargeBuffers   = 4
 	h2PrefaceTimeout    = directH1ReadHeaderTimeout
 	h2WindowUpdateBatch = 16 << 10
 
@@ -136,6 +143,7 @@ var (
 type directH2Conn struct {
 	b          *Backend
 	tlsConn    *tls.Conn
+	cork       *corkConn // the socket under tlsConn; corked only by the flusher
 	state      tls.ConnectionState
 	ctx        context.Context // canceled when the connection is torn down
 	cancel     context.CancelFunc
@@ -181,6 +189,7 @@ type directH2Conn struct {
 	queuedControl     int    // control frames queued since then
 	werr              error  // output is over: failed, closed or lingering
 	workClosed        bool
+	largeBuffers      int // in use by streams; at most h2MaxLargeBuffers
 
 	// Streams served by each path; read by tests and diagnostics.
 	fastStreams atomic.Uint64
@@ -193,10 +202,11 @@ type directH2Conn struct {
 	lastServed  uint64 // likewise
 }
 
-func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context, cancelConn context.CancelFunc, tlsConn *tls.Conn, state tls.ConnectionState, remoteIP string) {
+func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context, cancelConn context.CancelFunc, tlsConn *tls.Conn, cork *corkConn, state tls.ConnectionState, remoteIP string) {
 	c := &directH2Conn{
 		b:              b,
 		tlsConn:        tlsConn,
+		cork:           cork,
 		state:          state,
 		ctx:            connCtx,
 		cancel:         cancelConn,
@@ -1353,25 +1363,7 @@ func (c *directH2Conn) writePendingLocked(limit int) error {
 			c.spawnFlusherLocked()
 			return nil
 		}
-		buf := c.wbuf
-		c.wbuf = c.wspare[:0]
-		c.wspare = nil
-		c.flushGen++
-		c.queuedControl = 0
-		// Wake streams waiting for their frames to be taken. The write can
-		// block for as long as the client does not read.
-		c.wrCond.Broadcast()
-		c.mu.Unlock()
-		_, err := c.tlsConn.Write(buf)
-		c.mu.Lock()
-		if cap(buf) <= 2*h2MaxPendingWrite {
-			c.wspare = buf[:0]
-		}
-		if err != nil && c.werr == nil {
-			c.werr = err
-			go c.closeConn()
-		}
-		c.wrCond.Broadcast()
+		c.writePassLocked(nil, 0, false)
 	}
 	c.flushing = false
 	if c.werr != nil {
@@ -1380,6 +1372,101 @@ func (c *directH2Conn) writePendingLocked(limit int) error {
 		c.wrCond.Broadcast()
 	}
 	return c.werr
+}
+
+// writePassLocked takes the pending frames and writes them to the client,
+// followed by body, if any, as DATA frames of stream sid (see writeBody). It
+// releases c.mu while writing. The caller has set c.flushing.
+func (c *directH2Conn) writePassLocked(body []byte, sid uint32, endStream bool) {
+	buf := c.wbuf
+	c.wbuf = c.wspare[:0]
+	c.wspare = nil
+	c.flushGen++
+	c.queuedControl = 0
+	// Wake streams waiting for their frames to be taken. The write can
+	// block for as long as the client does not read.
+	c.wrCond.Broadcast()
+	c.mu.Unlock()
+	err := c.writeRecords(buf, len(body) == 0)
+	if err == nil && len(body) > 0 {
+		err = c.writeBody(body, sid, endStream)
+	}
+	c.mu.Lock()
+	if cap(buf) <= 2*h2MaxPendingWrite {
+		c.wspare = buf[:0]
+	}
+	if err != nil && c.werr == nil {
+		c.werr = err
+		go c.closeConn()
+	}
+	c.wrCond.Broadcast()
+}
+
+// writeRecords writes p one TLS record at a time. The records reach the
+// socket together, with the last one, or with a later write if last is false.
+func (c *directH2Conn) writeRecords(p []byte, last bool) error {
+	for len(p) > 0 {
+		n := min(len(p), tlsMaxPlaintext)
+		c.cork.corked.Store(!last || n < len(p))
+		if _, err := c.tlsConn.Write(p[:n]); err != nil {
+			return err
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+// writeBody writes the payload that follows the first h2FrameHeaderLen bytes
+// of b as DATA frames that fill one TLS record each. To avoid copying the
+// payload, it writes each frame header over the bytes before the frame's
+// payload, which have been sent by then.
+func (c *directH2Conn) writeBody(b []byte, sid uint32, endStream bool) error {
+	for len(b) > h2FrameHeaderLen {
+		n := min(len(b)-h2FrameHeaderLen, h2DataChunk)
+		last := n == len(b)-h2FrameHeaderLen
+		var fl byte
+		if last && endStream {
+			fl = h2FlagEndStream
+		}
+		appendH2FrameHeader(b[:0], n, h2FrameData, fl, sid)
+		if err := c.writeRecords(b[:h2FrameHeaderLen+n], last); err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+// sendBodyLocked sends the payload that follows the first h2FrameHeaderLen
+// bytes of b, waiting for flow control. It overwrites b. Unless another
+// goroutine is writing, the payload goes out without a copy through wbuf.
+func (c *directH2Conn) sendBodyLocked(st *h2Stream, b []byte, endStream bool) error {
+	for len(b) > h2FrameHeaderLen {
+		rest := len(b) - h2FrameHeaderLen
+		n := int(min(int64(rest), st.sendWindow, c.connSendWindow))
+		if c.flushing || n <= 0 || st.reset || c.closed || c.werr != nil {
+			// Queue one frame, or wait, or fail.
+			n = min(rest, h2DataChunk)
+			if err := c.writeDataLocked(st, b[h2FrameHeaderLen:h2FrameHeaderLen+n], endStream && n == rest); err != nil {
+				return err
+			}
+			b = b[n:]
+			continue
+		}
+		st.sendWindow -= int64(n)
+		c.connSendWindow -= int64(n)
+		fin := endStream && n == rest
+		if fin {
+			c.localEndLocked(st)
+		}
+		c.flushing = true
+		c.writePassLocked(b[:h2FrameHeaderLen+n], st.id, fin)
+		if err := c.writePendingLocked(h2MaxInlineFlushes - 1); err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 func appendH2FrameHeader(dst []byte, length int, typ, flags byte, sid uint32) []byte {
