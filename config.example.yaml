@@ -1,7 +1,7 @@
 # Copy this file to config.yaml and set the hostnames and origins for your deployment.
 # Relative certificate paths use /etc/certs by default. Set CertsPath to override it.
 SniSniffer:
-  MaxReadSize: 4096
+  MaxReadSize: 16384
   Timeout: 5s
 
 # Origins get the address of the connection as the client's address. Behind a CDN or

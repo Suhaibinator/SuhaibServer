@@ -67,6 +67,12 @@ type Config struct {
 	MaxIdleConns        int `yaml:"MaxIdleConns" json:"MaxIdleConns"`
 	MaxIdleConnsPerHost int `yaml:"MaxIdleConnsPerHost" json:"MaxIdleConnsPerHost"`
 
+	// ClientIdleTimeout closes HTTP/1.1 and HTTP/2 connections that have no
+	// request. ClientStallTimeout ends responses that the client does not take.
+	// Zero selects the default.
+	ClientIdleTimeout  Duration `yaml:"ClientIdleTimeout" json:"ClientIdleTimeout"`
+	ClientStallTimeout Duration `yaml:"ClientStallTimeout" json:"ClientStallTimeout"`
+
 	SniSniffer SniSnifferConfig `yaml:"SniSniffer" json:"SniSniffer"`
 	Backends   []BackendConfig  `yaml:"Backends"   json:"Backends"`
 	HttpsPort  string           `yaml:"HttpsPort"       json:"HttpsPort"`

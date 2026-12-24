@@ -1,0 +1,536 @@
+package backend
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/Suhaibinator/SuhaibServer/internal/proxy_router"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
+)
+
+const (
+	testIdleTimeout  = 2 * time.Minute
+	testStallTimeout = 5 * time.Minute
+)
+
+// pipeEnd is one end of a net.Pipe with TCP addresses, so that the tests below
+// can run minutes of fake time. Writes to it do not wait for the other end if
+// queued is set.
+type pipeEnd struct {
+	net.Conn
+	queued chan []byte
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *pipeEnd) LocalAddr() net.Addr  { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443} }
+func (c *pipeEnd) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 4321} }
+
+func (c *pipeEnd) Write(p []byte) (int, error) {
+	if c.queued == nil {
+		return c.Conn.Write(p)
+	}
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	case c.queued <- bytes.Clone(p):
+		return len(p), nil
+	}
+}
+
+func (c *pipeEnd) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// pipePair returns a client, whose writes are queued, and a server.
+func pipePair() (client, server *pipeEnd) {
+	a, b := net.Pipe()
+	client = &pipeEnd{Conn: a, queued: make(chan []byte, 64), closed: make(chan struct{})}
+	server = &pipeEnd{Conn: b, closed: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case p := <-client.queued:
+				_, _ = client.Conn.Write(p)
+			case <-client.closed:
+				return
+			}
+		}
+	}()
+	return client, server
+}
+
+type bubbleProxy struct {
+	*Proxy
+	b     *Backend
+	ctx   context.Context
+	roots *x509.CertPool
+}
+
+// startBubbleProxy runs the proxy and its origin within a synctest bubble.
+func startBubbleProxy(t *testing.T, directIdle int, origin http.HandlerFunc) *bubbleProxy {
+	t.Helper()
+	certPEM, keyPEM, err := generateSelfSignedCert()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "edge.crt"), filepath.Join(dir, "edge.key")
+	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
+	b, err := NewBackendFromConfig(config.BackendConfig{
+		Hostname: "one.test", TerminateTLS: true, TLSCertFile: certFile, TLSKeyFile: keyFile,
+		OriginServer: "127.0.0.1", OriginPort: "80", DirectHTTPMaxIdle: directIdle,
+	}, config.BackendHookPlan{})
+	require.NoError(t, err)
+	b.ClientIdleTimeout, b.ClientStallTimeout = testIdleTimeout, testStallTimeout
+
+	ln := newConnectionListener(&net.TCPAddr{})
+	srv := &http.Server{Handler: origin}
+	go func() { _ = srv.Serve(ln) }()
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		client, server := pipePair()
+		select {
+		case ln.incoming <- server:
+			return client, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	b.SetOriginTransport(tr)
+	require.Equal(t, directIdle > 0, b.canServeDirectH1())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = b.Shutdown(ctx)
+		b.CloseDirectConnections()
+		tr.CloseIdleConnections()
+		_ = srv.Close()
+	})
+	p := &bubbleProxy{b: b, ctx: ctx, roots: x509.NewCertPool()}
+	p.roots.AppendCertsFromPEM(certPEM)
+	p.Proxy = NewProxy(proxy_router.SniSniffer{MaxReadSize: 16 << 10, Timeout: 5 * time.Second}, map[string]*Backend{"one.test": b}, nil)
+	return p
+}
+
+func (p *bubbleProxy) dial(t *testing.T, alpn string) *tls.Conn {
+	t.Helper()
+	client, server := pipePair()
+	go p.HandleConnectionContext(p.ctx, server)
+	c := tls.Client(client, &tls.Config{RootCAs: p.roots, ServerName: "one.test", NextProtos: []string{alpn}})
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Handshake())
+	// Far beyond every limit, but the monitor keeps fake time running.
+	require.NoError(t, client.Conn.SetReadDeadline(time.Now().Add(10*testStallTimeout)))
+	return c
+}
+
+// eachPath runs test with fake time on the standard and the direct path.
+func eachPath(t *testing.T, test func(t *testing.T, directIdle int)) {
+	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { test(t, directIdle) })
+		})
+	}
+}
+
+const rawGet = "GET %s HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n"
+
+// within checks a limit that is enforced at intervals.
+func within(t *testing.T, limit, slack time.Duration, since time.Time) {
+	t.Helper()
+	took := time.Since(since)
+	require.GreaterOrEqual(t, took, limit)
+	require.LessOrEqual(t, took, limit+slack)
+}
+
+func TestIdleClientH1(t *testing.T) {
+	eachPath(t, func(t *testing.T, directIdle int) {
+		p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+		// The direct path hands POST requests to a server of its own.
+		for _, method := range []string{"GET", "POST"} {
+			c := p.dial(t, "http/1.1")
+			br := bufio.NewReader(c)
+			var start time.Time
+			for i := range 4 { // Each request starts the time again.
+				if i > 0 {
+					time.Sleep(testIdleTimeout - time.Second)
+				}
+				fmt.Fprintf(c, "%s / HTTP/1.1\r\nHost: one.test\r\n\r\n", method)
+				resp, err := http.ReadResponse(br, nil)
+				require.NoError(t, err)
+				_, err = io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				start = time.Now()
+			}
+			_, err := br.ReadByte()
+			require.ErrorIs(t, err, io.EOF)
+			within(t, testIdleTimeout, time.Second, start)
+		}
+	})
+}
+
+// PINGs keep a connection open against other limits, but are not requests.
+func TestIdleClientH2(t *testing.T) {
+	eachPath(t, func(t *testing.T, directIdle int) {
+		for _, requests := range []int{0, 2} {
+			p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+			c := newRawH2ClientOn(t, p.dial(t, "h2"))
+			start := time.Now()
+			for range requests {
+				time.Sleep(testIdleTimeout - time.Second)
+				require.Equal(t, http.StatusOK, c.wait(c.get("/")).status)
+				start = time.Now()
+			}
+			for c.goAway == nil {
+				require.NoError(t, c.fr.WritePing(false, [8]byte{}))
+				if !c.readFrame() {
+					break
+				}
+				time.Sleep(time.Second)
+			}
+			require.NotNil(t, c.goAway)
+			require.Equal(t, http2.ErrCodeNo, c.goAwayCode)
+			within(t, testIdleTimeout, 5*time.Second, start)
+			for c.readFrame() {
+			}
+			within(t, testIdleTimeout, 10*time.Second, start)
+		}
+	})
+}
+
+// A header that began together with the previous request has as long as others.
+func TestHeaderTimeoutAfterPipelinedStart(t *testing.T) {
+	eachPath(t, func(t *testing.T, directIdle int) {
+		p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+		c := p.dial(t, "http/1.1")
+		br := bufio.NewReader(c)
+		fmt.Fprintf(c, rawGet+"GET /second HTTP/1.1\r\nHo", "/")
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		start := time.Now()
+		_, err = io.ReadAll(br)
+		require.NoError(t, err)
+		within(t, 10*time.Second, time.Second, start)
+	})
+}
+
+// Longer than all limits.
+const quietTime = testStallTimeout + time.Minute
+
+// quietOrigin pauses for quietTime between the parts of a response.
+func quietOrigin(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Upgrade") != "" {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			panic(err)
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+		for {
+			b, err := rw.ReadByte()
+			if err != nil {
+				return
+			}
+			time.Sleep(quietTime)
+			_, _ = conn.Write([]byte{b})
+		}
+	}
+	time.Sleep(quietTime) // before the header
+	for range 3 {
+		_, _ = io.WriteString(w, "event\n")
+		_ = http.NewResponseController(w).Flush()
+		time.Sleep(quietTime)
+	}
+}
+
+func TestQuietResponsesHaveNoLimit(t *testing.T) {
+	const want = "event\nevent\nevent\n"
+	eachPath(t, func(t *testing.T, directIdle int) {
+		p := startBubbleProxy(t, directIdle, quietOrigin)
+
+		h1 := p.dial(t, "http/1.1")
+		require.NoError(t, h1.SetReadDeadline(time.Time{}))
+		fmt.Fprintf(h1, rawGet, "/")
+		resp, err := http.ReadResponse(bufio.NewReader(h1), nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, want, string(body))
+
+		conn := p.dial(t, "h2")
+		require.NoError(t, conn.SetReadDeadline(time.Time{}))
+		h2 := newRawH2ClientOn(t, conn)
+		r := h2.wait(h2.get("/"))
+		require.False(t, r.rst)
+		require.Equal(t, want, string(r.body))
+
+		ws := p.dial(t, "http/1.1")
+		require.NoError(t, ws.SetReadDeadline(time.Time{}))
+		br := bufio.NewReader(ws)
+		_, _ = io.WriteString(ws, "GET / HTTP/1.1\r\nHost: one.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+		resp, err = http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+		for _, b := range []byte("ab") {
+			_, err = ws.Write([]byte{b})
+			require.NoError(t, err)
+			got, err := br.ReadByte()
+			require.NoError(t, err)
+			require.Equal(t, b, got)
+			time.Sleep(quietTime)
+		}
+	})
+}
+
+// endlessOrigin sends data until the proxy gives up.
+func endlessOrigin(ended chan<- struct{}) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/endless" {
+			_, _ = io.WriteString(w, "ok")
+			return
+		}
+		// ReverseProxy flushes on a timer without a length, and that timer waits
+		// for a mutex, which stops fake time.
+		w.Header().Set("Content-Length", "1000000000000")
+		buf := make([]byte, 64<<10)
+		for {
+			if _, err := w.Write(buf); err != nil {
+				ended <- struct{}{}
+				return
+			}
+		}
+	}
+}
+
+func TestStalledClientReleasesOrigin(t *testing.T) {
+	const slack = 2*testStallTimeout/stallChecks + time.Second
+	eachPath(t, func(t *testing.T, directIdle int) {
+		ended := make(chan struct{}, 1)
+		p := startBubbleProxy(t, directIdle, endlessOrigin(ended))
+
+		// These two stop reading from the socket.
+		h1 := p.dial(t, "http/1.1")
+		start := time.Now()
+		fmt.Fprintf(h1, rawGet, "/endless")
+		<-ended
+		within(t, testStallTimeout, slack, start)
+
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+		require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
+		for id := h2.get("/endless"); len(h2.resp(id).body) == 0; {
+			require.True(t, h2.readFrame())
+		}
+		start = time.Now()
+		<-ended
+		within(t, testStallTimeout, slack, start)
+
+		// This one reads, but never grants credit for the response.
+		h2 = newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
+		start = time.Now()
+		small, endless := h2.get("/"), h2.get("/endless")
+		for _, id := range []uint32{small, endless} {
+			r := h2.wait(id)
+			require.True(t, r.rst)
+			require.Equal(t, http2.ErrCodeInternal, r.rstCode)
+		}
+		<-ended
+		within(t, testStallTimeout, time.Second, start)
+		// Only the response has ended.
+		id := h2.get("/")
+		require.NoError(t, h2.fr.WriteWindowUpdate(id, 100))
+		require.Equal(t, "ok", string(h2.wait(id).body))
+	})
+}
+
+// A client that takes some data within each interval is slow, not stalled.
+func TestSlowClientIsNotStalled(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789abcdef"), 8<<10) // 128 KiB
+	eachPath(t, func(t *testing.T, directIdle int) {
+		p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = w.Write(body)
+		})
+
+		h1 := p.dial(t, "http/1.1")
+		require.NoError(t, h1.SetReadDeadline(time.Time{}))
+		fmt.Fprintf(h1, rawGet, "/")
+		br := bufio.NewReaderSize(h1, 16)
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		var got bytes.Buffer
+		for err == nil {
+			time.Sleep(testStallTimeout - time.Second)
+			_, err = io.CopyN(&got, resp.Body, 16<<10) // the largest TLS record
+		}
+		require.ErrorIs(t, err, io.EOF)
+		require.True(t, bytes.Equal(body, got.Bytes()))
+
+		conn := p.dial(t, "h2")
+		require.NoError(t, conn.SetReadDeadline(time.Time{}))
+		h2 := newRawH2ClientOn(t, conn, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
+		h2.autoWindow = false
+		require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
+		id := h2.get("/")
+		r := h2.resp(id)
+		for r.status == 0 {
+			require.True(t, h2.readFrame())
+		}
+		for !r.done {
+			time.Sleep(testStallTimeout - time.Second)
+			require.NoError(t, h2.fr.WriteWindowUpdate(id, 32<<10)) // more than a single write
+			for have := len(r.body); !r.done && len(r.body) < have+32<<10; {
+				require.True(t, h2.readFrame())
+			}
+		}
+		require.False(t, r.rst)
+		require.True(t, bytes.Equal(body, r.body))
+	})
+}
+
+func TestStallConnKeepsWriteDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		c := &stallConn{Conn: server, limit: testStallTimeout}
+		write := func(limit time.Duration) {
+			t.Helper()
+			start := time.Now()
+			_, err := c.Write([]byte("data"))
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			within(t, limit, 0, start)
+		}
+		require.NoError(t, c.SetWriteDeadline(time.Now().Add(time.Second)))
+		write(time.Second)
+		write(0)
+
+		// A new deadline applies to a write that already waits.
+		require.NoError(t, c.SetDeadline(time.Time{}))
+		time.AfterFunc(3*time.Second, func() { _ = c.SetWriteDeadline(aLongTimeAgo) })
+		write(3 * time.Second)
+
+		// None of these closed the connection.
+		require.NoError(t, c.SetWriteDeadline(time.Time{}))
+		go func() { _, _ = io.ReadFull(client, make([]byte, 4)) }()
+		_, err := c.Write([]byte("data"))
+		require.NoError(t, err)
+
+		write(testStallTimeout + testStallTimeout/stallChecks)
+		_, err = c.Write([]byte("data"))
+		require.True(t, errors.Is(err, io.ErrClosedPipe), "%v", err)
+	})
+}
+
+// gatedWriter is a response whose writes wait for the test, as they do for
+// flow-control credit.
+type gatedWriter struct {
+	http.ResponseWriter
+	gate    chan struct{}
+	expired chan struct{}
+	once    sync.Once
+}
+
+func newGatedWriter() *gatedWriter {
+	return &gatedWriter{gate: make(chan struct{}), expired: make(chan struct{})}
+}
+
+func (w *gatedWriter) Write(p []byte) (int, error) {
+	select {
+	case <-w.gate:
+		return len(p), nil
+	case <-w.expired:
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+
+func (w *gatedWriter) WriteHeader(int) { _, _ = w.Write(nil) }
+
+func (w *gatedWriter) SetWriteDeadline(t time.Time) error {
+	if t.Before(time.Now()) {
+		w.once.Do(func() { close(w.expired) })
+	}
+	return nil
+}
+
+// The servers send a response after others with priority. It is not stalled
+// while these move.
+func TestStallTimeoutAllowsForPriorities(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &Backend{ClientStallTimeout: testStallTimeout}
+		h := b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for {
+				if _, err := w.Write([]byte("data")); err != nil {
+					return
+				}
+			}
+		}), new(connActivity))
+		r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test/", nil)
+		require.NoError(t, err)
+		r.ProtoMajor = 3
+		first, second := newGatedWriter(), newGatedWriter()
+		var wg sync.WaitGroup
+		wg.Go(func() { h.ServeHTTP(first, r) })
+		wg.Go(func() { h.ServeHTTP(second, r) })
+		start := time.Now()
+		for time.Since(start) < 5*testStallTimeout {
+			time.Sleep(testStallTimeout / stallChecks / 2)
+			first.gate <- struct{}{}
+		}
+		select {
+		case <-second.expired:
+			t.Fatal("ended a response that waited for another")
+		default:
+		}
+		start = time.Now()
+		wg.Wait()
+		within(t, testStallTimeout, time.Second, start)
+	})
+}
+
+// HTTP/3 also applies flow control to the headers of informational responses.
+func TestStalledInformationalResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &Backend{ClientStallTimeout: testStallTimeout}
+		h := b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+		}), nil)
+		r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test/", nil)
+		require.NoError(t, err)
+		r.ProtoMajor = 3
+		start := time.Now()
+		h.ServeHTTP(newGatedWriter(), r)
+		within(t, testStallTimeout, 0, start)
+	})
+}
+
+// Tunnels can be silent or blocked for as long as their ends like.
+func TestTunnelHasNoStallTimeout(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	for _, terminate := range []bool{true, false} {
+		b := &Backend{TerminateTLS: terminate, ClientStallTimeout: testStallTimeout}
+		_, limited := b.replayConn(server, nil).(*proxy_router.PeekedConn).Conn.(*stallConn)
+		require.Equal(t, terminate, limited)
+	}
+}

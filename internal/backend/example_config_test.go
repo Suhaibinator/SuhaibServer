@@ -28,7 +28,7 @@ func TestShippedConfiguration(t *testing.T) {
 
 	cfg, err := config.LoadConfig(path)
 	require.NoError(t, err)
-	require.Equal(t, 4096, cfg.SniSniffer.MaxReadSize)
+	require.Equal(t, 16384, cfg.SniSniffer.MaxReadSize)
 	require.Equal(t, 5*time.Second, cfg.SniSniffer.Timeout.Duration)
 	require.Len(t, cfg.Backends, 2)
 	plans, err := cfg.ResolveBackendHooks()

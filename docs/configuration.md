@@ -23,8 +23,10 @@ CLI cannot resolve hook handlers from an embedding application.
 | `HttpsPort` | `"443"` | 0–65535 |
 | `ReusePort` | `false` | Linux only. Incompatible with ACME. |
 | `CertsPath` | `/etc/certs` | Relative paths start at the process working directory. |
-| `SniSniffer.MaxReadSize` | 4096 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Allow more space for real clients. |
-| `SniSniffer.Timeout` | `5s` | A Go duration such as `500ms`. |
+| `SniSniffer.MaxReadSize` | 16384 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Real clients need more, above all to resume an mTLS session, because the ticket holds their certificate chain. |
+| `SniSniffer.Timeout` | `5s` | Time for the whole ClientHello. A Go duration such as `500ms`. |
+| `ClientIdleTimeout` | `2m` | Time without a request on an HTTP/1.1 or HTTP/2 connection. See [client timeouts](#client-timeouts). |
+| `ClientStallTimeout` | `5m` | Time that a client may leave response data waiting. |
 | `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
 | `TrustedProxies` | none | IP addresses and prefixes of [proxies in front](#behind-another-proxy-or-a-cdn). |
@@ -32,10 +34,43 @@ CLI cannot resolve hook handlers from an embedding application.
 | `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
-Setting either sniffer field to zero selects its default. Listener port
-`"0"` lets the OS choose an ephemeral port. Other listener ports must differ.
-An origin requires a host and port in the range 1–65535. Omit URL schemes,
-paths and ports from `OriginServer`.
+Setting a sniffer field or a client timeout to zero selects its default.
+Listener port `"0"` lets the OS choose an ephemeral port. Other listener ports
+must differ. An origin requires a host and port in the range 1–65535. Omit URL
+schemes, paths and ports from `OriginServer`.
+
+## Client timeouts
+
+Connections cost file descriptors and memory, and unfinished responses hold
+connections to the origin. These limits stop clients from keeping them without
+using them. A [reload](reload.md) applies changes to new connections.
+
+- `ClientIdleTimeout` closes HTTP/1.1 and HTTP/2 connections that have no
+  request in progress. If a load balancer or another proxy connects to
+  SuhaibServer, set it higher than the time for which that proxy keeps idle
+  connections. Otherwise, requests can fail now and then because the connection
+  closes just as they are sent.
+- `ClientStallTimeout` applies while response data waits for a client that takes
+  none of it. If the client has stopped reading, the connection closes. Over
+  HTTP/2 and HTTP/3, a client can also hold back a single response, and only
+  that response ends. Raise the setting for clients that pause downloads for
+  longer, such as media players or a restore that reads from the network. Below
+  a minute, it can cut off clients with very slow connections.
+
+Neither limits the total time. Long downloads continue as long as the client
+reads, and event streams, WebSockets and gRPC streams can be quiet for any
+time. TCP pass-through has no such limits.
+
+Some limits are fixed. A TLS handshake and an HTTP/1.1 request header have 10
+seconds each. An HTTP/3 connection closes after a minute without requests, or
+after 30 seconds if nothing arrives at all.
+
+Request bodies have no limit, because uploads and gRPC streams can pause. A
+client can also stay within all limits by reading a little from time to time. To
+protect a public server from clients that do this on purpose, limit the
+connections per client address in the firewall, for example with the `connlimit`
+match of iptables, or in a load balancer. Many users can share one address, so
+allow for more than one client needs.
 
 ## Client address headers
 
@@ -245,6 +280,14 @@ their address. The proxy now replaces these headers. If it runs behind another
 proxy or a CDN and your origins use them, add
 [`TrustedProxies`](#behind-another-proxy-or-a-cdn) when you upgrade. Otherwise,
 origins see the address of that proxy for every client.
+
+Files based on an earlier example set `SniSniffer.MaxReadSize` to 4096. Remove
+the setting or raise it to 16384. Clients that resume an mTLS session with a
+longer certificate chain are otherwise disconnected.
+
+Earlier versions kept idle connections and stalled responses for any time. Check
+the new [client timeouts](#client-timeouts) if a load balancer connects to
+SuhaibServer or if clients pause downloads for minutes.
 
 ## Embed from Go
 

@@ -14,7 +14,9 @@ Plain HTTP requests to any known hostname receive a permanent redirect to
 HTTPS, including when the backend uses TCP pass-through. The redirect uses the
 HTTPS listener's port (omitting 443) and preserves the escaped path and query.
 Unknown hosts receive 404, and a request target that is neither a path nor an
-HTTP URL receives 400.
+HTTP URL receives 400. This listener gives a client 10 seconds to send a request
+and 10 seconds to read the response, and closes idle connections after 30
+seconds. For the HTTPS port, see [client timeouts](configuration.md#client-timeouts).
 
 Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 `server.Run` or `server.RunWithConfigFile` in an embedding application. Both

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/cryptobyte"
@@ -465,3 +466,30 @@ func TestSniSniffer_Timeout(t *testing.T) {
 	}
 }
 */
+
+// A client that sends one tiny record at a time must not renew the timeout.
+func TestSniffSNITimeoutCoversWholeHello(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for { // a ClientHello of 64 KiB, byte by byte
+				if _, err := client.Write([]byte{0x16, 3, 1, 0, 1, 1}); err != nil {
+					return
+				}
+				time.Sleep(time.Second)
+			}
+		}()
+		sniffer := SniSniffer{MaxReadSize: 16384, Timeout: 5 * time.Second}
+		start := time.Now()
+		if _, _, err := sniffer.SniffSNI(server); err == nil {
+			t.Error("expected an error")
+		}
+		if took := time.Since(start); took != sniffer.Timeout {
+			t.Errorf("took %v, want %v", took, sniffer.Timeout)
+		}
+		server.Close()
+		<-done
+	})
+}

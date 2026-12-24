@@ -190,7 +190,8 @@ type directH2Conn struct {
 	queuedControl     int    // control frames queued since then
 	werr              error  // output is over: failed, closed or lingering
 	workClosed        bool
-	largeBuffers      int // in use by streams; at most h2MaxLargeBuffers
+	largeBuffers      int       // in use by streams; at most h2MaxLargeBuffers
+	nextStall         time.Time // when to look for stalled streams, or zero
 
 	// Streams served by each path; read by tests and diagnostics.
 	fastStreams atomic.Uint64
@@ -199,8 +200,9 @@ type directH2Conn struct {
 	work        chan *h2Stream
 	idleWorkers atomic.Int32
 	workers     sync.WaitGroup
-	idleTicks   uint8  // owned by the backend monitor goroutine
-	lastServed  uint64 // likewise
+	idleTicks   uint8     // owned by the backend monitor goroutine
+	lastServed  uint64    // likewise
+	idleSince   time.Time // likewise
 }
 
 func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context, cancelConn context.CancelFunc, tlsConn *tls.Conn, cork *corkConn, state tls.ConnectionState, remoteIP string) {
@@ -219,6 +221,7 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		peerMaxFrame:   h2MinMaxFrameSize,
 		connRecvAvail:  h2ConnRecvWindow,
 		work:           make(chan *h2Stream),
+		idleSince:      time.Now(),
 	}
 	c.flowCond.L = &c.mu
 	c.wrCond.L = &c.mu
@@ -1193,6 +1196,7 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 		if n > 0 {
 			st.sendWindow -= n
 			c.connSendWindow -= n
+			st.blockedSince = time.Time{}
 			return int(n), nil
 		}
 		// Frames queued so far must reach the client before it can grant
@@ -1203,6 +1207,7 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 			}
 			continue
 		}
+		c.blockedLocked(st)
 		c.flowCond.Wait()
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -62,6 +63,7 @@ type h2Stream struct {
 	body         *h2Body
 	declBodyLen  int64
 	bodyBytes    int64
+	blockedSince time.Time // when it ran out of flow-control credit, or zero
 	cancel       func()
 
 	canceled     atomic.Bool

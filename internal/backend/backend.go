@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"go.uber.org/zap"
@@ -23,7 +24,12 @@ type Backend struct {
 	TCPSplice      bool
 	AdvertiseHTTP3 bool
 	TrustedProxies []netip.Prefix
-	UseMTLS        func(*url.URL) bool
+
+	// Limits on clients that keep a connection without using it. Zero means none.
+	ClientIdleTimeout  time.Duration // without a request
+	ClientStallTimeout time.Duration // without taking data that is ready for it
+
+	UseMTLS func(*url.URL) bool
 
 	TLSCertFile string
 	TLSKeyFile  string

@@ -77,10 +77,11 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 	b.startHTTP.Do(func() {
 		s := &backendHTTPServer{
 			server: &http.Server{
-				Handler:           b.newHTTPHandler(conn.LocalAddr()),
+				Handler:           b.limitStalls(b.newHTTPHandler(conn.LocalAddr()), nil),
 				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       b.ClientIdleTimeout,
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),
@@ -124,10 +125,11 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
 			server: &http.Server{
-				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
+				Handler:           plainHTTPHandler{next: b.limitStalls(b.newHTTPHandler(tlsConn.LocalAddr()), nil)},
 				ConnContext:       b.plainConnectionContext,
 				ConnState:         b.plainConnState,
 				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       b.ClientIdleTimeout,
 			},
 			listener: newConnectionListener(tlsConn.LocalAddr()),
 			done:     make(chan struct{}),
@@ -310,7 +312,8 @@ func shutdownHTTPServer(ctx context.Context, s *backendHTTPServer) error {
 // matters after hijacking, when net/http no longer cancels a stalled upgrade.
 func connectionContext(base context.Context, conn net.Conn) context.Context {
 	raw := conn.(*tls.Conn).NetConn().(*trackedConn)
-	return context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
+	ctx := context.WithValue(raw.ctx, connActivityKey{}, new(connActivity))
+	return context.WithValue(ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
 }
 
 type trackedConn struct {

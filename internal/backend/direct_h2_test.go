@@ -61,7 +61,11 @@ type rawH2Client struct {
 
 func newRawH2Client(t *testing.T, addr string, roots *x509.CertPool, settings ...http2.Setting) *rawH2Client {
 	t.Helper()
-	conn := dialDirectH1TLS(t, addr, roots, "h2")
+	return newRawH2ClientOn(t, dialDirectH1TLS(t, addr, roots, "h2"), settings...)
+}
+
+func newRawH2ClientOn(t *testing.T, conn *tls.Conn, settings ...http2.Setting) *rawH2Client {
+	t.Helper()
 	require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
 	_, err := io.WriteString(conn, http2.ClientPreface)
 	require.NoError(t, err)

@@ -31,7 +31,8 @@ func TestLoadConfigStrict(t *testing.T) {
 		}
 		if cfg.ReusePort || cfg.Backends[0].TCPSplice || cfg.Backends[0].OriginPort != "443" || cfg.HttpPort != "80" || cfg.HttpsPort != "443" ||
 			cfg.MaxIdleConns != 256 || cfg.MaxIdleConnsPerHost != 128 ||
-			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 4096 || cfg.SniSniffer.Timeout.Duration != 5*time.Second {
+			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 16384 || cfg.SniSniffer.Timeout.Duration != 5*time.Second ||
+			cfg.ClientIdleTimeout.Duration != 2*time.Minute || cfg.ClientStallTimeout.Duration != 5*time.Minute {
 			t.Fatalf("unexpected settings: %+v", cfg)
 		}
 	}
@@ -68,6 +69,8 @@ func TestInvalidConfigurations(t *testing.T) {
 		{"SniSniffer.MaxReadSize", "SniSniffer: {MaxReadSize: -1}"},
 		{"SniSniffer.MaxReadSize", "SniSniffer: {MaxReadSize: 61}"},
 		{"SniSniffer.Timeout", "SniSniffer: {Timeout: -1s}"},
+		{"ClientIdleTimeout", "ClientIdleTimeout: -1s"},
+		{"ClientStallTimeout", "ClientStallTimeout: -1s"},
 		{"MaxIdleConns", "MaxIdleConns: -1"},
 		{"MaxIdleConnsPerHost", "MaxIdleConnsPerHost: -1"},
 		{"LogLevel", "LogLevel: noisy"},

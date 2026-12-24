@@ -12,5 +12,5 @@ func (b *Backend) HTTP3Handler(ctx context.Context) http.Handler {
 		b.metrics.activeHTTP.Add(1)
 		context.AfterFunc(ctx, func() { b.metrics.activeHTTP.Add(-1) })
 	}
-	return http.HandlerFunc(b.serveHTTP)
+	return b.limitStalls(http.HandlerFunc(b.serveHTTP), new(connActivity))
 }
