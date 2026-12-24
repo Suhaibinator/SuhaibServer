@@ -5,6 +5,7 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 func main() {
 	origin := flag.String("origin", "http://origin:8080", "origin base URL")
 	targets := flag.String("targets", "", "comma-separated proxy base URLs")
+	ca := flag.String("ca", "/certs/bench.crt", "certificate the proxies use")
 	n := flag.Int("n", 2000, "requests per URL and protocol")
 	flag.Parse()
 
@@ -32,7 +34,15 @@ func main() {
 		want[p] = sha256.Sum256(b)
 	}
 
-	tlsCfg := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}
+	pem, err := os.ReadFile(*ca)
+	if err != nil {
+		fail("%v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		fail("no certificate in %s", *ca)
+	}
+	tlsCfg := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}
 	h2 := &http.Transport{TLSClientConfig: tlsCfg, ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 64}
 	h2.Protocols = new(http.Protocols)
 	h2.Protocols.SetHTTP2(true)

@@ -87,7 +87,9 @@ func startHTTPOrigin(t *testing.T, h http.HandlerFunc) (host, port string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	srv := &http.Server{Handler: h}
+	// Accept more than the proxy does, so that tests of the proxy's limits
+	// cannot pass because of the origin's.
+	srv := &http.Server{Handler: h, MaxHeaderBytes: 8 << 20}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	host, port, _ = net.SplitHostPort(ln.Addr().String())
@@ -312,11 +314,12 @@ func TestDirectH2ShutdownWritesQueuedResponse(t *testing.T) {
 // A client may finish sending before it reads. With downloads filling the
 // socket, uploads, new requests and resets must still be processed.
 func TestDirectH2ReaderNotBlockedByUnreadOutput(t *testing.T) {
-	var small, canceled atomic.Int32
+	var started, small, canceled atomic.Int32
 	var uploaded atomic.Int64
 	host, port := startHTTPOrigin(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/huge":
+			started.Add(1)
 			w.Header().Set("Content-Length", strconv.Itoa(1<<30))
 			chunk := make([]byte, 64<<10)
 			for r.Context().Err() == nil {
@@ -341,7 +344,7 @@ func TestDirectH2ReaderNotBlockedByUnreadOutput(t *testing.T) {
 	eventually(t, "output to back up", func() bool {
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
-		return sc.flushing && len(sc.wbuf) >= h2MaxPendingWrite
+		return started.Load() == 2 && sc.flushing && len(sc.wbuf) >= h2MaxPendingWrite
 	})
 
 	// Nothing below reads from the connection.
@@ -524,7 +527,9 @@ func TestDirectH2FinishedStreamFreesSlot(t *testing.T) {
 		}
 	})
 	var gate atomic.Pointer[writeGate]
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+	// Held streams wait for an origin connection, which saves opening 250.
+	d := &hangingDialer{} // until the connection ends
+	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{dial: d.dial, wrapConn: func(c net.Conn) net.Conn {
 		g := newWriteGate(c)
 		gate.Store(g)
 		return g
@@ -538,13 +543,14 @@ func TestDirectH2FinishedStreamFreesSlot(t *testing.T) {
 		defer sc.mu.Unlock()
 		return len(sc.streams)
 	}
-	for i := range h2MaxConcurrentStreams - 2 {
+	d.hang.Store(true)
+	for range h2MaxConcurrentStreams - 2 {
 		c.get("/hold")
-		if i%50 == 49 {
-			eventually(t, "held streams to open", func() bool { return open() == i+1 })
-		}
 	}
-	eventually(t, "held streams to open", func() bool { return open() == h2MaxConcurrentStreams-2 })
+	// All but one: the first takes the warm connection.
+	eventually(t, "held streams to dial", func() bool { return d.active.Load() == h2MaxConcurrentStreams-3 })
+	require.Equal(t, h2MaxConcurrentStreams-2, open())
+	d.hang.Store(false)
 
 	g := gate.Load()
 	g.hold(true)
@@ -1319,4 +1325,47 @@ func TestDirectH2RepeatedSetting(t *testing.T) {
 	}
 	require.Equal(t, 1000, len(r.body))
 	require.False(t, r.done)
+}
+
+// A stream that waits before the new flusher has taken the buffer must be
+// woken when it does, not when the write ends: the client may not be reading.
+func TestDirectH2WaiterWakesWhenBufferIsTaken(t *testing.T) {
+	host, port := startHTTPOrigin(t, echoRequest)
+	gates := make(chan *writeGate, 1)
+	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+		g := newWriteGate(c)
+		gates <- g
+		return g
+	}})
+	c := newRawH2Client(t, addr, roots)
+	require.Equal(t, 200, c.wait(c.get("/")).status)
+	sc, gate := onlyH2Conn(t, b), <-gates
+	eventually(t, "the connection to go quiet", func() bool {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		return !sc.flushing && sc.handlers == 0
+	})
+	gate.hold(true)
+
+	sc.mu.Lock()
+	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
+	sc.flushing = true // a flusher is about to start
+	sc.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		done <- sc.flushLocked()
+	}()
+	eventually(t, "the waiter to block", func() bool { return countStacks("sync.(*Cond).Wait", "flushLocked") > 0 })
+	sc.mu.Lock()
+	sc.spawnFlusherLocked()
+	sc.mu.Unlock()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiter slept through the flusher taking its frames")
+	}
+	eventually(t, "the held write", gate.blocked)
 }

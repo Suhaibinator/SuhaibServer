@@ -56,6 +56,8 @@ services:
 
   client:
     build: { context: .., dockerfile: bench/Dockerfile.client }
+    volumes:
+      - ./.work/certs/bench.crt:/certs/bench.crt:ro
     cpuset: "5-10"
     ulimits:
       nofile: { soft: 65536, hard: 65536 }

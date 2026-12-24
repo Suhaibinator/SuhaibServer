@@ -1358,6 +1358,9 @@ func (c *directH2Conn) writePendingLocked(limit int) error {
 		c.wspare = nil
 		c.flushGen++
 		c.queuedControl = 0
+		// Wake streams waiting for their frames to be taken. The write can
+		// block for as long as the client does not read.
+		c.wrCond.Broadcast()
 		c.mu.Unlock()
 		_, err := c.tlsConn.Write(buf)
 		c.mu.Lock()
