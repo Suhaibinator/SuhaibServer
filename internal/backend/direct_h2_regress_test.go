@@ -240,6 +240,11 @@ func TestDirectH2ShutdownKeepsSlowDownloads(t *testing.T) {
 		for i := range ids {
 			ids[i] = c.get("/big")
 		}
+		// Shutdown rightly refuses requests the server has not read yet.
+		sc := onlyH2Conn(t, b)
+		eventually(t, "the server to start every request", func() bool {
+			return sc.fastStreams.Load()+sc.slowStreams.Load() == uint64(len(ids))
+		})
 		for c.resp(ids[0]).status == 0 {
 			require.True(t, c.readFrame())
 		}
@@ -1090,7 +1095,7 @@ func TestDirectImplicitGzip(t *testing.T) {
 				}
 			}
 		}
-		_, slow := h2PathCounts(dirB)
+		_, slow := h2PathCounts(dirB, dirC.conn)
 		require.Zero(t, slow, "none of these may need the handler path")
 	})
 	t.Run("h1", func(t *testing.T) {

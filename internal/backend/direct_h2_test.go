@@ -208,12 +208,17 @@ func h2Conns(b *Backend) []*directH2Conn {
 	return out
 }
 
-func h2PathCounts(b *Backend) (fast, slow uint64) {
+// h2PathCounts returns how many streams of one client connection took the
+// fast path and how many the handler path. It leaves out other connections,
+// such as an earlier subtest's, because the backend forgets those some time
+// after their clients close them.
+func h2PathCounts(b *Backend, client net.Conn) (fast, slow uint64) {
 	for _, c := range h2Conns(b) {
-		fast += c.fastStreams.Load()
-		slow += c.slowStreams.Load()
+		if c.remoteAddr == client.LocalAddr().String() {
+			return c.fastStreams.Load(), c.slowStreams.Load()
+		}
 	}
-	return
+	return 0, 0
 }
 
 // echoRequestHandler reports everything the origin saw about the request.
@@ -473,10 +478,10 @@ func TestDirectH2DifferentialAgainstNetHTTP(t *testing.T) {
 			stdC := newRawH2Client(t, stdAddr, stdRoots)
 			dirC := newRawH2Client(t, dirAddr, dirRoots)
 			for i, st := range tc.steps {
-				fast0, slow0 := h2PathCounts(dirB)
+				fast0, slow0 := h2PathCounts(dirB, dirC.conn)
 				want := runH2Step(t, stdC, st)
 				got := runH2Step(t, dirC, st)
-				fast1, slow1 := h2PathCounts(dirB)
+				fast1, slow1 := h2PathCounts(dirB, dirC.conn)
 				if st.wantFast {
 					require.Equal(t, fast0+1, fast1, "step %d should use the fast path", i)
 				}
@@ -634,7 +639,7 @@ func TestDirectNginxStyleOriginResponse(t *testing.T) {
 		r := c.wait(c.send(h2Req("HEAD", "/h", ae), true))
 		require.Equal(t, 200, r.status)
 		require.Empty(t, r.body)
-		fast, slow := h2PathCounts(b)
+		fast, slow := h2PathCounts(b, c.conn)
 		return normalizeH2Header(t, hdr, false), origin, fast, slow
 	}
 	t.Run("h2", func(t *testing.T) {
@@ -787,7 +792,7 @@ func TestDirectH2HTTP2TransportEndToEnd(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
-	fast, slow := h2PathCounts(b)
+	fast, slow := h2PathCounts(b, conn)
 	require.Equal(t, uint64(200), fast, "Go's client sends accept-encoding: gzip, so every GET qualifies")
 	require.Zero(t, slow)
 	// The direct origin pool is reused across streams.
