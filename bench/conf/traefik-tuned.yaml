@@ -1,0 +1,19 @@
+# "traefik tuned": adds Traefik's faster forwarding path, FastProxy, which is
+# opt-in and marked experimental, and an origin pool as large as the other
+# tuned proxies'.
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+log:
+  level: ERROR
+entryPoints:
+  websecure:
+    address: ":443"
+serversTransport:
+  maxIdleConnsPerHost: 512
+experimental:
+  fastProxy: {}
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yaml
+    watch: false

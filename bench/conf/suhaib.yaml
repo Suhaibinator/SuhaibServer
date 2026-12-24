@@ -1,5 +1,6 @@
-# One configuration for both SuhaibServer builds; each container answers
-# for its own service name as the SNI hostname.
+# One configuration for every SuhaibServer container; each answers for its own
+# service name as the SNI hostname. suhaib-default leaves out the opt-in
+# DirectHTTPMaxIdle and so forwards on the standard path.
 HttpsPort: "443"
 HttpPort: "80"
 LogLevel: error
@@ -12,6 +13,12 @@ Backends:
     OriginServer: origin
     OriginPort: "8080"
     DirectHTTPMaxIdle: 512
+  - Hostname: suhaib-default
+    TerminateTLS: true
+    TlsCertFile: /certs/bench.crt
+    TlsKeyFile: /certs/bench.key
+    OriginServer: origin
+    OriginPort: "8080"
   - Hostname: suhaib-base
     TerminateTLS: true
     TlsCertFile: /certs/bench.crt

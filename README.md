@@ -34,6 +34,27 @@ Terminating hosts accept HTTP/1.0, HTTP/1.1 and HTTP/2 over TCP. To add HTTP/3, 
 
 ---
 
+## Performance
+
+With [direct HTTP forwarding](docs/configuration.md#direct-http-forwarding) enabled, SuhaibServer served 1.3–2.5× as many requests per second as NGINX and 1.8–7.2× as many as Traefik on the same single CPU.
+
+| Requests per second | SuhaibServer | NGINX 1.31 | Traefik 3.8 | vs NGINX | vs Traefik |
+|---|---:|---:|---:|---:|---:|
+| HTTP/2, 1 KiB | **31,853** | 20,041 | 8,470 | 1.6× | 3.8× |
+| HTTP/2, 1 KiB, 10 streams per connection | **62,398** | 26,418 | 8,714 | 2.4× | 7.2× |
+| HTTP/2, 64 KiB | **15,062** | 5,950 | 4,484 | 2.5× | 3.4× |
+| HTTP/1.1, 1 KiB | **36,080** | 27,965 | 13,441 | 1.3× | 2.7× |
+| HTTP/1.1, 64 KiB | **12,507** | 9,916 | 6,779 | 1.3× | 1.8× |
+
+Each proxy terminated TLS 1.3 in front of the same HTTP/1.1 origin. NGINX and Traefik were each measured with a typical and a tuned configuration, and the table shows whichever was faster. Values are medians of three rounds on a 4-CPU cloud VM, so expect different absolute numbers on your hardware.
+
+- **The fast path is opt-in.** Set `DirectHTTPMaxIdle` on the backend. It covers GET and HEAD requests to a single plain HTTP origin. With the default settings, throughput is similar to Traefik's and 0.4–0.7× NGINX's.
+- **NGINX has lower latency under light load.** At a fixed 5,000 requests per second, p95 was 0.64 ms for tuned NGINX, 1.09 ms for SuhaibServer and 7.04 ms for tuned Traefik.
+
+See [all results and how to reproduce them](docs/benchmarks.md).
+
+---
+
 ## Why SuhaibServer?
 - **Fine-Grained mTLS Control**: Most reverse proxies only allow mTLS to be toggled on or off globally or at best at the server block level. SuhaibServer’s per-route customization puts you in full control.  
 - **SNI-First Logic**: Routing is decided purely on the SNI before any additional overhead—perfect for multi-tenant or complex architectures.  
