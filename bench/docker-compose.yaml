@@ -27,6 +27,7 @@ services:
   suhaib:
     <<: *proxy
     image: suhaibbench-server:branch
+    environment: { BENCH_DEBUG_ADDR: ":6060" }
     volumes:
       - ./conf/suhaib.yaml:/etc/suhaibserver/config.yaml:ro
       - ./.work/certs:/certs:ro
@@ -34,6 +35,7 @@ services:
   suhaib-base:
     <<: *proxy
     image: suhaibbench-server:base
+    environment: { BENCH_DEBUG_ADDR: ":6060" }
     volumes:
       - ./conf/suhaib.yaml:/etc/suhaibserver/config.yaml:ro
       - ./.work/certs:/certs:ro

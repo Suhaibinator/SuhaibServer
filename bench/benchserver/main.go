@@ -1,5 +1,6 @@
-// Command benchserver runs SuhaibServer with a loopback-only debug listener
-// that reports allocation counters and pprof profiles. It exists only for
+// Command benchserver runs SuhaibServer with a debug listener that reports
+// allocation counters and pprof profiles. It listens on loopback unless
+// BENCH_DEBUG_ADDR says otherwise, as the benchmark's containers do. It exists only for
 // the benchmark harness; the production binary has no debug endpoint.
 package main
 
@@ -29,7 +30,7 @@ func main() {
 	})
 	addr := os.Getenv("BENCH_DEBUG_ADDR")
 	if addr == "" {
-		addr = ":6060"
+		addr = "127.0.0.1:6060"
 	}
 	go func() { _ = http.ListenAndServe(addr, nil) }()
 
