@@ -26,10 +26,19 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-// h2BackendOptions adjusts the sockets on either side of a direct backend.
+// h2BackendOptions adjusts a direct backend and the sockets on either side.
 type h2BackendOptions struct {
 	dial     func(ctx context.Context, network, addr string) (net.Conn, error)
 	wrapConn func(net.Conn) net.Conn // client connections, below TLS
+	policy   *directPolicy           // must keep the backend off the direct path
+}
+
+// directPolicy is what the direct path does not implement.
+type directPolicy struct {
+	mtls       bool
+	mtlsPolicy *config.MTLSPolicy
+	hooks      config.BackendHookPlan
+	metrics    bool
 }
 
 func startH2BackendOptions(t *testing.T, host, port string, o h2BackendOptions) (*Backend, string, *x509.CertPool) {
@@ -45,17 +54,30 @@ func startH2BackendOptions(t *testing.T, host, port string, o h2BackendOptions) 
 	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(certPEM)
-	b, err := NewBackendFromConfig(config.BackendConfig{
+	cfg := config.BackendConfig{
 		Hostname: "one.test", TerminateTLS: true, TLSCertFile: certFile, TLSKeyFile: keyFile,
 		OriginServer: host, OriginPort: port, DirectHTTPMaxIdle: 8,
-	}, config.BackendHookPlan{})
+	}
+	var policy directPolicy
+	if o.policy != nil {
+		policy = *o.policy
+	}
+	if policy.mtls {
+		cfg.MTLSEnabled, cfg.MTLSPolicy, cfg.RootCAFile = true, policy.mtlsPolicy, certFile
+	}
+	b, err := NewBackendFromConfig(cfg, policy.hooks)
 	require.NoError(t, err)
 	if o.dial == nil {
 		o.dial = dialLoopback
 	}
 	tr := &http.Transport{DialContext: o.dial}
 	b.SetOriginTransport(tr)
-	require.True(t, b.canServeDirectH1())
+	if policy.metrics {
+		b.metrics = &Metrics{}
+	}
+	if o.policy == nil {
+		require.True(t, b.canServeDirectH1())
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -240,6 +262,11 @@ func TestDirectH2ShutdownKeepsSlowDownloads(t *testing.T) {
 		for i := range ids {
 			ids[i] = c.get("/big")
 		}
+		// Shutdown rightly refuses requests the server has not read yet.
+		sc := onlyH2Conn(t, b)
+		eventually(t, "the server to start every request", func() bool {
+			return sc.fastStreams.Load()+sc.slowStreams.Load() == uint64(len(ids))
+		})
 		for c.resp(ids[0]).status == 0 {
 			require.True(t, c.readFrame())
 		}
@@ -1090,7 +1117,7 @@ func TestDirectImplicitGzip(t *testing.T) {
 				}
 			}
 		}
-		_, slow := h2PathCounts(dirB)
+		_, slow := h2PathCounts(dirB, dirC.conn)
 		require.Zero(t, slow, "none of these may need the handler path")
 	})
 	t.Run("h1", func(t *testing.T) {

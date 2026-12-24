@@ -134,6 +134,9 @@ func TestDirectH2LargeBodies(t *testing.T) {
 				require.True(t, bytes.Equal(want, r.body), "body of %d bytes differs", len(want))
 			}
 			require.LessOrEqual(t, c.maxData, h2DataChunk)
+			fast, slow := h2PathCounts(b, c.conn)
+			require.Equal(t, uint64(len(sizes)), fast)
+			require.Zero(t, slow)
 			eventually(t, "the large buffers to be returned", func() bool {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
@@ -143,8 +146,6 @@ func TestDirectH2LargeBodies(t *testing.T) {
 			eventually(t, "the connection to end", func() bool { return len(h2Conns(b)) == 0 })
 		})
 	}
-	fast, slow := h2PathCounts(b)
-	require.Zero(t, slow, "%d streams took the fast path", fast)
 }
 
 // Data the origin has sent is forwarded without waiting for the buffer to

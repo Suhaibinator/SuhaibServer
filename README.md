@@ -80,7 +80,7 @@ Provide the server certificate (`example.com.crt`), its private key (`example.co
 
 ### Build from source
 
-Use **Go 1.26.5 or newer** as specified in [go.mod](go.mod). The [Dockerfile](Dockerfile) uses a newer Go toolchain for container builds.
+Use **Go 1.26.12 or newer** as specified in [go.mod](go.mod), and with Go 1.27 use 1.27.5 or newer. Earlier releases have known vulnerabilities in the HTTP and TLS packages that this server uses. The [Dockerfile](Dockerfile) uses a newer Go toolchain for container builds.
 
 ```bash
 git clone https://github.com/Suhaibinator/SuhaibServer.git
