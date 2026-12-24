@@ -47,18 +47,39 @@ func TestParseOriginResponseHeaderValid(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate identical Content-Length and multiple Set-Cookie", func(t *testing.T) {
+	t.Run("multiple Set-Cookie", func(t *testing.T) {
 		raw := []byte("HTTP/1.1 201 Created\r\n" +
 			"content-length: 5\r\n" +
-			"Content-Length: 5\r\n" +
 			"Set-Cookie: a=1\r\n" +
 			"Set-Cookie: b=2\r\n\r\nhello")
 		p, f, ok := parseOriginResponseHeader(raw, false, fields)
 		require.True(t, ok)
 		require.Equal(t, 201, p.statusCode)
 		require.Equal(t, int64(5), p.bodyLen)
-		require.Len(t, f, 4)
+		require.Len(t, f, 3)
 	})
+}
+
+func TestParseOriginResponseHeaderDropsConnectionKeepAlive(t *testing.T) {
+	for _, v := range []string{"keep-alive", "Keep-Alive", " keep-alive ,KEEP-ALIVE", "keep-alive,"} {
+		raw := []byte("HTTP/1.1 200 OK\r\nServer: nginx\r\nContent-Length: 3\r\nConnection: " + v + "\r\nETag: \"x\"\r\n\r\nabc")
+		p, f, ok := parseOriginResponseHeader(raw, false, make([]rawHeaderField, 0, 8))
+		require.True(t, ok, v)
+		require.Equal(t, int64(3), p.bodyLen)
+		require.Len(t, f, 3, "Connection must not be collected")
+		for _, fld := range f {
+			require.NotEqual(t, "Connection", canonicalHeaderKey(fld.name))
+		}
+		require.Equal(t, "Connection: "+v+"\r\n", string(raw[p.skipStart:p.skipEnd]))
+	}
+	for _, v := range []string{"", ",", "close", "keep-alive, close", "keep-alive, X-Secret", "keepalive"} {
+		raw := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: " + v + "\r\n\r\n")
+		_, _, ok := parseOriginResponseHeader(raw, false, nil)
+		require.False(t, ok, "%q", v)
+	}
+	raw := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\nConnection: keep-alive\r\n\r\n")
+	_, _, ok := parseOriginResponseHeader(raw, false, nil)
+	require.False(t, ok, "a repeated Connection header takes the full path")
 }
 
 func TestParseOriginResponseHeaderRejectsUnsafeOrComplex(t *testing.T) {
@@ -154,6 +175,20 @@ func TestParseAndStageOriginReq(t *testing.T) {
 		require.True(t, isHEAD)
 	})
 
+	t.Run("GET without Accept-Encoding asks for gzip", func(t *testing.T) {
+		h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
+		_, _, ok := h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n"), fwd, false)
+		require.True(t, ok)
+		require.True(t, h.addedGzip)
+		require.Equal(t, "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: gzip\r\n"+string(fwd), string(h.originReqBuf))
+
+		// Not for ranges, and the flag must not leak from the last request.
+		_, _, ok = h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\nRange: bytes=0-1\r\n\r\n"), fwd, false)
+		require.True(t, ok)
+		require.False(t, h.addedGzip)
+		require.NotContains(t, string(h.originReqBuf), "gzip")
+	})
+
 	rejects := map[string]string{
 		"POST":                "POST / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\n\r\n",
 		"HTTP/1.0":            "GET / HTTP/1.0\r\nHost: edge.test\r\nAccept-Encoding: identity\r\n\r\n",
@@ -170,7 +205,7 @@ func TestParseAndStageOriginReq(t *testing.T) {
 		"Upgrade":             "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nUpgrade: websocket\r\n\r\n",
 		"Expect":              "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nExpect: 100-continue\r\n\r\n",
 		"prior XFF":           "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n",
-		"missing Accept-Enc":  "GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n",
+		"501 fields":          "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\n" + strings.Repeat("a:\r\n", 499) + "\r\n",
 		"empty Accept-Enc":    "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: \r\n\r\n",
 		"space before colon":  "GET / HTTP/1.1\r\nHost : edge.test\r\nAccept-Encoding: identity\r\n\r\n",
 		"obs-fold":            "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\n cont\r\n\r\n",

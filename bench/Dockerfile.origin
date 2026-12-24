@@ -1,0 +1,6 @@
+FROM nginx:stable-alpine
+# Deterministic bodies so every run serves identical bytes.
+RUN mkdir -p /srv && \
+    awk 'BEGIN { for (i = 0; i < 1024; i++) printf "%c", 65 + (i * 7) % 26 }' > /srv/1k.bin && \
+    awk 'BEGIN { for (i = 0; i < 65536; i++) printf "%c", 97 + (i * 13) % 26 }' > /srv/64k.bin
+COPY bench/conf/origin.conf /etc/nginx/nginx.conf

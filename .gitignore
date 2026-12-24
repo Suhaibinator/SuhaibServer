@@ -25,3 +25,7 @@ go.work.sum
 .env
 
 config.yaml
+
+# Benchmark scratch (certificates, baseline worktree, h2spec logs) and results
+bench/.work/
+bench/results/

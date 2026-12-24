@@ -74,11 +74,28 @@ an exclusively held origin connection. This lets the server reuse temporary
 request and header storage after forwarding finishes. A reused socket that
 fails before any response bytes arrive can be retried once on a new connection.
 Streaming responses and trailers use Go's regular response handling without
-sending a second request.
+sending a second request. An origin response header of `Connection:
+keep-alive`, which nginx and most HTTP/1.1 servers send, is dropped in place;
+any other `Connection` value takes the regular path.
 
-The standard proxy still handles uploads, upgrades, requests with hop-by-hop
-headers or an existing `X-Forwarded-For`, and GET requests that need Go's
-automatic gzip negotiation (no explicit `Accept-Encoding`). Request or
+On an eligible backend, the server also runs HTTP/2 connections itself
+instead of handing them to Go's HTTP/2 server. Each connection allows 250
+concurrent streams, advertises 1 MiB stream and connection receive windows
+and limits request header lists to 1 MiB and 500 fields, the same limits
+Go's server uses.
+Requests the direct path does not handle, such as uploads, run the regular
+proxy handler on the same connection, with the same request and response
+behavior as Go's HTTP/2 server. Bursts of streams the client resets
+immediately are limited, and a connection that keeps opening streams beyond
+the limit is closed with `ENHANCE_YOUR_CALM`. A client that sends control
+frames without reading the replies is disconnected once 10,000 are waiting.
+
+A GET without `Accept-Encoding` or `Range` is sent to the origin with
+`Accept-Encoding: gzip`, and a gzip response is decompressed for the client,
+as on the standard path.
+
+The standard proxy still handles uploads, upgrades and requests with
+hop-by-hop headers or an existing `X-Forwarded-For`. Request or
 completion hooks, metrics, an applicable environment proxy or a custom proxy
 selector also keep forwarding on the standard path. Direct reuse requires TCP
 socket checks available on Linux, macOS, DragonFly BSD, FreeBSD, NetBSD and

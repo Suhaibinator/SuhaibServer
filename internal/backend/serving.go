@@ -117,8 +117,9 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 	}
 }
 
-// handoffToPlainHTTP passes an already-handshaked TLS connection (HTTP/2 or an
-// HTTP/1.1 connection that sent a complex request) to net/http.Server.Serve.
+// handoffToPlainHTTP passes an already-handshaked TLS connection (an HTTP/1.1
+// connection that sent a complex request, or any connection without a usable
+// remote address) to net/http.Server.Serve.
 func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, state tls.ConnectionState, prefix []byte) error {
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
@@ -242,7 +243,15 @@ func (b *Backend) Shutdown(ctx context.Context) error {
 			_ = h.tlsConn.Close()
 		}
 	}
+	h2conns := make([]*directH2Conn, 0, len(b.directH2Conns))
+	for c := range b.directH2Conns {
+		h2conns = append(h2conns, c)
+	}
 	b.directMu.Unlock()
+	// Send GOAWAY outside directMu: it may block on a slow client.
+	for _, c := range h2conns {
+		go c.startGracefulShutdown()
+	}
 
 	// Don't start servers on a backend that never received a connection.
 	b.startHTTP.Do(func() {})
@@ -268,6 +277,9 @@ func (b *Backend) Shutdown(ctx context.Context) error {
 		b.directMu.Lock()
 		for h := range b.directConns {
 			h.forceClose()
+		}
+		for c := range b.directH2Conns {
+			c.forceClose()
 		}
 		b.directMu.Unlock()
 		<-done

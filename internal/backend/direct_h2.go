@@ -1,0 +1,1496 @@
+package backend
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Direct HTTP/2 connection loop.
+//
+// For backends that qualify for direct forwarding (see canServeDirectH1), a
+// connection that negotiates ALPN "h2" is served here instead of being handed
+// to net/http's HTTP/2 server. One reader goroutine parses frames and keeps
+// connection state. Streams run on a small set of reusable per-connection
+// worker goroutines. Simple bodyless GET/HEAD requests are forwarded straight
+// to the origin over the direct HTTP/1.1 pool with no per-request allocations;
+// every other stream is served in-process through an http.ResponseWriter
+// adapter that calls the backend's normal handler. An HTTP/2 connection cannot
+// be handed to another server partway through (HPACK state would be lost), so
+// both kinds of stream share this connection.
+//
+// Frames from all streams are appended to one pending buffer. The first
+// goroutine to find no write in progress becomes the flusher and writes the
+// buffer, and any frames appended meanwhile, to the TLS connection. Under
+// load this coalesces frames from many streams into large writes. The reader
+// never writes to or waits for the socket itself: a client may finish sending
+// before it reads, so blocking the reader on output could deadlock both ends.
+
+const (
+	h2ClientPreface        = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+	h2FrameHeaderLen       = 9
+	h2MinMaxFrameSize      = 16384
+	h2MaxFrameSizeLimit    = 1<<24 - 1
+	h2MaxWindow            = 1<<31 - 1
+	h2DefaultWindow        = 65535
+	h2MaxConcurrentStreams = 250
+	h2StreamRecvWindow     = 1 << 20
+	h2ConnRecvWindow       = 1 << 20
+	h2MaxHeaderListSize    = http.DefaultMaxHeaderBytes
+	// Encoded header blocks larger than this end the connection; it bounds
+	// the memory a CONTINUATION sequence can pin.
+	h2MaxHeaderBlock = h2MaxHeaderListSize + 64<<10
+	// Requests whose decoded header list exceeds this take the handler path,
+	// matching the direct HTTP/1.1 4 KiB header limit in spirit.
+	h2MaxFastHeaderList = 8 << 10
+	// Pending output beyond this makes writers wait for the flusher.
+	h2MaxPendingWrite = 64 << 10
+	h2ReadBufSize     = h2MinMaxFrameSize + h2FrameHeaderLen + 4096
+	// DATA payload per frame so a frame fills exactly one 16 KiB TLS record.
+	h2DataChunk         = h2MinMaxFrameSize - h2FrameHeaderLen
+	h2PrefaceTimeout    = directH1ReadHeaderTimeout
+	h2WindowUpdateBatch = 16 << 10
+
+	// The next three match net/http's HTTP/2 server.
+	h2MaxHeaderFields  = 500
+	h2MaxSettings      = 100
+	h2MaxQueuedControl = 10000
+	// After the last frame the server keeps reading this long (or until the
+	// client closes) before closing the socket. Closing with client frames
+	// still in flight would make the kernel reset the connection and discard
+	// response bytes the client has not read yet. net/http waits as long.
+	h2LingerTimeout = time.Second
+	// A stream that flushes for the others stops after this many writes and
+	// hands the rest to a separate goroutine, so its own work can continue.
+	h2MaxInlineFlushes = 4
+)
+
+const (
+	h2FrameData         = 0x0
+	h2FrameHeaders      = 0x1
+	h2FramePriority     = 0x2
+	h2FrameRSTStream    = 0x3
+	h2FrameSettings     = 0x4
+	h2FramePushPromise  = 0x5
+	h2FramePing         = 0x6
+	h2FrameGoAway       = 0x7
+	h2FrameWindowUpdate = 0x8
+	h2FrameContinuation = 0x9
+)
+
+const (
+	h2FlagEndStream  = 0x1
+	h2FlagAck        = 0x1
+	h2FlagEndHeaders = 0x4
+	h2FlagPadded     = 0x8
+	h2FlagPriority   = 0x20
+)
+
+const (
+	h2SettingHeaderTableSize       = 0x1
+	h2SettingEnablePush            = 0x2
+	h2SettingMaxConcurrentStreams  = 0x3
+	h2SettingInitialWindowSize     = 0x4
+	h2SettingMaxFrameSize          = 0x5
+	h2SettingMaxHeaderListSize     = 0x6
+	h2SettingEnableConnectProtocol = 0x8
+	h2SettingNoRFC7540Priorities   = 0x9
+)
+
+type h2ErrCode uint32
+
+const (
+	h2ErrNo              h2ErrCode = 0x0
+	h2ErrProtocol        h2ErrCode = 0x1
+	h2ErrInternal        h2ErrCode = 0x2
+	h2ErrFlowControl     h2ErrCode = 0x3
+	h2ErrStreamClosed    h2ErrCode = 0x5
+	h2ErrFrameSize       h2ErrCode = 0x6
+	h2ErrRefusedStream   h2ErrCode = 0x7
+	h2ErrCancel          h2ErrCode = 0x8
+	h2ErrCompression     h2ErrCode = 0x9
+	h2ErrEnhanceYourCalm h2ErrCode = 0xb
+)
+
+type h2ConnError struct {
+	code   h2ErrCode
+	reason string
+}
+
+func (e h2ConnError) Error() string { return "http2: connection error: " + e.reason }
+
+var (
+	errH2StreamReset = errors.New("http2: stream reset")
+	errH2ConnClosed  = errors.New("http2: connection closed")
+)
+
+// directH2Conn owns one HTTP/2 client connection on the direct path.
+type directH2Conn struct {
+	b          *Backend
+	tlsConn    *tls.Conn
+	state      tls.ConnectionState
+	ctx        context.Context // canceled when the connection is torn down
+	cancel     context.CancelFunc
+	baseCtx    context.Context // ctx plus the values net/http handlers expect
+	remoteIP   []byte
+	remoteAddr string
+	altSvc     []byte
+	handler    http.Handler
+
+	// Owned by the reader goroutine.
+	rbuf      []byte
+	rstart    int
+	rend      int
+	dec       hpackDecoder
+	hdrBlock  []byte
+	hdrStream uint32
+	hdrFlags  byte
+	hdrSelfDp bool
+
+	mu       sync.Mutex
+	flowCond sync.Cond // send window, reset or close
+	wrCond   sync.Cond // flusher finished a pass
+	doneCond sync.Cond // last handler finished
+	// Guarded by mu.
+	streams           map[uint32]*h2Stream // open or half-closed streams
+	maxClientStreamID uint32
+	handlers          int // running handlers, including reset streams
+	pending           []*h2Stream
+	connSendWindow    int64
+	peerInitWindow    int64
+	peerMaxFrame      int
+	connRecvAvail     int64
+	connRecvUnsent    int64
+	goAwaySent        bool
+	lastStreamID      uint32
+	lingering         bool // output finished; reading until the client closes
+	closed            bool
+	sentTableUpdate   bool
+	wbuf              []byte
+	wspare            []byte
+	flushing          bool
+	flushGen          uint64 // incremented whenever a flusher takes wbuf
+	queuedControl     int    // control frames queued since then
+	werr              error  // output is over: failed, closed or lingering
+	workClosed        bool
+
+	// Streams served by each path; read by tests and diagnostics.
+	fastStreams atomic.Uint64
+	slowStreams atomic.Uint64
+
+	work        chan *h2Stream
+	idleWorkers atomic.Int32
+	workers     sync.WaitGroup
+	idleTicks   uint8  // owned by the backend monitor goroutine
+	lastServed  uint64 // likewise
+}
+
+func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context, cancelConn context.CancelFunc, tlsConn *tls.Conn, state tls.ConnectionState, remoteIP string) {
+	c := &directH2Conn{
+		b:              b,
+		tlsConn:        tlsConn,
+		state:          state,
+		ctx:            connCtx,
+		cancel:         cancelConn,
+		remoteIP:       []byte(remoteIP),
+		streams:        make(map[uint32]*h2Stream),
+		connSendWindow: h2DefaultWindow,
+		peerInitWindow: h2DefaultWindow,
+		peerMaxFrame:   h2MinMaxFrameSize,
+		connRecvAvail:  h2ConnRecvWindow,
+		work:           make(chan *h2Stream),
+	}
+	c.flowCond.L = &c.mu
+	c.wrCond.L = &c.mu
+	c.doneCond.L = &c.mu
+	c.dec.init(hpackDefaultTableSize)
+	if ra := tlsConn.RemoteAddr(); ra != nil {
+		c.remoteAddr = ra.String()
+	}
+	la := tlsConn.LocalAddr()
+	if b.AdvertiseHTTP3 && la != nil {
+		if _, port, err := net.SplitHostPort(la.String()); err == nil && port != "" {
+			c.altSvc = []byte(`h3=":` + port + `"; ma=86400`)
+		}
+	}
+	c.handler = b.newHTTPHandler(la)
+	base := context.WithValue(connCtx, http.ServerContextKey, directH2ServerIdentity)
+	c.baseCtx = context.WithValue(base, http.LocalAddrContextKey, la)
+
+	b.directMu.Lock()
+	if b.draining.Load() {
+		b.directMu.Unlock()
+		_ = tlsConn.Close()
+		return
+	}
+	if b.directH2Conns == nil {
+		b.directH2Conns = make(map[*directH2Conn]struct{})
+	}
+	b.directH2Conns[c] = struct{}{}
+	b.ensureDirectMonitorLocked()
+	b.directMu.Unlock()
+
+	stop := context.AfterFunc(parent, c.forceClose)
+	graceful := c.serve()
+	stop()
+
+	c.teardown(graceful)
+	b.directMu.Lock()
+	delete(b.directH2Conns, c)
+	b.directMu.Unlock()
+}
+
+// directH2ServerIdentity marks requests as served by an HTTP server, so code
+// that checks http.ServerContextKey (for example to panic with
+// http.ErrAbortHandler) behaves as it does under net/http.
+var directH2ServerIdentity = &http.Server{}
+
+// serve runs the reader loop. It reports true when the connection finished
+// gracefully (all output sent, then closed by the client or the linger
+// timeout) rather than through an error.
+func (c *directH2Conn) serve() bool {
+	c.mu.Lock()
+	c.wbuf = appendH2ServerPreface(c.wbuf[:0])
+	err := c.flushLocked()
+	c.mu.Unlock()
+	if err != nil {
+		return false
+	}
+
+	c.rbuf = make([]byte, h2ReadBufSize)
+	_ = c.tlsConn.SetReadDeadline(time.Now().Add(h2PrefaceTimeout))
+	if err := c.fill(len(h2ClientPreface)); err != nil {
+		return false
+	}
+	if string(c.rbuf[c.rstart:c.rstart+len(h2ClientPreface)]) != h2ClientPreface {
+		c.goAway(h2ErrProtocol)
+		return false
+	}
+	c.rstart += len(h2ClientPreface)
+
+	first := true
+	for {
+		typ, flags, sid, payload, err := c.readFrame()
+		if err != nil {
+			var ce h2ConnError
+			if errors.As(err, &ce) {
+				c.goAway(ce.code)
+				return false
+			}
+			return c.isLingering()
+		}
+		if first {
+			if typ != h2FrameSettings || flags&h2FlagAck != 0 {
+				c.goAway(h2ErrProtocol)
+				return false
+			}
+			first = false
+			c.mu.Lock()
+			if !c.lingering {
+				_ = c.tlsConn.SetReadDeadline(time.Time{})
+			}
+			c.mu.Unlock()
+		}
+		if stop, graceful := c.shouldStop(); stop {
+			if graceful {
+				c.drainInput()
+			}
+			return graceful
+		}
+		if err := c.processFrame(typ, flags, sid, payload); err != nil {
+			var ce h2ConnError
+			if errors.As(err, &ce) {
+				c.goAway(ce.code)
+			}
+			return false
+		}
+	}
+}
+
+// shouldStop reports whether the reader should stop processing frames, and
+// whether that is because all output has been sent.
+func (c *directH2Conn) shouldStop() (stop, graceful bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return true, false
+	}
+	if c.lingering {
+		return true, true
+	}
+	// A client that makes the server queue replies without reading them is
+	// trying to exhaust memory. Like net/http, just close.
+	return c.queuedControl > h2MaxQueuedControl, false
+}
+
+func (c *directH2Conn) isLingering() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lingering
+}
+
+// drainInput discards input until the client closes the connection or the
+// read deadline set by finishOutput passes.
+func (c *directH2Conn) drainInput() {
+	for {
+		if _, err := c.tlsConn.Read(c.rbuf); err != nil {
+			return
+		}
+	}
+}
+
+// unlockFlush releases c.mu after writing queued frames. It may wait for the
+// socket, so the reader and request-body readers use unlockQueued instead.
+func (c *directH2Conn) unlockFlush() {
+	_ = c.flushLocked()
+	c.mu.Unlock()
+}
+
+// unlockQueued releases c.mu and leaves queued frames to another goroutine.
+func (c *directH2Conn) unlockQueued() {
+	c.startFlusherLocked()
+	c.mu.Unlock()
+}
+
+// fill ensures at least need bytes are buffered after rstart.
+func (c *directH2Conn) fill(need int) error {
+	for c.rend-c.rstart < need {
+		if len(c.rbuf)-c.rstart < need {
+			copy(c.rbuf, c.rbuf[c.rstart:c.rend])
+			c.rend -= c.rstart
+			c.rstart = 0
+		}
+		n, err := c.tlsConn.Read(c.rbuf[c.rend:])
+		c.rend += n
+		if err != nil {
+			if c.rend-c.rstart >= need {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// readFrame returns the next frame. The payload is valid until the next call.
+func (c *directH2Conn) readFrame() (typ, flags byte, sid uint32, payload []byte, err error) {
+	if c.rstart == c.rend {
+		c.rstart, c.rend = 0, 0
+	}
+	if err = c.fill(h2FrameHeaderLen); err != nil {
+		return
+	}
+	hdr := c.rbuf[c.rstart : c.rstart+h2FrameHeaderLen]
+	length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+	typ, flags = hdr[3], hdr[4]
+	sid = binary.BigEndian.Uint32(hdr[5:]) & 0x7fffffff
+	if length > h2MinMaxFrameSize {
+		err = h2ConnError{h2ErrFrameSize, "frame too large"}
+		return
+	}
+	if err = c.fill(h2FrameHeaderLen + length); err != nil {
+		return
+	}
+	start := c.rstart + h2FrameHeaderLen
+	payload = c.rbuf[start : start+length]
+	c.rstart = start + length
+	return
+}
+
+func (c *directH2Conn) processFrame(typ, flags byte, sid uint32, p []byte) error {
+	if c.hdrStream != 0 && (typ != h2FrameContinuation || sid != c.hdrStream) {
+		return h2ConnError{h2ErrProtocol, "expected CONTINUATION"}
+	}
+	switch typ {
+	case h2FrameData:
+		return c.processData(flags, sid, p)
+	case h2FrameHeaders:
+		return c.processHeaders(flags, sid, p)
+	case h2FrameContinuation:
+		if c.hdrStream == 0 {
+			return h2ConnError{h2ErrProtocol, "unexpected CONTINUATION"}
+		}
+		if len(c.hdrBlock)+len(p) > h2MaxHeaderBlock {
+			return h2ConnError{h2ErrEnhanceYourCalm, "header block too large"}
+		}
+		c.hdrBlock = append(c.hdrBlock, p...)
+		if flags&h2FlagEndHeaders == 0 {
+			return nil
+		}
+		id := c.hdrStream
+		c.hdrStream = 0
+		err := c.onHeaderBlock(id, c.hdrFlags&h2FlagEndStream != 0, c.hdrSelfDp, c.hdrBlock)
+		if cap(c.hdrBlock) > 64<<10 {
+			c.hdrBlock = nil
+		} else {
+			c.hdrBlock = c.hdrBlock[:0]
+		}
+		return err
+	case h2FramePriority:
+		if sid == 0 {
+			return h2ConnError{h2ErrProtocol, "PRIORITY on stream 0"}
+		}
+		if len(p) != 5 {
+			c.writeRST(sid, h2ErrFrameSize)
+			return nil
+		}
+		if binary.BigEndian.Uint32(p)&0x7fffffff == sid {
+			c.resetStreamByID(sid, h2ErrProtocol)
+		}
+		return nil
+	case h2FrameRSTStream:
+		if sid == 0 {
+			return h2ConnError{h2ErrProtocol, "RST_STREAM on stream 0"}
+		}
+		if len(p) != 4 {
+			return h2ConnError{h2ErrFrameSize, "bad RST_STREAM length"}
+		}
+		c.mu.Lock()
+		defer c.unlockQueued()
+		if sid > c.maxClientStreamID {
+			return h2ConnError{h2ErrProtocol, "RST_STREAM on idle stream"}
+		}
+		if st := c.streams[sid]; st != nil {
+			c.resetStreamLocked(st, h2ErrCode(binary.BigEndian.Uint32(p)), false)
+		}
+		return nil
+	case h2FrameSettings:
+		return c.processSettings(flags, sid, p)
+	case h2FramePushPromise:
+		return h2ConnError{h2ErrProtocol, "PUSH_PROMISE from client"}
+	case h2FramePing:
+		if sid != 0 {
+			return h2ConnError{h2ErrProtocol, "PING on stream"}
+		}
+		if len(p) != 8 {
+			return h2ConnError{h2ErrFrameSize, "bad PING length"}
+		}
+		if flags&h2FlagAck != 0 {
+			return nil
+		}
+		c.mu.Lock()
+		c.wbuf = appendH2FrameHeader(c.wbuf, 8, h2FramePing, h2FlagAck, 0)
+		c.wbuf = append(c.wbuf, p...)
+		c.queuedControl++
+		c.unlockQueued()
+		return nil
+	case h2FrameGoAway:
+		if sid != 0 {
+			return h2ConnError{h2ErrProtocol, "GOAWAY on stream"}
+		}
+		if len(p) < 8 {
+			return h2ConnError{h2ErrFrameSize, "bad GOAWAY length"}
+		}
+		// A client GOAWAY only rules out server-initiated streams, which
+		// this server never opens. The client may still finish its streams
+		// or open more, and closes the connection when it is done.
+		return nil
+	case h2FrameWindowUpdate:
+		return c.processWindowUpdate(sid, p)
+	}
+	// Unknown and extension frame types (e.g. PRIORITY_UPDATE) are ignored.
+	return nil
+}
+
+func (c *directH2Conn) processSettings(flags byte, sid uint32, p []byte) error {
+	if sid != 0 {
+		return h2ConnError{h2ErrProtocol, "SETTINGS on stream"}
+	}
+	if flags&h2FlagAck != 0 {
+		if len(p) != 0 {
+			return h2ConnError{h2ErrFrameSize, "SETTINGS ACK with payload"}
+		}
+		return nil
+	}
+	if len(p)%6 != 0 {
+		return h2ConnError{h2ErrFrameSize, "bad SETTINGS length"}
+	}
+	if len(p)/6 > h2MaxSettings {
+		// Not in the RFC, but like net/http limit how much per-stream work
+		// one frame can ask for. Repeated parameters are valid and apply in
+		// order.
+		return h2ConnError{h2ErrProtocol, "oversized SETTINGS"}
+	}
+	c.mu.Lock()
+	defer c.unlockQueued()
+	for ; len(p) > 0; p = p[6:] {
+		id := binary.BigEndian.Uint16(p)
+		val := binary.BigEndian.Uint32(p[2:])
+		switch id {
+		case h2SettingEnablePush, h2SettingEnableConnectProtocol, h2SettingNoRFC7540Priorities:
+			if val > 1 {
+				return h2ConnError{h2ErrProtocol, "bad boolean setting"}
+			}
+		case h2SettingInitialWindowSize:
+			if val > h2MaxWindow {
+				return h2ConnError{h2ErrFlowControl, "bad INITIAL_WINDOW_SIZE"}
+			}
+			delta := int64(val) - c.peerInitWindow
+			c.peerInitWindow = int64(val)
+			for _, st := range c.streams {
+				st.sendWindow += delta
+				if st.sendWindow > h2MaxWindow {
+					return h2ConnError{h2ErrFlowControl, "window overflow"}
+				}
+			}
+			c.flowCond.Broadcast()
+		case h2SettingMaxFrameSize:
+			if val < h2MinMaxFrameSize || val > h2MaxFrameSizeLimit {
+				return h2ConnError{h2ErrProtocol, "bad MAX_FRAME_SIZE"}
+			}
+			c.peerMaxFrame = int(val)
+		}
+		// HEADER_TABLE_SIZE needs no action: the encoder never uses the
+		// dynamic table and resets its size to zero in the first block.
+	}
+	c.wbuf = appendH2FrameHeader(c.wbuf, 0, h2FrameSettings, h2FlagAck, 0)
+	c.queuedControl++
+	return nil
+}
+
+func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
+	if len(p) != 4 {
+		return h2ConnError{h2ErrFrameSize, "bad WINDOW_UPDATE length"}
+	}
+	inc := int64(binary.BigEndian.Uint32(p) & 0x7fffffff)
+	c.mu.Lock()
+	defer c.unlockQueued()
+	if sid == 0 {
+		if inc == 0 {
+			return h2ConnError{h2ErrProtocol, "zero WINDOW_UPDATE"}
+		}
+		c.connSendWindow += inc
+		if c.connSendWindow > h2MaxWindow {
+			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
+		}
+		c.flowCond.Broadcast()
+		return nil
+	}
+	st := c.streams[sid]
+	if st == nil {
+		if sid > c.maxClientStreamID {
+			return h2ConnError{h2ErrProtocol, "WINDOW_UPDATE on idle stream"}
+		}
+		return nil
+	}
+	if inc == 0 {
+		c.resetStreamLocked(st, h2ErrProtocol, true)
+		return nil
+	}
+	st.sendWindow += inc
+	if st.sendWindow > h2MaxWindow {
+		c.resetStreamLocked(st, h2ErrFlowControl, true)
+		return nil
+	}
+	c.flowCond.Broadcast()
+	return nil
+}
+
+// stripPadding validates and removes the PADDED and PRIORITY prefixes.
+func stripH2Padding(flags byte, p []byte, hasPriority bool) ([]byte, []byte, error) {
+	var pad int
+	if flags&h2FlagPadded != 0 {
+		if len(p) < 1 {
+			return nil, nil, h2ConnError{h2ErrFrameSize, "padded frame too short"}
+		}
+		pad = int(p[0])
+		p = p[1:]
+	}
+	var prio []byte
+	if hasPriority && flags&h2FlagPriority != 0 {
+		if len(p) < 5 {
+			return nil, nil, h2ConnError{h2ErrFrameSize, "HEADERS priority too short"}
+		}
+		prio = p[:5]
+		p = p[5:]
+	}
+	if pad > len(p) {
+		return nil, nil, h2ConnError{h2ErrProtocol, "padding exceeds payload"}
+	}
+	return p[:len(p)-pad], prio, nil
+}
+
+func (c *directH2Conn) processHeaders(flags byte, sid uint32, p []byte) error {
+	if sid == 0 || sid%2 == 0 {
+		return h2ConnError{h2ErrProtocol, "bad HEADERS stream id"}
+	}
+	frag, prio, err := stripH2Padding(flags, p, true)
+	if err != nil {
+		return err
+	}
+	// A stream that depends on itself is reset once its block is decoded.
+	selfDep := prio != nil && binary.BigEndian.Uint32(prio)&0x7fffffff == sid
+	if flags&h2FlagEndHeaders == 0 {
+		if len(frag) > h2MaxHeaderBlock {
+			return h2ConnError{h2ErrEnhanceYourCalm, "header block too large"}
+		}
+		c.hdrBlock = append(c.hdrBlock[:0], frag...)
+		c.hdrStream = sid
+		c.hdrFlags = flags
+		c.hdrSelfDp = selfDep
+		return nil
+	}
+	return c.onHeaderBlock(sid, flags&h2FlagEndStream != 0, selfDep, frag)
+}
+
+// h2DiscardSink decodes and drops a header block to keep HPACK state in sync.
+type h2DiscardSink struct{}
+
+func (h2DiscardSink) hpackField(_, _ []byte) error { return nil }
+
+var discardH2Fields hpackSink = h2DiscardSink{}
+
+func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block []byte) error {
+	c.mu.Lock()
+	existing := c.streams[sid]
+	ignore := c.goAwaySent && sid > c.lastStreamID
+	isNew := existing == nil && sid > c.maxClientStreamID
+	if isNew {
+		c.maxClientStreamID = sid
+	}
+	c.mu.Unlock()
+
+	if existing != nil {
+		return c.onTrailers(sid, existing, endStream, block)
+	}
+	if !isNew && !ignore {
+		// Like net/http: a HEADERS frame that neither opens a new stream
+		// nor carries trailers for an open one (a closed stream, or an
+		// identifier lower than one already used) is a connection error.
+		return h2ConnError{h2ErrProtocol, "HEADERS on closed or reused stream"}
+	}
+	if ignore {
+		if err := c.dec.decode(block, discardH2Fields); err != nil {
+			return h2ConnError{h2ErrCompression, "bad header block"}
+		}
+		return nil
+	}
+
+	st := h2StreamPool.Get().(*h2Stream)
+	st.c = c
+	st.id = sid
+	if err := c.dec.decode(block, st); err != nil {
+		st.release()
+		return h2ConnError{h2ErrCompression, "bad header block"}
+	}
+	st.endStream = endStream
+	if selfDep || st.malformed {
+		st.release()
+		c.writeRST(sid, h2ErrProtocol)
+		return nil
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		st.release()
+		return nil
+	}
+	if len(c.streams) >= h2MaxConcurrentStreams {
+		c.mu.Unlock()
+		st.release()
+		c.writeRST(sid, h2ErrRefusedStream)
+		return nil
+	}
+	st.sendWindow = c.peerInitWindow
+	st.recvAvail = h2StreamRecvWindow
+	st.remoteClosed = endStream
+	st.declBodyLen = -1
+	if !endStream {
+		st.declBodyLen = st.declaredBodyLen()
+		st.body = &h2Body{st: st}
+		st.body.cond.L = &c.mu
+	}
+	c.streams[sid] = st
+	if c.handlers >= h2MaxConcurrentStreams {
+		if len(c.pending) >= 4*h2MaxConcurrentStreams {
+			c.mu.Unlock()
+			return h2ConnError{h2ErrEnhanceYourCalm, "too many early resets"}
+		}
+		c.pending = append(c.pending, st)
+		c.mu.Unlock()
+		return nil
+	}
+	c.handlers++
+	c.mu.Unlock()
+	c.dispatch(st)
+	return nil
+}
+
+func (c *directH2Conn) processData(flags byte, sid uint32, p []byte) error {
+	if sid == 0 {
+		return h2ConnError{h2ErrProtocol, "DATA on stream 0"}
+	}
+	data, _, err := stripH2Padding(flags, p, false)
+	if err != nil {
+		return err
+	}
+	flowLen := int64(len(p))
+	c.mu.Lock()
+	defer c.unlockQueued()
+	if flowLen > c.connRecvAvail {
+		return h2ConnError{h2ErrFlowControl, "connection flow control exceeded"}
+	}
+	c.connRecvAvail -= flowLen
+	st := c.streams[sid]
+	if st == nil || st.remoteClosed {
+		if sid > c.maxClientStreamID {
+			return h2ConnError{h2ErrProtocol, "DATA on idle stream"}
+		}
+		c.refundLocked(nil, flowLen)
+		if st != nil {
+			c.resetStreamLocked(st, h2ErrStreamClosed, true)
+		} else {
+			c.queueRSTLocked(sid, h2ErrStreamClosed)
+		}
+		return nil
+	}
+	if flowLen > st.recvAvail {
+		c.refundLocked(nil, flowLen)
+		c.resetStreamLocked(st, h2ErrFlowControl, true)
+		return nil
+	}
+	st.recvAvail -= flowLen
+	if pad := flowLen - int64(len(data)); pad > 0 {
+		c.refundLocked(st, pad)
+	}
+	st.bodyBytes += int64(len(data))
+	if st.declBodyLen >= 0 && st.bodyBytes > st.declBodyLen {
+		c.refundLocked(nil, int64(len(data)))
+		c.resetStreamLocked(st, h2ErrProtocol, true)
+		return nil
+	}
+	if len(data) > 0 {
+		if st.body.handlerClosed {
+			c.refundLocked(st, int64(len(data)))
+		} else {
+			st.body.buf = append(st.body.buf, data...)
+			st.body.cond.Broadcast()
+		}
+	}
+	if flags&h2FlagEndStream != 0 {
+		if st.declBodyLen >= 0 && st.bodyBytes != st.declBodyLen {
+			c.resetStreamLocked(st, h2ErrProtocol, true)
+			return nil
+		}
+		c.remoteEndLocked(st)
+	}
+	return nil
+}
+
+// remoteEndLocked records that the client finished sending the request.
+func (c *directH2Conn) remoteEndLocked(st *h2Stream) {
+	st.remoteClosed = true
+	st.body.eof = true
+	st.body.cond.Broadcast()
+	c.forgetClosedLocked(st)
+}
+
+// localEndLocked records that END_STREAM has been queued for st.
+func (c *directH2Conn) localEndLocked(st *h2Stream) {
+	st.localClosed = true
+	c.forgetClosedLocked(st)
+}
+
+// forgetClosedLocked stops counting st as open once both sides have finished.
+// The client may open a replacement as soon as it sees END_STREAM, which can
+// be well before the stream's worker returns.
+func (c *directH2Conn) forgetClosedLocked(st *h2Stream) {
+	if st.localClosed && st.remoteClosed && c.streams[st.id] == st {
+		delete(c.streams, st.id)
+	}
+}
+
+// refundLocked returns flow-control credit to the client. A nil stream
+// refunds only the connection window. Like every *Locked helper that queues
+// frames, it only appends; the caller flushes before releasing c.mu, so no
+// helper ever drops the lock while the reader holds a stream pointer.
+func (c *directH2Conn) refundLocked(st *h2Stream, n int64) {
+	if n <= 0 || c.closed {
+		return
+	}
+	c.connRecvAvail += n
+	c.connRecvUnsent += n
+	if c.connRecvUnsent >= h2WindowUpdateBatch || c.connRecvAvail < h2ConnRecvWindow/2 {
+		c.wbuf = appendH2WindowUpdate(c.wbuf, 0, uint32(c.connRecvUnsent))
+		c.queuedControl++
+		c.connRecvUnsent = 0
+	}
+	if st != nil && !st.reset && !st.remoteClosed {
+		st.recvAvail += n
+		st.recvUnsent += n
+		if st.recvUnsent >= h2WindowUpdateBatch || st.recvAvail < h2StreamRecvWindow/2 || (st.body != nil && len(st.body.buf) == 0) {
+			c.wbuf = appendH2WindowUpdate(c.wbuf, st.id, uint32(st.recvUnsent))
+			c.queuedControl++
+			st.recvUnsent = 0
+		}
+	}
+}
+
+func (c *directH2Conn) onTrailers(sid uint32, st *h2Stream, endStream bool, block []byte) error {
+	sink := &h2TrailerSink{}
+	if err := c.dec.decode(block, sink); err != nil {
+		return h2ConnError{h2ErrCompression, "bad header block"}
+	}
+	c.mu.Lock()
+	defer c.unlockQueued()
+	// The handler may have finished while decoding, and st may already serve
+	// another connection. Do not read it unless it is still registered here.
+	if c.streams[sid] != st {
+		return nil
+	}
+	if st.remoteClosed {
+		c.resetStreamLocked(st, h2ErrStreamClosed, true)
+		return nil
+	}
+	if !endStream || sink.malformed {
+		c.resetStreamLocked(st, h2ErrProtocol, true)
+		return nil
+	}
+	if st.declBodyLen >= 0 && st.bodyBytes != st.declBodyLen {
+		c.resetStreamLocked(st, h2ErrProtocol, true)
+		return nil
+	}
+	st.body.trailer = sink.header
+	c.remoteEndLocked(st)
+	return nil
+}
+
+// resetStreamLocked removes st from the connection, cancels any work in
+// progress and optionally sends RST_STREAM.
+func (c *directH2Conn) resetStreamLocked(st *h2Stream, code h2ErrCode, send bool) {
+	if st.reset {
+		return
+	}
+	st.reset = true
+	if c.streams[st.id] == st {
+		delete(c.streams, st.id)
+	}
+	if send && !(st.localClosed && st.remoteClosed) {
+		c.queueRSTLocked(st.id, code)
+	}
+	st.cancelWork()
+	if st.body != nil {
+		st.body.resetErr = errH2StreamReset
+		// Nobody will read what is left, and a stream that was still queued
+		// never gets a handler to do it. Return the credit now.
+		c.discardBodyLocked(st.body)
+		st.body.cond.Broadcast()
+	}
+	c.flowCond.Broadcast()
+}
+
+// discardBodyLocked drops unread request data and returns its credit.
+func (c *directH2Conn) discardBodyLocked(b *h2Body) {
+	if n := int64(len(b.buf)); n > 0 {
+		b.buf = nil
+		c.refundLocked(nil, n)
+	}
+}
+
+func (c *directH2Conn) resetStreamByID(sid uint32, code h2ErrCode) {
+	c.mu.Lock()
+	defer c.unlockQueued()
+	if st := c.streams[sid]; st != nil {
+		c.resetStreamLocked(st, code, true)
+		return
+	}
+	c.queueRSTLocked(sid, code)
+}
+
+// writeRST is called by the reader for streams that never started.
+func (c *directH2Conn) writeRST(sid uint32, code h2ErrCode) {
+	c.mu.Lock()
+	c.queueRSTLocked(sid, code)
+	c.unlockQueued()
+}
+
+func (c *directH2Conn) queueRSTLocked(sid uint32, code h2ErrCode) {
+	if c.closed {
+		return
+	}
+	c.wbuf = appendH2RST(c.wbuf, sid, code)
+	c.queuedControl++
+}
+
+// goAway ends the connection after a connection error: it cancels every
+// stream, sends GOAWAY and lingers so the client can read it. Only the reader
+// calls it.
+func (c *directH2Conn) goAway(code h2ErrCode) {
+	c.mu.Lock()
+	if c.werr != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.goAwaySent = true
+	c.lastStreamID = c.maxClientStreamID
+	// The client may have stopped reading. Do not wait for it for long.
+	_ = c.tlsConn.SetWriteDeadline(time.Now().Add(h2LingerTimeout))
+	for _, st := range c.streams {
+		c.resetStreamLocked(st, code, false)
+	}
+	c.wbuf = appendH2GoAway(c.wbuf, c.lastStreamID, code)
+	c.mu.Unlock()
+	c.finishOutput()
+	c.drainInput()
+}
+
+// startGracefulShutdown sends GOAWAY(NO_ERROR) and lets in-flight streams
+// finish. The connection closes once the last handler returns.
+func (c *directH2Conn) startGracefulShutdown() {
+	c.mu.Lock()
+	if c.closed || c.goAwaySent {
+		c.mu.Unlock()
+		return
+	}
+	c.goAwaySent = true
+	c.lastStreamID = c.maxClientStreamID
+	c.wbuf = appendH2GoAway(c.wbuf, c.lastStreamID, h2ErrNo)
+	idle := c.handlers == 0 && len(c.pending) == 0
+	c.unlockFlush()
+	if idle {
+		c.finishOutput()
+	}
+}
+
+// finishOutput writes every queued frame, including those another goroutine
+// is flushing, and then closes the sending side. The reader goes on discarding
+// input until the client closes too or h2LingerTimeout passes, and only then
+// closes the socket.
+func (c *directH2Conn) finishOutput() {
+	c.mu.Lock()
+	for c.werr == nil && (c.flushing || len(c.wbuf) > 0) {
+		if c.flushing {
+			c.wrCond.Wait()
+		} else {
+			_ = c.flushLocked()
+		}
+	}
+	if c.werr != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.lingering = true
+	c.werr = errH2ConnClosed
+	c.flowCond.Broadcast()
+	c.wrCond.Broadcast()
+	_ = c.tlsConn.SetReadDeadline(time.Now().Add(h2LingerTimeout))
+	c.mu.Unlock()
+	_ = c.tlsConn.CloseWrite()
+}
+
+// reclaimIdleBuffers drops oversized write buffers on a connection that
+// has been idle, so idle connections do not pin up to 2x64 KiB each.
+func (c *directH2Conn) reclaimIdleBuffers() {
+	c.mu.Lock()
+	if !c.flushing && len(c.wbuf) == 0 {
+		if cap(c.wbuf) > 4<<10 {
+			c.wbuf = nil
+		}
+		c.wspare = nil
+	}
+	c.mu.Unlock()
+}
+
+// closeConn closes the socket and fails every waiter. Handlers notice through
+// their origin connections, contexts and write errors.
+func (c *directH2Conn) closeConn() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	if c.werr == nil {
+		c.werr = errH2ConnClosed
+	}
+	c.flowCond.Broadcast()
+	c.wrCond.Broadcast()
+	c.mu.Unlock()
+	// A graceful end has already sent close_notify in finishOutput. Otherwise
+	// skip it: tls.Conn.Close can wait seconds to write it to a full socket.
+	_ = c.tlsConn.NetConn().Close()
+}
+
+func (c *directH2Conn) forceClose() {
+	c.cancel()
+	c.closeConn()
+	c.mu.Lock()
+	for _, st := range c.streams {
+		c.resetStreamLocked(st, h2ErrCancel, false)
+	}
+	for _, st := range c.pending {
+		st.cancelWork()
+	}
+	c.mu.Unlock()
+}
+
+// teardown runs after the reader exits. Unless the connection ended
+// gracefully, it closes the socket and cancels every stream first, so running
+// handlers fail fast; then it waits for them.
+func (c *directH2Conn) teardown(graceful bool) {
+	if !graceful {
+		c.forceClose()
+	}
+	c.mu.Lock()
+	// Queued streams never started and never will.
+	for i, st := range c.pending {
+		c.pending[i] = nil
+		st.cancelWork()
+	}
+	c.pending = nil
+	for c.handlers > 0 {
+		c.doneCond.Wait()
+	}
+	c.workClosed = true
+	close(c.work)
+	c.mu.Unlock()
+	c.closeConn()
+	c.cancel()
+	c.workers.Wait()
+	c.rbuf = nil
+	c.mu.Lock()
+	c.wbuf, c.wspare = nil, nil
+	c.mu.Unlock()
+}
+
+func (c *directH2Conn) dispatch(st *h2Stream) {
+	select {
+	case c.work <- st:
+	default:
+		c.workers.Add(1)
+		go func() {
+			defer c.workers.Done()
+			c.worker(st)
+		}()
+	}
+}
+
+// worker runs streams until the connection ends or enough workers are idle.
+func (c *directH2Conn) worker(st *h2Stream) {
+	for {
+		for st != nil {
+			c.runStream(st)
+			st = c.handlerDone(st)
+		}
+		c.idleWorkers.Add(1)
+		next, ok := <-c.work
+		c.idleWorkers.Add(-1)
+		if !ok || next == nil {
+			return
+		}
+		st = next
+	}
+}
+
+// trimIdleWorkers asks all but one idle worker to exit.
+func (c *directH2Conn) trimIdleWorkers() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.workClosed {
+		return
+	}
+	// Workers leave the count only after they wake, so read it once.
+	for range c.idleWorkers.Load() - 1 {
+		select {
+		case c.work <- nil:
+		default:
+			return
+		}
+	}
+}
+
+func (c *directH2Conn) runStream(st *h2Stream) {
+	if st.isReset() {
+		return
+	}
+	if st.fastEligible() {
+		c.fastStreams.Add(1)
+		c.serveFast(st)
+		return
+	}
+	c.slowStreams.Add(1)
+	c.serveSlow(st)
+}
+
+// handlerDone retires a finished stream and returns the next queued stream to
+// run, if any.
+func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
+	c.mu.Lock()
+	if !st.reset {
+		if !st.remoteClosed && !c.closed {
+			// The response is complete but the client is still sending a
+			// body nobody will read. Tell it to stop (RFC 9113 section 8.1).
+			c.queueRSTLocked(st.id, h2ErrNo)
+		}
+		st.reset = true
+		if c.streams[st.id] == st {
+			delete(c.streams, st.id)
+		}
+	}
+	if st.body != nil {
+		st.body.closeLocked()
+	}
+	c.handlers--
+	var next *h2Stream
+	for len(c.pending) > 0 && next == nil {
+		cand := c.pending[0]
+		c.pending[0] = nil
+		c.pending = c.pending[1:]
+		if cand.reset {
+			cand.cancelWork()
+			continue
+		}
+		next = cand
+		c.handlers++
+	}
+	if len(c.pending) == 0 {
+		c.pending = nil
+	}
+	if c.handlers == 0 {
+		c.doneCond.Broadcast()
+	}
+	last := c.goAwaySent && c.handlers == 0
+	c.unlockFlush()
+	st.release()
+	if last {
+		c.finishOutput()
+	}
+	return next
+}
+
+// acquireSendLocked waits for flow-control credit for up to want bytes.
+func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
+	for {
+		if st.reset {
+			return 0, errH2StreamReset
+		}
+		if c.closed || c.werr != nil {
+			return 0, errH2ConnClosed
+		}
+		n := int64(min(want, c.peerMaxFrame))
+		n = min(n, st.sendWindow, c.connSendWindow)
+		if n > 0 {
+			st.sendWindow -= n
+			c.connSendWindow -= n
+			return int(n), nil
+		}
+		// Frames queued so far must reach the client before it can grant
+		// more credit; flush, then re-check since the lock was released.
+		if len(c.wbuf) > 0 && !c.flushing {
+			if err := c.flushLocked(); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		c.flowCond.Wait()
+	}
+}
+
+// writeDataLocked appends DATA frames carrying p, waiting for flow control.
+func (c *directH2Conn) writeDataLocked(st *h2Stream, p []byte, endStream bool) error {
+	if len(p) == 0 {
+		if !endStream {
+			return nil
+		}
+		if st.reset {
+			return errH2StreamReset
+		}
+		if c.closed || c.werr != nil {
+			return errH2ConnClosed
+		}
+		c.wbuf = appendH2FrameHeader(c.wbuf, 0, h2FrameData, h2FlagEndStream, st.id)
+		c.localEndLocked(st)
+		return c.flushLocked()
+	}
+	for len(p) > 0 {
+		n, err := c.acquireSendLocked(st, len(p))
+		if err != nil {
+			return err
+		}
+		var fl byte
+		if endStream && n == len(p) {
+			fl = h2FlagEndStream
+		}
+		c.wbuf = appendH2FrameHeader(c.wbuf, n, h2FrameData, fl, st.id)
+		c.wbuf = append(c.wbuf, p[:n]...)
+		if fl != 0 {
+			c.localEndLocked(st)
+		}
+		p = p[n:]
+		if len(c.wbuf) >= h2MaxPendingWrite {
+			if err := c.flushLocked(); err != nil {
+				return err
+			}
+		}
+	}
+	return c.flushLocked()
+}
+
+// appendHeadersLocked appends a header block as HEADERS plus CONTINUATION
+// frames. The first block on the connection starts with a dynamic table size
+// update to zero, since the encoder never indexes.
+func (c *directH2Conn) appendHeadersLocked(st *h2Stream, block []byte, endStream bool) error {
+	if st.reset {
+		return errH2StreamReset
+	}
+	if c.closed || c.werr != nil {
+		return errH2ConnClosed
+	}
+	var first byte
+	extra := 0
+	if !c.sentTableUpdate {
+		c.sentTableUpdate = true
+		first = 0x20
+		extra = 1
+	}
+	var flags byte
+	if endStream {
+		flags = h2FlagEndStream
+	}
+	total := len(block) + extra
+	n := min(total, c.peerMaxFrame)
+	if n == total {
+		flags |= h2FlagEndHeaders
+	}
+	c.wbuf = appendH2FrameHeader(c.wbuf, n, h2FrameHeaders, flags, st.id)
+	if extra == 1 {
+		c.wbuf = append(c.wbuf, first)
+	}
+	c.wbuf = append(c.wbuf, block[:n-extra]...)
+	block = block[n-extra:]
+	for len(block) > 0 {
+		n = min(len(block), c.peerMaxFrame)
+		var fl byte
+		if n == len(block) {
+			fl = h2FlagEndHeaders
+		}
+		c.wbuf = appendH2FrameHeader(c.wbuf, n, h2FrameContinuation, fl, st.id)
+		c.wbuf = append(c.wbuf, block[:n]...)
+		block = block[n:]
+	}
+	if endStream {
+		c.localEndLocked(st)
+	}
+	return nil
+}
+
+// flushLocked writes pending frames unless another goroutine is already
+// doing so, in which case that goroutine also writes what was just appended.
+// Called and returns with c.mu held.
+func (c *directH2Conn) flushLocked() error {
+	if c.flushing {
+		// Wait while too much is pending, but only until the caller's own
+		// frames have been taken. Other streams may refill the buffer first.
+		gen := c.flushGen
+		for c.flushing && c.flushGen == gen && len(c.wbuf) >= h2MaxPendingWrite && c.werr == nil {
+			c.wrCond.Wait()
+		}
+		return c.werr
+	}
+	if c.werr != nil {
+		c.wbuf = c.wbuf[:0]
+		return c.werr
+	}
+	c.flushing = true
+	return c.writePendingLocked(h2MaxInlineFlushes)
+}
+
+// flushSmallLocked is flushLocked for a complete small response. It lets
+// workers whose origin replies have also arrived run first, so that their
+// responses share one TLS record and one socket write.
+func (c *directH2Conn) flushSmallLocked() error {
+	if c.flushing || c.werr != nil || c.handlers < 2 || len(c.wbuf) >= h2DataChunk {
+		return c.flushLocked()
+	}
+	c.flushing = true
+	c.mu.Unlock()
+	runtime.Gosched()
+	c.mu.Lock()
+	return c.writePendingLocked(h2MaxInlineFlushes)
+}
+
+// startFlusherLocked has pending frames written by a separate goroutine
+// unless one is already writing.
+func (c *directH2Conn) startFlusherLocked() {
+	if c.werr != nil {
+		c.wbuf = c.wbuf[:0]
+		return
+	}
+	if c.flushing || len(c.wbuf) == 0 {
+		return
+	}
+	c.flushing = true
+	c.spawnFlusherLocked()
+}
+
+// spawnFlusherLocked requires c.flushing, which passes to the new goroutine,
+// and c.werr == nil, which means teardown is not waiting for c.workers yet.
+func (c *directH2Conn) spawnFlusherLocked() {
+	c.workers.Add(1)
+	go func() {
+		defer c.workers.Done()
+		c.mu.Lock()
+		_ = c.writePendingLocked(-1)
+		c.mu.Unlock()
+	}()
+}
+
+// writePendingLocked writes until nothing is pending. After limit writes it
+// hands over to a new goroutine; a negative limit means never. The caller has
+// set c.flushing.
+func (c *directH2Conn) writePendingLocked(limit int) error {
+	for ; len(c.wbuf) > 0 && c.werr == nil; limit-- {
+		if limit == 0 {
+			c.spawnFlusherLocked()
+			return nil
+		}
+		buf := c.wbuf
+		c.wbuf = c.wspare[:0]
+		c.wspare = nil
+		c.flushGen++
+		c.queuedControl = 0
+		// Wake streams waiting for their frames to be taken. The write can
+		// block for as long as the client does not read.
+		c.wrCond.Broadcast()
+		c.mu.Unlock()
+		_, err := c.tlsConn.Write(buf)
+		c.mu.Lock()
+		if cap(buf) <= 2*h2MaxPendingWrite {
+			c.wspare = buf[:0]
+		}
+		if err != nil && c.werr == nil {
+			c.werr = err
+			go c.closeConn()
+		}
+		c.wrCond.Broadcast()
+	}
+	c.flushing = false
+	if c.werr != nil {
+		c.wbuf = c.wbuf[:0]
+		c.flowCond.Broadcast()
+		c.wrCond.Broadcast()
+	}
+	return c.werr
+}
+
+func appendH2FrameHeader(dst []byte, length int, typ, flags byte, sid uint32) []byte {
+	return append(dst,
+		byte(length>>16), byte(length>>8), byte(length),
+		typ, flags,
+		byte(sid>>24), byte(sid>>16), byte(sid>>8), byte(sid))
+}
+
+func appendH2RST(dst []byte, sid uint32, code h2ErrCode) []byte {
+	dst = appendH2FrameHeader(dst, 4, h2FrameRSTStream, 0, sid)
+	return binary.BigEndian.AppendUint32(dst, uint32(code))
+}
+
+func appendH2WindowUpdate(dst []byte, sid uint32, inc uint32) []byte {
+	dst = appendH2FrameHeader(dst, 4, h2FrameWindowUpdate, 0, sid)
+	return binary.BigEndian.AppendUint32(dst, inc)
+}
+
+func appendH2GoAway(dst []byte, last uint32, code h2ErrCode) []byte {
+	dst = appendH2FrameHeader(dst, 8, h2FrameGoAway, 0, 0)
+	dst = binary.BigEndian.AppendUint32(dst, last)
+	return binary.BigEndian.AppendUint32(dst, uint32(code))
+}
+
+func appendH2Setting(dst []byte, id uint16, val uint32) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, id)
+	return binary.BigEndian.AppendUint32(dst, val)
+}
+
+func appendH2ServerPreface(dst []byte) []byte {
+	dst = appendH2FrameHeader(dst, 18, h2FrameSettings, 0, 0)
+	dst = appendH2Setting(dst, h2SettingMaxConcurrentStreams, h2MaxConcurrentStreams)
+	dst = appendH2Setting(dst, h2SettingInitialWindowSize, h2StreamRecvWindow)
+	dst = appendH2Setting(dst, h2SettingMaxHeaderListSize, h2MaxHeaderListSize)
+	return appendH2WindowUpdate(dst, 0, h2ConnRecvWindow-h2DefaultWindow)
+}
+
+// h2Body is a request body fed by DATA frames. Guarded by st.c.mu.
+type h2Body struct {
+	st            *h2Stream
+	cond          sync.Cond
+	buf           []byte
+	eof           bool
+	resetErr      error
+	handlerClosed bool
+	trailer       map[string][]string
+	needsContinue bool
+	req           *http.Request
+}
+
+func (b *h2Body) Read(p []byte) (int, error) {
+	c := b.st.c
+	if b.needsContinue {
+		b.needsContinue = false
+		c.write100Continue(b.st)
+	}
+	c.mu.Lock()
+	// Queue WINDOW_UPDATE without waiting: an upload must not stall because
+	// the same client is slow to read its downloads.
+	defer c.unlockQueued()
+	for {
+		if b.handlerClosed {
+			return 0, http.ErrBodyReadAfterClose
+		}
+		if len(b.buf) > 0 {
+			n := copy(p, b.buf)
+			b.buf = b.buf[n:]
+			if len(b.buf) == 0 {
+				b.buf = nil
+			}
+			c.refundLocked(b.st, int64(n))
+			return n, nil
+		}
+		if b.resetErr != nil {
+			return 0, b.resetErr
+		}
+		if b.eof {
+			if b.trailer != nil && b.req != nil && b.req.Trailer != nil {
+				for k, vv := range b.trailer {
+					if _, ok := b.req.Trailer[k]; ok {
+						b.req.Trailer[k] = vv
+					}
+				}
+				b.trailer = nil
+			}
+			return 0, io.EOF
+		}
+		if c.closed {
+			return 0, errH2ConnClosed
+		}
+		b.cond.Wait()
+	}
+}
+
+func (b *h2Body) Close() error {
+	c := b.st.c
+	c.mu.Lock()
+	defer c.unlockQueued()
+	b.closeLocked()
+	return nil
+}
+
+// closeLocked ends reads and wakes a blocked one. net/http's Transport can
+// still be reading the body in its write loop after the handler returned, for
+// example when the origin answers before the upload is complete.
+func (b *h2Body) closeLocked() {
+	if b.handlerClosed {
+		return
+	}
+	b.handlerClosed = true
+	b.st.c.discardBodyLocked(b)
+	b.cond.Broadcast()
+}
