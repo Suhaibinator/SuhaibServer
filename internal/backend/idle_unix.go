@@ -38,3 +38,28 @@ func idleSocketOK(conn net.Conn) bool {
 	})
 	return err == nil && idle
 }
+
+// readAvailable reads what a plain TCP connection has already received, up to
+// len(p) bytes, without waiting. It returns 0 at the end of the stream and on
+// errors, which the next ordinary Read reports.
+func readAvailable(conn net.Conn, p []byte) int {
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok || tcp == nil || len(p) == 0 {
+		return 0
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	_ = raw.Read(func(fd uintptr) bool {
+		for {
+			var err error
+			n, err = syscall.Read(int(fd), p)
+			if err != syscall.EINTR {
+				return true
+			}
+		}
+	})
+	return max(n, 0)
+}

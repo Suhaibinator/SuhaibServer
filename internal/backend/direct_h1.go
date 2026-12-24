@@ -340,7 +340,8 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 		return err
 	}
 
-	tlsConn := tls.Server(conn, tlsCfg)
+	cork := &corkConn{Conn: conn}
+	tlsConn := tls.Server(cork, tlsCfg)
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	defer cancelDial()
 	h := &directH1Conn{tlsConn: tlsConn, cancelDial: cancelDial}
@@ -401,7 +402,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 	if state.NegotiatedProtocol == "h2" {
 		unregister()
-		b.serveDirectH2(ctx, dialCtx, cancelDial, tlsConn, state, remoteIP)
+		b.serveDirectH2(ctx, dialCtx, cancelDial, tlsConn, cork, state, remoteIP)
 		_ = tlsConn.Close()
 		return nil
 	}

@@ -1196,7 +1196,7 @@ func TestDirectH2FlushIsBounded(t *testing.T) {
 		defer sc.mu.Unlock()
 		return !sc.flushing && sc.handlers == 0
 	})
-	// One buffer takes several writes, so refill only when it is empty.
+	// One buffer can take several writes, so refill only when it is empty.
 	full := make([]byte, h2MaxPendingWrite)
 	fill := func() {
 		sc.mu.Lock()
