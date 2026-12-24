@@ -9,7 +9,7 @@ For a backend with `TerminateTLS: true`, the proxy chooses the backend from TLS 
 | HTTP/2 | Negotiate ALPN `h2` over TLS. | Multiple streams share one TCP connection. |
 | HTTP/3 | See [HTTP/3 setup](http3.md). | Uses QUIC over UDP. |
 
-A request must name a path such as `/a?b=1`, a full `http` or `https` URL, or `*` with `OPTIONS`. The proxy and the plaintext HTTP listener refuse anything else before mTLS policy, hooks and routing, including `CONNECT host:port`. The client gets status 400 or, for an invalid `:path` over HTTP/2 or HTTP/3, a stream error.
+A request must name a path such as `/a?b=1`, a full `http` or `https` URL, or `*` with `OPTIONS`. The proxy and the plaintext HTTP listener refuse anything else before mTLS policy, hooks and routing, including `CONNECT host:port` and a query with an unencoded space. The client gets status 400 or, for an invalid `:path` over HTTP/2 or HTTP/3, a stream error.
 
 The plaintext HTTP listener redirects recognized hosts to HTTPS. It needs a host for this lookup because there is no TLS handshake. It does not serve cleartext HTTP/2 (`h2c`).
 
