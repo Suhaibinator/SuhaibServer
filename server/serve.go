@@ -97,6 +97,12 @@ func (r *staticRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) 
 
 func redirectHandler(routes routing, httpsPort string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The target is appended to the host below. One that does not start
+		// with a slash, such as "x:.other.test/", would change the host.
+		if !backend.ValidRequestTarget(r) {
+			http.Error(w, "Invalid request target", http.StatusBadRequest)
+			return
+		}
 		host := strings.ToLower((&url.URL{Host: r.Host}).Hostname())
 		if routes.GetBackend(r.Host) == nil {
 			http.Error(w, "No such host", http.StatusNotFound)
