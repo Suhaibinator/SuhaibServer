@@ -5,6 +5,11 @@ port is unavailable, startup releases any port it opened and returns an error.
 If a listener fails later, the server shuts down the other listener and returns
 the serving error to the caller.
 
+Running out of file descriptors does not stop the server. It logs the error,
+keeps the connections it has and tries again at least once a second. New clients
+wait until a descriptor is free. If this happens under normal load, raise the
+limit, for example with `LimitNOFILE` in systemd or `ulimits` in Docker Compose.
+
 Plain HTTP requests to any known hostname receive a permanent redirect to
 HTTPS, including when the backend uses TCP pass-through. The redirect uses the
 HTTPS listener's port (omitting 443) and preserves the escaped path and query.
