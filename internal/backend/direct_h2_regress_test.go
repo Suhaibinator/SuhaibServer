@@ -664,7 +664,7 @@ func TestDirectH2HeaderLimits(t *testing.T) {
 	r := c.wait(c.send(h2Req("GET", "/", ae, [2]string{"trailer", strings.Repeat("x-t,", h2MaxHeaderFields)}), true))
 	require.Equal(t, 431, r.status)
 
-	// A header list over 1 MiB, sent as CONTINUATION frames of repeated
+	// A header list over the size limit, sent as CONTINUATION frames of repeated
 	// references to one 4000-byte table entry.
 	block := c.encode(h2Req("GET", "/", ae, [2]string{"x-big", strings.Repeat("b", 4000)}))
 	block = append(block, bytes.Repeat([]byte{0x80 | 62}, 300)...)

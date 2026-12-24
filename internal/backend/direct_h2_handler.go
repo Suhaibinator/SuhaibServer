@@ -323,7 +323,10 @@ func checkValidH2RequestHeaders(h http.Header) error {
 func (c *directH2Conn) write100Continue(st *h2Stream) {
 	blk := appendHpackStatus(nil, http.StatusContinue)
 	c.mu.Lock()
-	_ = c.appendHeadersLocked(st, blk, false)
+	// Like net/http: once the final response has begun, it is too late.
+	if !st.sentFinal {
+		_ = c.appendHeadersLocked(st, blk, false)
+	}
 	c.unlockQueued()
 }
 
@@ -363,6 +366,7 @@ func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	st.sentFinal = st.sentFinal || status >= http.StatusOK
 	if err := c.appendHeadersLocked(st, blk, endStream); err != nil {
 		return err
 	}

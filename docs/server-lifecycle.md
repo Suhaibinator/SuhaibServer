@@ -24,6 +24,16 @@ listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
 Allow at least this much time before forcing a process exit during deployment.
 
+HTTP/2 downloads can end sooner. On the standard path, Go's HTTP/2 server closes
+a connection one second after it has passed the last data to the operating
+system, even if the client has not received all of it. A slow client can lose
+the end of a large response this way, although shutdown reports no error. The
+[direct path](configuration.md#direct-http-forwarding) waits for such clients
+within the 30 seconds. It can tell exactly on Linux; elsewhere it waits as long
+as the client keeps sending something, such as flow-control updates. To avoid
+cut downloads, take the server out of the load balancer and let downloads finish
+before you stop it.
+
 On cancellation the library returns `ctx.Err()` after shutdown. The CLI treats
 signal-driven cancellation as a successful exit. Startup and serving errors
 cause a nonzero exit.

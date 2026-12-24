@@ -54,13 +54,15 @@ type h2Stream struct {
 	noPool     bool // referenced by an http.Request; leave it to the GC
 
 	// Guarded by c.mu.
-	sendWindow   int64
+	sendDelta    int64 // send window less the connection's peerInitWindow
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
 	localClosed  bool // END_STREAM queued
 	reset        bool
 	body         *h2Body
+	sentFinal    bool // final response headers queued
+	headerBytes  int  // decoded request header and trailer fields
 	declBodyLen  int64
 	bodyBytes    int64
 	blockedSince time.Time // when it ran out of flow-control credit, or zero
@@ -242,6 +244,11 @@ func (st *h2Stream) declaredBodyLen() int64 {
 		return 0
 	}
 	return int64(n)
+}
+
+// sendWindow is how much the stream may send. Called with c.mu held.
+func (st *h2Stream) sendWindow() int64 {
+	return st.c.peerInitWindow + st.sendDelta
 }
 
 func (st *h2Stream) isReset() bool {
@@ -617,9 +624,9 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	if rem <= int64(oc.br.Buffered()) && rem <= h2DataChunk {
 		body, _ := oc.br.Peek(int(rem))
 		c.mu.Lock()
-		if !st.reset && st.sendWindow >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
+		if !st.reset && st.sendWindow() >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
 			if c.appendHeadersLocked(st, blk, false) == nil {
-				st.sendWindow -= rem
+				st.sendDelta -= rem
 				c.connSendWindow -= rem
 				c.wbuf = appendH2FrameHeader(c.wbuf, int(rem), h2FrameData, h2FlagEndStream, st.id)
 				c.wbuf = append(c.wbuf, body...)
