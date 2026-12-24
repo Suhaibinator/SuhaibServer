@@ -429,7 +429,7 @@ func TestHookPathPrefix(t *testing.T) {
 	}}
 	for target, want := range map[string]bool{
 		"/api": true, "/api/x": true, "/apis": true, "/%61pi": true,
-		"//api": true, "/./api": true, "/x/..%2fapi": true, "/%2561pi": true, "/API": true, "/;x/api": true,
+		"//api": true, "/./api": true, "/x/..%2fapi": true, "/%2561pi": true, "/API": true, "/;x/api": true, "//other": true,
 		"/": false, "/public": false, "/x/api": false, "/public;x=1": false, "/my%20api": false,
 	} {
 		for _, tc := range []struct{ host, method string }{
@@ -453,5 +453,13 @@ func TestHookPathPrefix(t *testing.T) {
 				t.Errorf("%s %s%s ran %q, want %d hooks", tc.method, tc.host, target, ran, count)
 			}
 		}
+	}
+
+	// An origin that removes ";a%2Fb" before it decodes the path sees /x/api.
+	b.hookPlan.Request[0].Matcher.PathPrefix = "/x/api"
+	ran = nil
+	r := httptest.NewRequest("GET", "https://example.com/x;a%2Fb/api", nil)
+	if err := b.runRequestHooks(t.Context(), b.buildRequestContext(r, "192.0.2.1", nil)); err != nil || len(ran) != 1 {
+		t.Errorf("got %q and error %v, want the request hook to run", ran, err)
 	}
 }

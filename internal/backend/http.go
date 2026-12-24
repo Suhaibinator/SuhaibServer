@@ -46,9 +46,13 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor == 1 && r.ProtoMinor == 0 && r.Host == "" && r.TLS != nil {
 		r.Host = r.TLS.ServerName
 	}
-	if !b.servesHost([]byte(r.Host)) {
+	if !b.servesHostString(r.Host) {
 		refuseMisdirected(w, r)
 		return
+	}
+	if upgradesToHTTP(r.Header["Upgrade"]) {
+		// A server may ignore this header, so the client continues with HTTP/1.1.
+		delete(r.Header, "Upgrade")
 	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
@@ -64,6 +68,22 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.serveHTTPFull(w, r)
+}
+
+// upgradesToHTTP reports whether an Upgrade header asks for another form of
+// HTTP: HTTP/2 without TLS (h2c) or HTTP over TLS (RFC 2817). If the origin
+// agreed, the proxy would only copy bytes from then on, and the client could
+// ask for any host and path without a check. Some origins do agree.
+func upgradesToHTTP(upgrade []string) bool {
+	for _, value := range upgrade {
+		for protocol := range strings.SplitSeq(strings.ToLower(value), ",") {
+			name, _, _ := strings.Cut(strings.TrimSpace(protocol), "/")
+			if name == "tls" || name == "http" || strings.HasPrefix(name, "h2") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // refuseMisdirected answers a request that does not belong on this connection.

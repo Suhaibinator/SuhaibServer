@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -62,6 +63,7 @@ func TestServesHostDoesNotAllocate(t *testing.T) {
 		raw := []byte(host)
 		require.True(t, b.servesHost(raw))
 		require.Zero(t, testing.AllocsPerRun(1000, func() { b.servesHost(raw) }), host)
+		require.Zero(t, testing.AllocsPerRun(1000, func() { b.servesHostString(host) }), host)
 	}
 }
 
@@ -137,6 +139,60 @@ func TestDirectPathChecksHost(t *testing.T) {
 			require.NotContains(t, req, "two.test")
 		}
 		origin.mu.Unlock()
+	}
+}
+
+// After an upgrade the proxy only copies bytes. A client must not get one that
+// lets it send more requests, because nothing would check their host and path.
+func TestUpgradeToHTTPIsNotForwarded(t *testing.T) {
+	upgradeLine := regexp.MustCompile("(?i)\r\nupgrade: ([^\r]*)")
+	for _, idle := range []int{0, 8} {
+		origin, host, port := startRawOrigin(t, func(req string) string {
+			if m := upgradeLine.FindStringSubmatch(req); m != nil {
+				return "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + m[1] + "\r\n\r\n"
+			}
+			return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+		})
+		_, addr, roots := startBackendForOrigin(t, host, port, idle)
+		for header, status := range map[string]int{
+			"Upgrade: h2c": 200,
+			"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__": 200,
+			"Connection: Upgrade\r\nUpgrade: H2C":                                                     200,
+			"Connection: Upgrade\r\nUpgrade: h2c-14":                                                  200,
+			"Connection: Upgrade\r\nUpgrade: websocket, h2c":                                          200,
+			"Connection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: h2c":                               200,
+			"Connection: Upgrade\r\nUpgrade: TLS/1.2":                                                 200,
+			"Connection: Upgrade\r\nUpgrade: tls/1.0,HTTP/1.1":                                        200,
+			"Connection: Upgrade\r\nUpgrade: HTTP/2.0":                                                200,
+			"Connection: Upgrade\r\nUpgrade: websocket":                                               101,
+			"Connection: Upgrade\r\nUpgrade: SPDY/3.1":                                                101,
+		} {
+			conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
+			br := bufio.NewReader(conn)
+			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: one.test\r\n"+header+"\r\n\r\n")
+			require.NoError(t, err)
+			res, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			require.Equal(t, status, res.StatusCode, header)
+			origin.mu.Lock()
+			got := strings.ToLower(origin.reqs[len(origin.reqs)-1])
+			origin.mu.Unlock()
+			if status == http.StatusSwitchingProtocols {
+				require.Contains(t, got, "\r\nupgrade: ", header)
+				continue
+			}
+			for _, name := range []string{"connection", "upgrade", "http2-settings"} {
+				require.NotContains(t, got, "\r\n"+name+":", header)
+			}
+			// The proxy still reads the next request itself.
+			_, err = io.Copy(io.Discard, res.Body)
+			require.NoError(t, err)
+			_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: two.test\r\n\r\n")
+			require.NoError(t, err)
+			res, err = http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusMisdirectedRequest, res.StatusCode, header)
+		}
 	}
 }
 

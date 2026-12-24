@@ -78,10 +78,13 @@ type Matcher struct {
 	Methods    []string
 }
 
-// hostname removes a port and a trailing dot, which do not change the host.
+// hostname removes a port, the brackets of an IPv6 address and a trailing dot,
+// which do not change the host.
 func hostname(host string) string {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
+	} else if strings.HasPrefix(host, "[") {
+		host = strings.TrimSuffix(host[1:], "]")
 	}
 	return strings.TrimSuffix(host, ".")
 }

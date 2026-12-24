@@ -11,6 +11,8 @@ For a backend with `TerminateTLS: true`, the proxy chooses the backend from TLS 
 
 A request must name a path such as `/a?b=1`, a full `http` or `https` URL, or `*` with `OPTIONS`. The proxy and the plaintext HTTP listener refuse anything else before mTLS policy, hooks and routing, including `CONNECT host:port`. The client gets status 400 or, for an invalid `:path` over HTTP/2 or HTTP/3, a stream error.
 
+After an upgrade, for example to WebSocket, the proxy only copies bytes. It therefore ignores requests to upgrade to another form of HTTP, such as HTTP/2 without TLS (`h2c`) or HTTP over TLS (`TLS/1.2`). Otherwise the client could send the origin requests that mTLS policy and hooks do not see. The origin does not receive the `Upgrade` header, and the client continues with HTTP/1.1.
+
 The plaintext HTTP listener redirects recognized hosts to HTTPS. It needs a host for this lookup because there is no TLS handshake. It does not serve cleartext HTTP/2 (`h2c`).
 
 ## Request host
