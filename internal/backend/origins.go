@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -41,6 +42,7 @@ type origin struct {
 
 	mu       sync.Mutex
 	healthy  bool
+	suspect  bool // not healthy, but only because a request failed
 	until    time.Time
 	checking chan struct{}
 }
@@ -135,25 +137,37 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 		return router.transport.RoundTrip(req)
 	}
 	ctx := req.Context()
+	hasBody := req.Body != nil && req.Body != http.NoBody
 	start := pool.start()
-	for i := range pool.members {
+	// Before giving up, go around once more and check suspect members again.
+	for i := range 2 * len(pool.members) {
 		o := pool.members[(start+i)%len(pool.members)]
-		if !o.available(ctx, router.transport) {
+		if !o.available(ctx, router.transport, i >= len(pool.members)) {
 			continue
 		}
 		// ReverseProxy already cloned the client request. Only copy the
-		// request and URL if this member changes the destination. Headers,
-		// trailers and form data are read-only under the RoundTripper contract.
+		// request and URL if this member changes the destination or there is
+		// a body to watch. Headers, trailers and form data are read-only
+		// under the RoundTripper contract.
 		out := req
-		if req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
+		if hasBody || req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
 			out = req.WithContext(ctx)
 			target := *req.URL
 			target.Scheme, target.Host = o.target.Scheme, o.target.Host
 			out.URL = &target
+			if hasBody {
+				out.Body = clientBody{req.Body}
+			}
 		}
 		resp, err := router.transport.RoundTrip(out)
-		if err != nil && ctx.Err() == nil {
-			o.markFailed()
+		if err != nil {
+			var upload clientBodyError
+			var op *net.OpError
+			if errors.As(err, &upload) {
+				err = upload.error // Says nothing about the origin.
+			} else if ctx.Err() == nil {
+				o.markFailed(errors.As(err, &op) && op.Op == "dial")
+			}
 		}
 		return resp, err
 	}
@@ -166,6 +180,22 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	return nil, errNoHealthyOrigins
 }
+
+// clientBody marks errors from reading the client's upload. A transport returns
+// them in the same way as errors from the origin.
+type clientBody struct{ io.ReadCloser }
+
+type clientBodyError struct{ error }
+
+func (b clientBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = clientBodyError{err}
+	}
+	return n, err
+}
+
+func (e clientBodyError) Unwrap() error { return e.error }
 
 func (pool *originPool) start() int {
 	return int((pool.next.Add(1) - 1) % uint64(len(pool.members)))
@@ -191,24 +221,32 @@ func (pool *originPool) dial(ctx context.Context) (net.Conn, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		o.markFailed()
+		o.markFailed(true)
 	}
 	return nil, errNoHealthyOrigins
 }
 
-func (o *origin) markFailed() {
+// markFailed sets the member aside. It is down if a dial failed. Any other error
+// can also come from one broken URL, or from a connection that the origin closed
+// while idle, and only makes the member suspect.
+func (o *origin) markFailed(down bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.healthy = false
+	if !down && !o.healthy {
+		return // Already set aside, and this tells nothing new.
+	}
+	o.healthy, o.suspect = false, !down
 	o.until = time.Now().Add(healthInterval)
 }
 
 // Share one on-demand check among concurrent requests. A cancelled waiter can
 // leave immediately, and cancelling the probe owner does not poison the cache.
-func (o *origin) available(ctx context.Context, transport http.RoundTripper) bool {
+// With recheck, a suspect member is checked again before its time is up.
+func (o *origin) available(ctx context.Context, transport http.RoundTripper, recheck bool) bool {
 	for ctx.Err() == nil {
 		o.mu.Lock()
-		if time.Now().Before(o.until) {
+		suspect := recheck && o.suspect
+		if time.Now().Before(o.until) && !suspect {
 			healthy := o.healthy
 			o.mu.Unlock()
 			return healthy
@@ -229,8 +267,9 @@ func (o *origin) available(ctx context.Context, transport http.RoundTripper) boo
 
 		o.mu.Lock()
 		// Keep failures reported by an in-flight request during the probe.
-		if ctx.Err() == nil && !time.Now().Before(o.until) {
-			o.healthy = healthy
+		// A suspect member is set aside already. Only a failed dial counts there.
+		if ctx.Err() == nil && (suspect && o.suspect || !time.Now().Before(o.until)) {
+			o.healthy, o.suspect = healthy, false
 			o.until = time.Now().Add(healthInterval)
 		}
 		close(o.checking)
