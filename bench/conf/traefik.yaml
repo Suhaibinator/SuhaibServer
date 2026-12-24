@@ -1,0 +1,15 @@
+# "traefik": defaults apart from the listener, the file provider and turning
+# off the calls home. Traefik adds the X-Forwarded-* headers and X-Real-Ip by
+# itself. Its access log and metrics are off by default.
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+log:
+  level: ERROR
+entryPoints:
+  websecure:
+    address: ":443"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yaml
+    watch: false

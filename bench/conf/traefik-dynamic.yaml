@@ -1,0 +1,20 @@
+# Routing for both Traefik containers; each answers for its service name.
+http:
+  routers:
+    origin:
+      entryPoints: [websecure]
+      rule: "Host(`traefik`) || Host(`traefik-tuned`)"
+      service: origin
+      tls: {}
+  services:
+    origin:
+      loadBalancer:
+        servers:
+          - url: "http://origin:8080"
+tls:
+  certificates:
+    - certFile: /certs/bench.crt
+      keyFile: /certs/bench.key
+  options:
+    default:
+      minVersion: VersionTLS13

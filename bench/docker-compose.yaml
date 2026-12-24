@@ -3,28 +3,45 @@
 #
 # CPU layout (11+ CPU Docker VM): every proxy under test shares CPUs 0-1
 # (only one is loaded at a time), the origin uses 2-4 and the load
-# generator 5-10.
+# generator 5-10. The runner's -proxy-cpus, -origin-cpus and -client-cpus
+# change this through the BENCH_*_CPUS variables.
 name: suhaibbench
 
 x-proxy: &proxy
-  cpuset: "0,1"
+  cpuset: "${BENCH_PROXY_CPUS:-0,1}"
   # A proxy that opens a new origin connection per request (stock nginx
   # beyond its 64 idle upstream connections) otherwise exhausts ephemeral
   # ports in TIME_WAIT within seconds at 400 concurrent streams.
   sysctls:
     net.ipv4.tcp_tw_reuse: 1
   ulimits:
-    nofile: { soft: 65536, hard: 65536 }
+    nofile: ${BENCH_NOFILE:-65536}
   depends_on: [origin]
+
+# One nginx worker per proxy CPU.
+x-nginx-command: &nginx-command
+  - sh
+  - -c
+  - >-
+    sed "s/^worker_processes .*/worker_processes ${BENCH_PROXY_COUNT:-2};/" /bench/nginx.conf > /etc/nginx/nginx.conf
+    && exec nginx -g 'daemon off;'
 
 services:
   origin:
     build: { context: .., dockerfile: bench/Dockerfile.origin }
-    cpuset: "2-4"
+    cpuset: "${BENCH_ORIGIN_CPUS:-2-4}"
     ulimits:
-      nofile: { soft: 65536, hard: 65536 }
+      nofile: ${BENCH_NOFILE:-65536}
 
   suhaib:
+    <<: *proxy
+    image: suhaibbench-server:branch
+    environment: { BENCH_DEBUG_ADDR: ":6060" }
+    volumes:
+      - ./conf/suhaib.yaml:/etc/suhaibserver/config.yaml:ro
+      - ./.work/certs:/certs:ro
+
+  suhaib-default:
     <<: *proxy
     image: suhaibbench-server:branch
     environment: { BENCH_DEBUG_ADDR: ":6060" }
@@ -42,22 +59,40 @@ services:
 
   nginx:
     <<: *proxy
-    image: nginx:1.29-alpine
+    image: nginx:1.31.11-alpine
+    command: *nginx-command
     volumes:
-      - ./conf/nginx-stock.conf:/etc/nginx/nginx.conf:ro
+      - ./conf/nginx-stock.conf:/bench/nginx.conf:ro
       - ./.work/certs:/certs:ro
 
   nginx-tuned:
     <<: *proxy
-    image: nginx:1.29-alpine
+    image: nginx:1.31.11-alpine
+    command: *nginx-command
     volumes:
-      - ./conf/nginx-tuned.conf:/etc/nginx/nginx.conf:ro
+      - ./conf/nginx-tuned.conf:/bench/nginx.conf:ro
+      - ./.work/certs:/certs:ro
+
+  traefik:
+    <<: *proxy
+    image: traefik:v3.8.3
+    volumes:
+      - ./conf/traefik.yaml:/etc/traefik/traefik.yaml:ro
+      - ./conf/traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
+      - ./.work/certs:/certs:ro
+
+  traefik-tuned:
+    <<: *proxy
+    image: traefik:v3.8.3
+    volumes:
+      - ./conf/traefik-tuned.yaml:/etc/traefik/traefik.yaml:ro
+      - ./conf/traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
       - ./.work/certs:/certs:ro
 
   client:
     build: { context: .., dockerfile: bench/Dockerfile.client }
     volumes:
       - ./.work/certs/bench.crt:/certs/bench.crt:ro
-    cpuset: "5-10"
+    cpuset: "${BENCH_CLIENT_CPUS:-5-10}"
     ulimits:
-      nofile: { soft: 65536, hard: 65536 }
+      nofile: ${BENCH_NOFILE:-65536}

@@ -1,4 +1,4 @@
-// Command runner drives the SuhaibServer vs nginx benchmark.
+// Command runner drives the SuhaibServer vs nginx and Traefik benchmark.
 //
 //	go run ./bench/runner                 # build, verify, 3 paired rounds
 //	go run ./bench/runner -conformance    # also run h2spec against each proxy
@@ -63,6 +63,7 @@ var allWorkloads = []workload{
 	{Name: "h2-1k-m32", Path: "/1k.bin", Conns: 16, Max: 32, N: 300_000, Size: 1024},
 	{Name: "h2-1k-noae", Path: "/1k.bin", Conns: 32, Max: 1, N: 200_000, Size: 1024, NoAE: true},
 	{Name: "h2-1k-20krps", Path: "/1k.bin", Conns: 32, Max: 10, N: 200_000, Size: 1024, RPS: 20_000},
+	{Name: "h2-1k-5krps", Path: "/1k.bin", Conns: 32, Max: 10, N: 50_000, Size: 1024, RPS: 5_000},
 	{Name: "h1-1k", H1: true, Path: "/1k.bin", Conns: 32, Max: 1, N: 200_000, Size: 1024},
 	{Name: "h1-1k-noae", H1: true, Path: "/1k.bin", Conns: 32, Max: 1, N: 200_000, Size: 1024, NoAE: true},
 	{Name: "h1-64k", H1: true, Path: "/64k.bin", Conns: 32, Max: 1, N: 60_000, Size: 65536},
@@ -78,6 +79,8 @@ type sample struct {
 	UserUS    float64 `json:"user_us_per_req"`
 	SysUS     float64 `json:"sys_us_per_req"`
 	CPUs      float64 `json:"cpus_used"`
+	OriginCPU float64 `json:"origin_cpus_used"`
+	ClientCPU float64 `json:"client_cpus_used"`
 	Allocs    float64 `json:"allocs_per_req"`
 	AllocB    float64 `json:"alloc_bytes_per_req"`
 	HasAllocs bool    `json:"has_allocs"`
@@ -90,21 +93,22 @@ type sample struct {
 var (
 	rounds      = flag.Int("rounds", 3, "paired rounds per workload")
 	baseRef     = flag.String("base", "main", "git ref built as the suhaib-base target (empty to skip)")
-	targetsFlag = flag.String("targets", "suhaib,suhaib-base,nginx,nginx-tuned", "proxies to measure")
+	targetsFlag = flag.String("targets", "suhaib,suhaib-default,suhaib-base,nginx,nginx-tuned,traefik,traefik-tuned", "proxies to measure")
 	workFlag    = flag.String("workloads", "", "comma-separated workload names (default all)")
 	scale       = flag.Float64("scale", 1, "multiplier for requests per run")
 	skipBuild   = flag.Bool("skip-build", false, "reuse existing images")
 	conformance = flag.Bool("conformance", false, "run h2spec against every proxy")
 	keep        = flag.Bool("keep", false, "leave the stack running")
-	threads     = flag.Int("threads", 6, "h2load threads (client container has 6 CPUs)")
+	threads     = flag.Int("threads", 6, "h2load threads (one per client CPU)")
+	proxyCPUSet = flag.String("proxy-cpus", "0,1", "CPUs of the proxy under test")
+	originCPUs  = flag.String("origin-cpus", "2-4", "CPUs of the origin")
+	clientCPUs  = flag.String("client-cpus", "5-10", "CPUs of the load generator")
 	seed        = flag.Uint64("seed", uint64(time.Now().UnixNano()), "shuffle seed")
 )
 
-// proxyCPUs is the size of the proxies' cpuset in docker-compose.yaml.
-const proxyCPUs = 2
-
 var (
 	root, benchDir string
+	proxyCPUs      int             // number of CPUs in -proxy-cpus
 	ctx            context.Context // canceled by an interrupt
 	cleanups       []func()
 )
@@ -145,6 +149,11 @@ func benchmark() {
 	if *baseRef == "" {
 		targets = slices.DeleteFunc(targets, func(t string) bool { return t == "suhaib-base" })
 	}
+	for k, v := range map[string]string{"PROXY": *proxyCPUSet, "ORIGIN": *originCPUs, "CLIENT": *clientCPUs} {
+		check(os.Setenv("BENCH_"+k+"_CPUS", v), "set the CPU layout")
+	}
+	proxyCPUs = countCPUs(*proxyCPUSet)
+	check(os.Setenv("BENCH_PROXY_COUNT", strconv.Itoa(proxyCPUs)), "set the CPU layout")
 	workloads := allWorkloads
 	if *workFlag != "" {
 		workloads = nil
@@ -203,8 +212,8 @@ func benchmark() {
 			for _, t := range order {
 				s := measure(w, t, r)
 				samples = append(samples, s)
-				logf("round %d %-13s %-12s %9.0f req/s %7.2f µs/req (%.2fu/%.2fs) %.2f CPUs allocs %.2f p95 %.2f ms failed %d",
-					r, w.Name, t, s.RPS, s.UserUS+s.SysUS, s.UserUS, s.SysUS, s.CPUs, s.Allocs, s.P95ms, s.Failed)
+				logf("round %d %-13s %-12s %9.0f req/s %7.2f µs/req (%.2fu/%.2fs) %.2f CPUs (origin %.2f, client %.2f) allocs %.2f p95 %.2f ms failed %d",
+					r, w.Name, t, s.RPS, s.UserUS+s.SysUS, s.UserUS, s.SysUS, s.CPUs, s.OriginCPU, s.ClientCPU, s.Allocs, s.P95ms, s.Failed)
 			}
 		}
 	}
@@ -234,6 +243,7 @@ func measure(w workload, target string, round int) sample {
 
 	// h2load appends to --log-file; start each measured run with an empty log.
 	run("docker", composeArgs("exec", "-T", "client", "rm", "-f", "/tmp/lat.log")...)
+	origin0, client0 := cpuStat("origin"), cpuStat("client")
 	cpu0 := cpuStat(target)
 	a0, hasAllocs := allocs(target)
 	full := append(slices.Clone(args), "-n", strconv.Itoa(w.N), "--log-file=/tmp/lat.log")
@@ -242,12 +252,13 @@ func measure(w workload, target string, round int) sample {
 	}
 	outText := run("docker", composeArgs(append(append([]string{"exec", "-T", "client"}, full...), uriArgs...)...)...)
 	cpu1 := cpuStat(target)
+	origin1, client1 := cpuStat("origin"), cpuStat("client")
 	a1, _ := allocs(target)
 
 	res := parseH2load(outText)
 	failed := w.N - res.ok2xx
 	if failed != 0 || res.succeeded != w.N || res.failed+res.errored+res.timeout != 0 {
-		// Any SuhaibServer failure is a bug. nginx failures are reported in
+		// Any SuhaibServer failure is a bug. Other proxies' failures are reported in
 		// the table (for example, stock nginx exhausting origin ports).
 		if strings.HasPrefix(target, "suhaib") || res.ok2xx == 0 {
 			fatal("%s/%s: %d succeeded, %d 2xx, %d failed, %d errored, %d timeout of %d\n%s",
@@ -269,6 +280,8 @@ func measure(w workload, target string, round int) sample {
 	}
 	if res.seconds > 0 {
 		s.CPUs = (s.UserUS + s.SysUS) * n / 1e6 / res.seconds
+		s.OriginCPU = float64(origin1.user+origin1.sys-origin0.user-origin0.sys) / 1e6 / res.seconds
+		s.ClientCPU = float64(client1.user+client1.sys-client0.user-client0.sys) / 1e6 / res.seconds
 	}
 	if hasAllocs {
 		s.HasAllocs = true
@@ -342,11 +355,37 @@ func pct(sorted []float64, p float64) float64 {
 	return sorted[min(len(sorted)-1, int(p*float64(len(sorted))))]
 }
 
+// countCPUs returns the size of a cpuset list such as "0,2-4".
+func countCPUs(set string) int {
+	n := 0
+	for part := range strings.SplitSeq(set, ",") {
+		from, to, isRange := strings.Cut(part, "-")
+		a, err := strconv.Atoi(from)
+		check(err, "parse the CPU set")
+		b := a
+		if isRange {
+			b, err = strconv.Atoi(to)
+			check(err, "parse the CPU set")
+		}
+		n += b - a + 1
+	}
+	return n
+}
+
 type cpuTimes struct{ user, sys int64 }
 
-// cpuStat reads the proxy container's cgroup v2 CPU counters (µs).
+// cpuStat reads a container's cgroup CPU counters (µs): cpu.stat on cgroup
+// v2, and the cpuacct controller's nanosecond counters on v1.
 func cpuStat(target string) cpuTimes {
-	out := run("docker", composeArgs("exec", "-T", target, "cat", "/sys/fs/cgroup/cpu.stat")...)
+	out := run("docker", composeArgs("exec", "-T", target, "sh", "-c",
+		"cat /sys/fs/cgroup/cpu.stat 2>/dev/null || cat /sys/fs/cgroup/cpuacct/cpuacct.usage_user /sys/fs/cgroup/cpuacct/cpuacct.usage_sys")...)
+	if f := strings.Fields(out); len(f) == 2 {
+		user, err1 := strconv.ParseInt(f[0], 10, 64)
+		sys, err2 := strconv.ParseInt(f[1], 10, 64)
+		if err1 == nil && err2 == nil {
+			return cpuTimes{user / 1000, sys / 1000}
+		}
+	}
 	var c cpuTimes
 	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Fields(line)
@@ -360,6 +399,9 @@ func cpuStat(target string) cpuTimes {
 		case "system_usec":
 			c.sys = v
 		}
+	}
+	if c == (cpuTimes{}) {
+		fatal("no CPU counters for %s in %q", target, out)
 	}
 	return c
 }
@@ -510,7 +552,7 @@ func report(workloads []workload, targets []string, samples []sample) {
 				med(func(s sample) float64 { return s.UserUS }),
 				med(func(s sample) float64 { return s.SysUS }))
 			cell += fmt.Sprintf(" · %.2f CPUs", cpus)
-			if w.RPS == 0 && cpus < 0.9*proxyCPUs {
+			if w.RPS == 0 && cpus < 0.9*float64(proxyCPUs) {
 				cell += " (idle CPU)"
 			}
 			if ss[0].HasAllocs {
