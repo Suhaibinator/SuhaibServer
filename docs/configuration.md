@@ -53,9 +53,14 @@ using them. A [reload](reload.md) applies changes to new connections.
 - `ClientStallTimeout` applies while response data waits for a client that takes
   none of it. If the client has stopped reading, the connection closes. Over
   HTTP/2 and HTTP/3, a client can also hold back a single response, and only
-  that response ends. Raise the setting for clients that pause downloads for
-  longer, such as media players or a restore that reads from the network. Below
-  a minute, it can cut off clients with very slow connections.
+  that response ends. It does not end while the client keeps taking data of
+  another response of more than 4 KB on the same connection, because that one
+  may just go first. [Direct HTTP forwarding](#direct-http-forwarding) over
+  HTTP/2 can tell the difference and spares only responses that wait for others.
+
+  Raise the setting for clients that pause downloads for longer, such as media
+  players or a restore that reads from the network. Up to 16 KB must get through
+  within this time, so less than a minute can cut off very slow connections.
 
 Neither limits the total time. Long downloads continue as long as the client
 reads, and event streams, WebSockets and gRPC streams can be quiet for any

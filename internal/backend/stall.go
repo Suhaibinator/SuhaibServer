@@ -26,6 +26,12 @@ import (
 // stallChecks is how often progress is checked within ClientStallTimeout.
 const stallChecks = 10
 
+// noWriteTimeout never passes, but gives each HTTP/2 stream of net/http a timer
+// that ends with the stream. Without one, a deadline that stallHandler sets
+// just as the stream ends starts a timer for a closed stream. That would keep
+// the connection in memory and reset the stream long after its response.
+const noWriteTimeout = 100 * 365 * 24 * time.Hour
+
 // stallConn closes the client's connection if a write makes no progress for
 // limit. It keeps to earlier write deadlines set by crypto/tls and the servers.
 type stallConn struct {
@@ -97,7 +103,12 @@ func (c *stallConn) Write(p []byte) (int, error) {
 	}
 }
 
-// connActivity is when one of a connection's responses last moved.
+// serverBuffer is how much of a response net/http and quic-go can accept
+// without sending any of it.
+const serverBuffer = 4 << 10
+
+// connActivity is when the client last took data of a response. Small responses
+// do not count, because they can remain in the server's buffers.
 type connActivity struct{ last atomic.Int64 }
 
 type connActivityKey struct{}
@@ -111,10 +122,12 @@ func (a *connActivity) touch() {
 }
 
 func (a *connActivity) idle() time.Duration {
-	if a == nil {
-		return time.Duration(1<<63 - 1)
+	if a != nil {
+		if last := a.last.Load(); last != 0 {
+			return time.Since(activityEpoch) - time.Duration(last)
+		}
 	}
-	return time.Since(activityEpoch) - time.Duration(a.last.Load())
+	return time.Duration(1<<63 - 1)
 }
 
 type stallHandler struct {
@@ -142,7 +155,7 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s := &stallWriter{ResponseWriter: w, limit: h.limit, activity: h.activity, client: r.RemoteAddr}
 	h.next.ServeHTTP(s, r)
 	// The server sends the rest once this returns: the end of the body or, over
-	// HTTP/3, all of a small response.
+	// HTTP/3, all of a small response. See also noWriteTimeout.
 	if s.timer != nil || r.ProtoMajor == 3 {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(h.limit))
 	}
@@ -156,6 +169,7 @@ type stallWriter struct {
 	limit    time.Duration
 	activity *connActivity
 	client   string
+	accepted int // bytes since the last activity.touch
 
 	mu    sync.Mutex
 	timer *time.Timer // nil before the first write
@@ -212,7 +226,8 @@ func (w *stallWriter) Write(p []byte) (int, error) {
 	w.begin()
 	defer w.end()
 	n, err := w.ResponseWriter.Write(p)
-	if n > 0 {
+	if w.accepted += n; err == nil && w.accepted > serverBuffer {
+		w.accepted = 0
 		w.activity.touch()
 	}
 	return n, err
@@ -242,6 +257,11 @@ func (c *directH2Conn) resetStalledLocked(now time.Time) int {
 			continue
 		}
 		due := st.blockedSince.Add(c.b.ClientStallTimeout)
+		if st.sendWindow > 0 { // It waits for the connection's credit, which others can take.
+			if spared := c.connCreditAt.Add(c.b.ClientStallTimeout / stallChecks); spared.After(due) {
+				due = spared
+			}
+		}
 		if !now.Before(due) {
 			c.resetStreamLocked(st, h2ErrInternal, true) // as net/http does
 			n++

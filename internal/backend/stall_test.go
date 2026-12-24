@@ -110,6 +110,7 @@ func startBubbleProxy(t *testing.T, directIdle int, origin http.HandlerFunc) *bu
 		case ln.incoming <- server:
 			return client, nil
 		case <-ctx.Done():
+			_ = client.Close()
 			return nil, ctx.Err()
 		}
 	}}
@@ -305,12 +306,17 @@ func TestQuietResponsesHaveNoLimit(t *testing.T) {
 // endlessOrigin sends data until the proxy gives up.
 func endlessOrigin(ended chan<- struct{}) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/endless" {
-			_, _ = io.WriteString(w, "ok")
-			return
-		}
 		// ReverseProxy flushes on a timer without a length, and that timer waits
 		// for a mutex, which stops fake time.
+		switch r.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, "ok")
+			return
+		case "/buffered":
+			w.Header().Set("Content-Length", strconv.Itoa(serverBuffer))
+			_, _ = w.Write(make([]byte, serverBuffer))
+			return
+		}
 		w.Header().Set("Content-Length", "1000000000000")
 		buf := make([]byte, 64<<10)
 		for {
@@ -359,6 +365,89 @@ func TestStalledClientReleasesOrigin(t *testing.T) {
 		id := h2.get("/")
 		require.NoError(t, h2.fr.WriteWindowUpdate(id, 100))
 		require.Equal(t, "ok", string(h2.wait(id).body))
+	})
+}
+
+// All stalled responses of a connection end, although the client goes on to
+// send requests and to grant credit to the connection. It takes no response.
+func TestStalledResponsesEndTogether(t *testing.T) {
+	const streams, tick = 20, testStallTimeout / 15
+	eachPath(t, func(t *testing.T, directIdle int) {
+		ended := make(chan struct{}, streams)
+		p := startBubbleProxy(t, directIdle, endlessOrigin(ended))
+		conn := p.dial(t, "h2")
+		h2 := newRawH2ClientOn(t, conn, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
+		go func() { _, _ = io.Copy(io.Discard, conn) }()
+		start := time.Now()
+		for range streams {
+			h2.get("/endless")
+		}
+		for time.Since(start) < testStallTimeout-tick {
+			time.Sleep(tick)
+			require.NoError(t, h2.fr.WriteWindowUpdate(0, 1))
+			h2.get("/buffered")
+			require.NoError(t, h2.fr.WriteRSTStream(h2.get("/"), http2.ErrCodeCancel))
+		}
+		require.Empty(t, ended)
+		for range streams {
+			<-ended
+		}
+		within(t, testStallTimeout, time.Second, start)
+	})
+}
+
+// The time limit for the end of a response must not outlast the stream. The
+// server would reset the stream again, and keep the connection in memory.
+func TestFinishedStreamsStayClosed(t *testing.T) {
+	eachPath(t, func(t *testing.T, directIdle int) {
+		p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+		p.b.ClientIdleTimeout = 0
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"))
+		for range 200 {
+			var ids []uint32
+			for range 10 {
+				ids = append(ids, h2.get("/"))
+				require.NoError(t, h2.fr.WriteRSTStream(h2.get("/"), http2.ErrCodeCancel))
+			}
+			for _, id := range ids {
+				require.Equal(t, "ok", string(h2.wait(id).body))
+			}
+		}
+		time.Sleep(2 * testStallTimeout)
+		h2.wait(h2.get("/")) // after all earlier frames
+		resets := 0
+		for _, r := range h2.resps {
+			if r.rst {
+				resets++
+			}
+		}
+		require.Zero(t, resets)
+	})
+}
+
+// Streams compete for the credit of their connection. One that gets none for a
+// long time is not stalled while others do.
+func TestConnectionCreditGoesToOthers(t *testing.T) {
+	const streams, step = 30, testStallTimeout / 20
+	synctest.Test(t, func(t *testing.T) {
+		ended := make(chan struct{}, streams)
+		p := startBubbleProxy(t, 8, endlessOrigin(ended))
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+		go func() { _, _ = io.Copy(io.Discard, h2.conn) }()
+		for range streams {
+			h2.get("/endless")
+		}
+		start := time.Now()
+		for time.Since(start) < 3*testStallTimeout { // Most streams get nothing within the limit.
+			time.Sleep(step)
+			require.NoError(t, h2.fr.WriteWindowUpdate(0, 1024))
+		}
+		require.Empty(t, ended)
+		start = time.Now()
+		for range streams {
+			<-ended
+		}
+		within(t, testStallTimeout/stallChecks, testStallTimeout, start)
 	})
 }
 
@@ -445,9 +534,10 @@ func TestStallConnKeepsWriteDeadlines(t *testing.T) {
 // flow-control credit.
 type gatedWriter struct {
 	http.ResponseWriter
-	gate    chan struct{}
-	expired chan struct{}
-	once    sync.Once
+	gate     chan struct{}
+	expired  chan struct{}
+	once     sync.Once
+	deadline time.Time // for what the server sends after the handler
 }
 
 func newGatedWriter() *gatedWriter {
@@ -459,7 +549,7 @@ func (w *gatedWriter) Write(p []byte) (int, error) {
 	case <-w.gate:
 		return len(p), nil
 	case <-w.expired:
-		return 0, os.ErrDeadlineExceeded
+		return len(p) / 2, os.ErrDeadlineExceeded // sent before the client stalled
 	}
 }
 
@@ -468,6 +558,8 @@ func (w *gatedWriter) WriteHeader(int) { _, _ = w.Write(nil) }
 func (w *gatedWriter) SetWriteDeadline(t time.Time) error {
 	if t.Before(time.Now()) {
 		w.once.Do(func() { close(w.expired) })
+	} else {
+		w.deadline = t
 	}
 	return nil
 }
@@ -477,9 +569,10 @@ func (w *gatedWriter) SetWriteDeadline(t time.Time) error {
 func TestStallTimeoutAllowsForPriorities(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := &Backend{ClientStallTimeout: testStallTimeout}
+		data := make([]byte, responseBufferSize)
 		h := b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for {
-				if _, err := w.Write([]byte("data")); err != nil {
+				if _, err := w.Write(data); err != nil {
 					return
 				}
 			}
@@ -507,6 +600,31 @@ func TestStallTimeoutAllowsForPriorities(t *testing.T) {
 	})
 }
 
+// The end of one stalled response must not spare the others on its connection.
+func TestStalledResponsesEndOnTheirOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &Backend{ClientStallTimeout: testStallTimeout}
+		h := b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(make([]byte, responseBufferSize))
+		}), new(connActivity))
+		r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test/", nil)
+		require.NoError(t, err)
+		r.ProtoMajor = 3
+		var wg sync.WaitGroup
+		for range 10 {
+			time.Sleep(time.Second)
+			wg.Go(func() {
+				start := time.Now()
+				h.ServeHTTP(newGatedWriter(), r)
+				if took := time.Since(start); took != testStallTimeout {
+					t.Errorf("ended after %v", took)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
 // HTTP/3 also applies flow control to the headers of informational responses.
 func TestStalledInformationalResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -521,6 +639,19 @@ func TestStalledInformationalResponse(t *testing.T) {
 		h.ServeHTTP(newGatedWriter(), r)
 		within(t, testStallTimeout, 0, start)
 	})
+}
+
+// HTTP/3 sends a header without a body only after the handler, and a large one
+// can wait for credit.
+func TestHeaderAfterHandlerHasTimeLimit(t *testing.T) {
+	b := &Backend{ClientStallTimeout: testStallTimeout}
+	h := b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), nil)
+	r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test/", nil)
+	require.NoError(t, err)
+	r.ProtoMajor = 3
+	w := newGatedWriter()
+	h.ServeHTTP(w, r)
+	require.WithinDuration(t, time.Now().Add(testStallTimeout), w.deadline, time.Minute)
 }
 
 // Tunnels can be silent or blocked for as long as their ends like.
