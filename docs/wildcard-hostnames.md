@@ -23,8 +23,9 @@ uses the shared origin and `api.example.com` uses the dedicated one.
 Add separate entries for `example.com` and deeper patterns such as
 `*.eu.example.com` if needed.
 
-TLS SNI and HTTP redirects use the same lookup rules. Matching ignores ASCII
-case and a single trailing dot. HTTP lookup also ignores the port. Use ASCII
+TLS SNI, the [host of each request](http-versions.md#request-host) and HTTP
+redirects use the same lookup rules. Matching ignores ASCII case and a single
+trailing dot. HTTP lookup also ignores the port. Use ASCII
 DNS names, including punycode for internationalized names. Duplicate names
 after normalization, partial wildcards such as `app*.example.com` and multiple
 wildcards such as `*.*.example.com` are rejected at startup.

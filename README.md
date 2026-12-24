@@ -173,6 +173,8 @@ The origin receives the path and query as the client wrote them and may understa
 
 Other backends forward such requests unchanged. The proxy does not know the origin's own rules, such as a rewrite or an alias that serves a protected page under another path. Where you can, use `Default: true` and list the public paths, so that a path you did not think of needs a certificate.
 
+A client cannot avoid the policy by connecting to one hostname and asking for another. Such a request gets [status 421](docs/http-versions.md#request-host), even if both hostnames share an origin. This does not cover [TCP pass-through](docs/configuration.md#tcp-pass-through), where the proxy does not see requests.
+
 ## Embedding SuhaibServer
 
 ### Registering Hooks

@@ -159,8 +159,13 @@ func TestMetricsHTTP(t *testing.T) {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport, Timeout: 3 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, "https://"+addr+"/private?name=private", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "example.com"
 	for _, want := range []int{204, 502} {
-		resp, err := client.Get("https://" + addr + "/private?name=private")
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}

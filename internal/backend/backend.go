@@ -16,6 +16,7 @@ import (
 )
 
 type Backend struct {
+	proxy          *Proxy // set by NewProxy
 	metrics        *Metrics
 	TerminateTLS   bool
 	TCPSplice      bool

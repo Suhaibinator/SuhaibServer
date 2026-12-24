@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"go.uber.org/zap"
 )
@@ -40,13 +41,19 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "" {
 		r.URL.Path = "/" // What "https://host" means and what the origin gets.
 	}
+	// HTTP/1.0 permits requests without Host. Use the concrete SNI name
+	// that selected this backend for both hook matching and forwarding.
+	if r.ProtoMajor == 1 && r.ProtoMinor == 0 && r.Host == "" && r.TLS != nil {
+		r.Host = r.TLS.ServerName
+	}
+	if !b.servesHost([]byte(r.Host)) {
+		refuseMisdirected(w, r)
+		return
+	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
 	if b.direct != nil && b.hasNoMTLS() && b.metrics == nil &&
 		len(b.hookPlan.Request) == 0 && len(b.hookPlan.Completion) == 0 {
-		if r.ProtoMajor == 1 && r.ProtoMinor == 0 && r.Host == "" && r.TLS != nil {
-			r.Host = r.TLS.ServerName
-		}
 		remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 		if b.serveBodyless(w, r, remoteIP) {
 			return
@@ -57,6 +64,18 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.serveHTTPFull(w, r)
+}
+
+// refuseMisdirected answers a request that does not belong on this connection.
+// Browsers cause these when they reuse a connection for another host that the
+// certificate covers, and repeat the request on a new connection after a 421.
+func refuseMisdirected(w http.ResponseWriter, r *http.Request) {
+	zap.L().Info("Request is for a host that this connection does not serve; returning 421",
+		zap.String("remoteAddr", r.RemoteAddr),
+		zap.String("sni", r.TLS.ServerName),
+		zap.String("host", r.Host[:min(len(r.Host), config.MaxHostnameLen)]),
+	)
+	http.Error(w, "the requested host is not available under this TLS server name", http.StatusMisdirectedRequest)
 }
 
 func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
@@ -83,12 +102,6 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "client certificate required", http.StatusUnauthorized)
 			return
 		}
-	}
-
-	// HTTP/1.0 permits requests without Host. Use the concrete SNI name
-	// that selected this backend for both hook matching and forwarding.
-	if r.ProtoMajor == 1 && r.ProtoMinor == 0 && r.Host == "" && r.TLS != nil {
-		r.Host = r.TLS.ServerName
 	}
 
 	remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)

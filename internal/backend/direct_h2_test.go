@@ -700,6 +700,7 @@ func startBackendForOrigin(t *testing.T, host, port string, directIdle int) (*Ba
 		DirectHTTPMaxIdle: directIdle,
 	}, config.BackendHookPlan{})
 	require.NoError(t, err)
+	routeOneTest(b)
 	tr := &http.Transport{DialContext: dialLoopback}
 	b.SetOriginTransport(tr)
 	t.Cleanup(tr.CloseIdleConnections)
