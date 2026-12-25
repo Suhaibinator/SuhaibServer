@@ -564,7 +564,7 @@ func (c *creditTest) endless(st *h2Stream, b []byte) bool {
 	if len(b) > h2ShortPiece {
 		return c.sc.sendBodyLocked(st, b, false) == nil
 	}
-	return c.sc.writeDataLocked(st, b, false) == nil
+	return c.sc.writeDataLocked(st, b[h2FrameHeaderLen:], false) == nil
 }
 
 func (c *creditTest) once(st *h2Stream, b []byte) bool {
@@ -648,7 +648,8 @@ func TestDirectH2CreditWithoutOthersIsFree(t *testing.T) {
 	}
 	c.waiting(1, 0)
 	c.write(1001, h2DataChunk, c.endless)
-	c.waiting(1, 1)
+	c.write(1003, h2DataChunk, c.endless)
+	c.waiting(1, 2)
 	before := len(c.resp(2001).body)
 	c.grant(h2DataChunk + size)
 	require.Len(t, c.resp(2001).body, before+size)
