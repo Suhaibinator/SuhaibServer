@@ -64,6 +64,9 @@ The manager renews certificates in the background. New handshakes use a
 successfully renewed certificate automatically. Existing connections continue
 undisturbed. When renewal fails the manager retries and clients can continue
 to use the previous certificate until expiry. Monitor expiry independently.
+If there is no usable certificate and issuance fails, the reason is in the
+[log](configuration.md#logging) entry `TLS handshake failed`. Its level is
+`info`, so a higher `LogLevel` hides it.
 
 Restart the process to add or remove an ACME hostname or change ACME settings.
 Ordinary route reloads reuse the existing manager. For long-lived embedding

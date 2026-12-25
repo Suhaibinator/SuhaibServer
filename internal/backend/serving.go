@@ -75,6 +75,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
+				WriteTimeout:      noWriteTimeout,
 				IdleTimeout:       b.ClientIdleTimeout,
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
@@ -117,8 +118,9 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, state tls.ConnectionState, prefix []byte) error {
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
+			// limitStalls does nothing for HTTP/1.1, so it is left out.
 			server: &http.Server{
-				Handler:           plainHTTPHandler{next: b.limitStalls(b.newHTTPHandler(tlsConn.LocalAddr()), nil)},
+				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
 				ErrorLog:          HTTPErrorLog,
 				ConnContext:       plainConnectionContext,
 				ReadHeaderTimeout: 10 * time.Second,

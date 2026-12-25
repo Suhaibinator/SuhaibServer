@@ -52,6 +52,7 @@ type Backend struct {
 	acme          *acmeTransport
 	hookPlan      config.BackendHookPlan
 	hookSlots     chan struct{} // held by completion hooks in the background
+	unfinished    requestCount  // requests that have or will have completion hooks
 	hookCtx       context.Context
 	cancelHooks   context.CancelFunc
 	failures      failureLog

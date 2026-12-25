@@ -887,7 +887,8 @@ func isHexDigit(c byte) bool {
 func (h *directH1Conn) exchangeAndWrite(dt *directTransport, method string, isHEAD bool, altSvcLine []byte) bool {
 	c, err := dt.exchange(h)
 	if err != nil {
-		if h.canceled.Load() {
+		// A forced shutdown can end the dial before it calls forceClose.
+		if h.canceled.Load() || h.dialCtx.Err() != nil {
 			return false
 		}
 		return h.writeOriginError(err, isHEAD, altSvcLine)

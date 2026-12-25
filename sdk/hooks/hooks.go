@@ -50,8 +50,9 @@ type RequestCtx struct {
 // downstream network delivery. Upgraded requests complete when proxying ends.
 //
 // Status and Headers reflect the response sent by the proxy, including a 502
-// for an origin failure before headers. After headers, an interrupted transfer
-// keeps the original status and reports the failure in Err.
+// for an origin failure before headers, or a 504 if the origin took too long.
+// After headers, an interrupted transfer keeps the original status and reports
+// the failure in Err. Err can wrap the cause, so use errors.Is or errors.As on it.
 type ResponseCtx struct {
 	ReqCtx  RequestCtx
 	Status  int
@@ -65,9 +66,12 @@ type ResponseCtx struct {
 type RequestHook func(ctx context.Context, rc RequestCtx) error
 
 // CompletionHook runs in the background after the request, so that the client
-// does not wait, and possibly at the same time as those of other requests. Its
-// context and that of ReqCtx.Req do not end with the request. They only end early
-// if the hook still runs 30 seconds after a shutdown or reload.
+// does not wait, and possibly at the same time as those of other requests.
+// ReqCtx.Req is a copy of the request, so use ReqCtx.Meta or ReqCtx.TraceID to
+// recognize one from a request hook. Its context and that of the hook do not end
+// with the request. They end once a shutdown has used up its 30 seconds, even if
+// the request, such as an open WebSocket, took until then. For a configuration
+// that a reload has replaced, the 30 seconds start when its last connection ends.
 type CompletionHook func(ctx context.Context, rc ResponseCtx) error
 
 type Registration struct {
@@ -87,10 +91,13 @@ type Matcher struct {
 	Methods    []string
 }
 
-// hostname removes a port and a trailing dot, which do not change the host.
+// hostname removes a port, the brackets of an IPv6 address and a trailing dot,
+// which do not change the host.
 func hostname(host string) string {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
+	} else if strings.HasPrefix(host, "[") {
+		host = strings.TrimSuffix(host[1:], "]")
 	}
 	return strings.TrimSuffix(host, ".")
 }

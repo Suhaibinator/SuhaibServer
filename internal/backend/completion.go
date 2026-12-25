@@ -7,10 +7,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
-	"go.uber.org/zap"
 )
 
 // completionSlots limits the completion hooks that run in the background for
@@ -20,22 +21,29 @@ const completionSlots = 1000
 // writeProxyError answers a request that the origin did not. The client only
 // learns that, because the reason can name internal addresses.
 func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err error) {
-	var upload clientBodyError
-	switch {
-	case r.Context().Err() != nil: // The client has gone.
-	case errors.As(err, &upload):
-		zap.L().Debug("Could not read the request body", zap.String("remoteAddr", r.RemoteAddr), zap.Error(err))
-	default:
+	if clientCaused(r, err) {
+		logClientFailure(r, err)
+	} else {
 		b.logRequestFailure(err, r.Host, r.URL.RequestURI())
 	}
 	status := proxyErrorStatus(err)
 	http.Error(w, http.StatusText(status), status)
 }
 
-// proxyErrorStatus tells an origin that took too long from one that failed.
+// clientCaused reports whether a request failed without any fault of the origin.
+func clientCaused(r *http.Request, err error) bool {
+	var upload clientBodyError
+	return r.Context().Err() != nil || errors.As(err, &upload) ||
+		// ReverseProxy says this about an invalid Upgrade header.
+		strings.HasPrefix(err.Error(), "client tried to switch to invalid protocol")
+}
+
+// proxyErrorStatus tells an origin that took too long from one that failed. If
+// the client's connection timed out during an upload, the origin was not slow.
 func proxyErrorStatus(err error) int {
+	var upload clientBodyError
 	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if !errors.As(err, &upload) && errors.As(err, &ne) && ne.Timeout() {
 		return http.StatusGatewayTimeout
 	}
 	return http.StatusBadGateway
@@ -51,6 +59,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 	proxy := *b.ReverseProxy
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		result.Status = resp.StatusCode
+		watchUpload(r, resp)
 		// Metrics need only status and elapsed time.
 		if !withHooks {
 			return nil
@@ -64,7 +73,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		result.Err = err
-		if b.metrics != nil && r.Context().Err() == nil {
+		if b.metrics != nil && !clientCaused(r, err) {
 			b.metrics.httpErrors.Add(1)
 		}
 		result.Status = proxyErrorStatus(err)
@@ -100,12 +109,14 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 // server only ends a response when its handler returns. The request's context
 // ends then as well, so the hooks get one that lasts.
 func (b *Backend) completeRequest(r *http.Request, result hooks.ResponseCtx) {
+	b.unfinished.add()
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	stop := context.AfterFunc(b.hookCtx, cancel)
 	if req := result.ReqCtx.Req; req != nil {
 		result.ReqCtx.Req = req.WithContext(ctx)
 	}
 	run := func() {
+		defer b.unfinished.done()
 		defer cancel()
 		defer stop()
 		b.runCompletionHooks(ctx, result)
@@ -121,32 +132,56 @@ func (b *Backend) completeRequest(r *http.Request, result hooks.ResponseCtx) {
 	}
 }
 
-// FinishHooks waits for completion hooks that still run after the last request.
-// Once ctx ends, so does the context of all hooks, even of a request that a
-// forced shutdown interrupts later.
+// FinishHooks waits for all requests with completion hooks and for these hooks,
+// also for requests that Shutdown does not wait for: those on upgraded
+// connections, and those whose client has closed an HTTP/2 or HTTP/3 connection.
+// Once ctx ends, so does the context of the hooks, even of a request that ends
+// later. Until then it stays, because a request can start its hooks at any time.
 func (b *Backend) FinishHooks(ctx context.Context) error {
-	if len(b.hookPlan.Completion) == 0 {
+	finished := b.unfinished.wait()
+	if finished == nil {
 		return nil
 	}
-	defer context.AfterFunc(ctx, b.cancelHooks)
-	held := 0
-	defer func() {
-		for range held {
-			<-b.hookSlots
-		}
-	}()
-	for held < completionSlots { // All are free once no hook is running.
-		select {
-		case b.hookSlots <- struct{}{}:
-			held++
-		case <-ctx.Done():
-			if len(b.hookSlots) == held {
-				continue // None is running.
-			}
-			return fmt.Errorf("completion hooks still running: %w", ctx.Err())
-		}
+	select {
+	case <-finished:
+		return nil
+	case <-ctx.Done():
+		b.cancelHooks()
+		return fmt.Errorf("requests or their completion hooks still running: %w", ctx.Err())
 	}
-	return nil
+}
+
+// requestCount is like a WaitGroup, but it can also rise from zero during a wait.
+// The handler of a request can still start after its connection has been closed.
+type requestCount struct {
+	mu   sync.Mutex
+	n    int
+	zero chan struct{} // closed when n becomes zero; nil if nobody waits
+}
+
+func (c *requestCount) add() {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+}
+
+func (c *requestCount) done() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n--; c.n == 0 && c.zero != nil {
+		close(c.zero)
+		c.zero = nil
+	}
+}
+
+// wait returns nil if there is nothing to wait for.
+func (c *requestCount) wait() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n > 0 && c.zero == nil {
+		c.zero = make(chan struct{})
+	}
+	return c.zero
 }
 
 // Capture the underlying errors before ReverseProxy replaces them with
