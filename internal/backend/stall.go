@@ -83,9 +83,9 @@ type stallConn struct {
 	unsent   bool          // Close has left the socket to finish
 	finished bool          // finish has been called
 
-	// Only for Write, which crypto/tls does not call concurrently.
-	movedAt time.Time // when the client last took data, if a write had to wait
-	seen    int64     // what it had taken then
+	// From the last check in Write, which crypto/tls does not call concurrently.
+	movedAt time.Time // when the client had last taken data
+	seen    int64     // how much it had taken
 
 	closed atomic.Bool // set under mu
 }
@@ -167,6 +167,14 @@ func (c *stallConn) finish(ctx context.Context) {
 	}
 }
 
+// closeAfterHandshakeError closes the socket at once. The client has not finished
+// the TLS handshake, so what it has yet to receive is of no use to it.
+func closeAfterHandshakeError(conn net.Conn) {
+	if c := stallConnOf(conn); c != nil {
+		_ = c.Conn.Close()
+	}
+}
+
 // drop closes the socket of a client that takes no data.
 func (c *stallConn) drop() {
 	zap.L().Info("Closing a stalled connection that takes no data",
@@ -219,12 +227,9 @@ func (c *stallConn) Write(p []byte) (int, error) {
 	taken := int64(math.MaxInt64) // The first check has nothing to compare with.
 	if !c.movedAt.IsZero() {
 		// The kernel can accept data without the client taking any, for example
-		// when it enlarges the send buffer. The time then goes on.
-		if n := c.taken(); n > c.seen {
-			c.movedAt, taken = time.Time{}, n
-		} else {
-			moved, taken = c.movedAt, c.seen
-		}
+		// when it enlarges the send buffer. So the time goes on until a check
+		// finds that the client has taken something.
+		moved, taken = c.movedAt, c.seen
 	}
 	for {
 		c.mu.Lock()
