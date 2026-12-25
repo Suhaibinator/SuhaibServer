@@ -43,13 +43,14 @@ func TestStalledConnDropsSendBuffer(t *testing.T) {
 }
 
 // The kernel reports space for more data only once a good part of the send
-// buffer is free. A slow client takes longer than the limit for that.
+// buffer is free. A slow client takes longer than the limit for that. If memory
+// for TCP is short, the kernel does not even accept more until then.
 func TestSlowClientWithLargeSendBuffer(t *testing.T) {
 	const (
 		limit = 600 * time.Millisecond // with the time for unread data 4.2 s
 		size  = 16 << 20
 	)
-	for name, short := range map[string]bool{"space": false} {
+	for name, short := range map[string]bool{"space": false, "no space": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			client, server := tcpPair(t)

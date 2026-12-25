@@ -211,6 +211,7 @@ func (c *stallConn) Write(p []byte) (int, error) {
 	interval := c.limit / stallChecks
 	check, now := interval, time.Now()
 	sent, moved := 0, now
+	taken := int64(math.MaxInt64) // The first check has nothing to compare with.
 	for {
 		c.mu.Lock()
 		c.check = check
@@ -232,13 +233,17 @@ func (c *stallConn) Write(p []byte) (int, error) {
 		if expired {
 			return sent, err
 		}
-		// Writing again also finds space that is too little for the kernel to
-		// report. A large send buffer takes a slow client minutes to empty.
-		if n > 0 {
+		// A slow client takes minutes to empty a large send buffer. The kernel
+		// does not report small amounts of space, which only another write finds,
+		// and if memory for TCP is short, it accepts nothing before half of the
+		// buffer is empty. So go by what the client has received.
+		before := taken
+		taken = c.taken()
+		if taken > before {
 			moved = now
 		}
-		// The client may just have made space that only another write finds.
-		left := stallLimit(c.limit, c.taken()) + interval - now.Sub(moved)
+		// It may have received something just before the first check.
+		left := stallLimit(c.limit, taken) + interval - now.Sub(moved)
 		if left <= 0 {
 			c.drop()
 			return sent, err
