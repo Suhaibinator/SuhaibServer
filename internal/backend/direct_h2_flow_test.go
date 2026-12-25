@@ -463,47 +463,58 @@ func TestDirectH2CreditInAnyOrder(t *testing.T) {
 // A stream that has credit, but has to wait until the client takes other
 // output, does not count as stalled any more.
 func TestDirectH2WaitingForRoomIsNoStall(t *testing.T) {
-	host, port := startHTTPOrigin(t, echoRequest)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
-	b.ClientStallTimeout = time.Hour
-	c := newRawH2Client(t, addr, roots)
-	require.Equal(t, 200, c.wait(c.get("/")).status)
-	sc := onlyH2Conn(t, b)
-	check := func(f func() bool) func() bool {
-		return func() bool {
+	for name, late := range map[string]bool{"credit for the stream last": false, "credit for the connection last": true} {
+		t.Run(name, func(t *testing.T) {
+			host, port := startHTTPOrigin(t, echoRequest)
+			b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+			b.ClientStallTimeout = time.Hour
+			c := newRawH2Client(t, addr, roots)
+			c.autoWindow = false // Its credit could arrive during the test.
+			require.Equal(t, 200, c.wait(c.get("/")).status)
+			sc := onlyH2Conn(t, b)
+			check := func(f func() bool) func() bool {
+				return func() bool {
+					sc.mu.Lock()
+					defer sc.mu.Unlock()
+					return f()
+				}
+			}
+			eventually(t, "the connection to go quiet", check(func() bool { return !sc.flushing && sc.handlers == 0 }))
+
 			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			return f()
-		}
+			st := addTestStreamLocked(sc, 999)
+			st.sendDelta = -sc.peerInitWindow
+			if late {
+				sc.connSendWindow = 0
+			}
+			sc.mu.Unlock()
+			done := make(chan error, 1)
+			go func() {
+				sc.mu.Lock()
+				defer sc.mu.Unlock()
+				_, err := sc.acquireSendLocked(st, 100)
+				done <- err
+			}()
+			eventually(t, "the stream to wait for credit", check(func() bool { return len(sc.windowWait) == 1 && !st.blockedSince.IsZero() }))
+			sc.mu.Lock()
+			sc.flushing = true // a write that the client holds up
+			sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
+			sc.mu.Unlock()
+			require.NoError(t, sc.processWindowUpdate(999, []byte{0, 0, 0, 100}))
+			eventually(t, "the stream to wait for room", check(func() bool { return len(sc.roomWait) == 1 }))
+			if late {
+				require.NoError(t, sc.processWindowUpdate(0, []byte{0, 0, 0, 100}))
+			}
+			sc.mu.Lock()
+			reset := sc.resetStalledLocked(time.Now().Add(100 * time.Hour))
+			sc.wbuf = sc.wbuf[:0]
+			sc.flushing = false
+			sc.roomWait.wakeFirst()
+			sc.mu.Unlock()
+			require.Zero(t, reset)
+			require.NoError(t, <-done)
+		})
 	}
-	eventually(t, "the connection to go quiet", check(func() bool { return !sc.flushing && sc.handlers == 0 }))
-
-	sc.mu.Lock()
-	st := addTestStreamLocked(sc, 999)
-	st.sendDelta = -sc.peerInitWindow
-	sc.mu.Unlock()
-	done := make(chan error, 1)
-	go func() {
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		_, err := sc.acquireSendLocked(st, 100)
-		done <- err
-	}()
-	eventually(t, "the stream to wait for credit", check(func() bool { return len(sc.windowWait) == 1 && !st.blockedSince.IsZero() }))
-	sc.mu.Lock()
-	sc.flushing = true // a write that the client holds up
-	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
-	sc.mu.Unlock()
-	require.NoError(t, sc.processWindowUpdate(999, []byte{0, 0, 0, 100}))
-	eventually(t, "the stream to wait for room", check(func() bool { return len(sc.roomWait) == 1 }))
-	require.True(t, check(st.blockedSince.IsZero)())
-
-	sc.mu.Lock()
-	sc.wbuf = sc.wbuf[:0]
-	sc.flushing = false
-	sc.roomWait.wakeFirst()
-	sc.mu.Unlock()
-	require.NoError(t, <-done)
 }
 
 // Small responses, and the messages of old ones, reach the pending output

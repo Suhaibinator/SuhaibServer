@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -42,29 +43,70 @@ func TestStalledConnDropsSendBuffer(t *testing.T) {
 	require.ErrorIs(t, err, syscall.ECONNRESET)
 }
 
+// The kernel accepts more data when it enlarges the send buffer. That does not
+// make a client that takes nothing any less stalled.
+func TestStalledConnWithGrowingSendBuffer(t *testing.T) {
+	const limit = 200 * time.Millisecond // with the time for unread data at most 1.4 s
+	_, server := tcpPair(t)
+	tcp := server.(*net.TCPConn)
+	require.NoError(t, tcp.SetWriteBuffer(8<<10))
+	c := &stallConn{Conn: server, limit: limit}
+	var writes atomic.Int64
+	written := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := c.Write(make([]byte, 1<<10)); err != nil {
+				written <- err
+				return
+			}
+			writes.Add(1)
+		}
+	}()
+	grown, last := 0, int64(0)
+	for size := 8 << 10; size < 200<<10; size += 4 << 10 { // 4.8 s
+		select {
+		case err := <-written:
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Greater(t, grown, 3, "the buffer must have taken more now and then")
+			return
+		case <-time.After(limit / 2):
+		}
+		if n := writes.Load(); n > last {
+			grown, last = grown+1, n
+		}
+		require.NoError(t, tcp.SetWriteBuffer(size))
+	}
+	t.Fatal("the connection is still open")
+}
+
 // The kernel reports space for more data only once a good part of the send
 // buffer is free. A slow client takes longer than the limit for that. If memory
 // for TCP is short, the kernel does not even accept more until then.
 func TestSlowClientWithLargeSendBuffer(t *testing.T) {
 	const (
 		limit = 600 * time.Millisecond // with the time for unread data 4.2 s
-		size  = 16 << 20
+		size  = 4 << 20
 	)
 	for name, short := range map[string]bool{"space": false, "no space": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			client, server := tcpPair(t)
+			// Linux doubles this. It does not shrink a buffer whose size is set.
+			require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(200<<10))
 			c := &stallConn{Conn: server, limit: limit}
 			written := make(chan error, 1)
 			go func() {
 				_, err := c.Write(make([]byte, size))
 				written <- err
 			}()
+			// If memory for TCP is very short, go on with what the kernel accepts.
+			for i := 0; i < 200 && unsentBytes(server) < 300<<10; i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
 			if short {
-				eventually(t, "the send buffer to fill up", func() bool { return unsentBytes(server) > 1<<20 })
 				require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(1)) // as the kernel does
 			}
-			buf := make([]byte, 32<<10)
+			buf := make([]byte, 8<<10) // so that a third of the buffer takes 5 s
 			stop := time.Now().Add(10 * limit)
 			n := 0
 			for time.Now().Before(stop) {
