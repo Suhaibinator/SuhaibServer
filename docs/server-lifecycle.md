@@ -23,10 +23,12 @@ Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
 On Linux, this includes responses over HTTP/1.1 and HTTP/2 that a slow client
-has yet to receive in full.
+has yet to receive in full. A single client that has stopped reading is enough to
+take up all of this time. Allow at least this much time before forcing a process
+exit during deployment. `docker stop`, for example, waits only 10 seconds unless
+you set `--stop-timeout`, or `stop_grace_period` in Docker Compose.
 On the [direct path](configuration.md#direct-http-forwarding), an HTTP/2 client
-that keeps sending frames can use up this time without an active request.
-Allow at least this much time before forcing a process exit during deployment.
+that keeps sending frames can use up the 30 seconds without an active request.
 
 On other systems, HTTP/2 downloads can end sooner. The server closes a connection
 one second after it has passed the last data to the operating system, even if the

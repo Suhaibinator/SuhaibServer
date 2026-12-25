@@ -65,18 +65,37 @@ using them. A [reload](reload.md) applies changes to new connections.
   may just go first. [Direct HTTP forwarding](#direct-http-forwarding) over
   HTTP/2 can tell the difference and spares only responses that wait for others.
 
+  HTTP/2 and HTTP/3 clients often take in megabytes and then report nothing while
+  they read these, so a slow one looks the same as one that has stalled. Over these
+  protocols, the time is therefore longer by one second for each 8 KB that the
+  client may have yet to read, and by at most six times the setting. With the
+  default, a client that takes nothing at all has 5 minutes, and one that stops
+  after 14 MB or more can have up to 35. Where the server cannot tell how much the
+  client has read, everything that it has sent counts.
+
   Raise the setting for clients that pause downloads for longer, such as media
   players or a restore that reads from the network. Up to 16 KB must get through
   within this time, so less than a minute can cut off very slow connections.
 
-Neither limits the total time. Long downloads continue as long as the client
-reads, and event streams, WebSockets and gRPC streams can be quiet for any
-time. TCP pass-through has no such limits.
+Neither limits the total time. Event streams, WebSockets and gRPC streams can be
+quiet for any time, and long downloads continue as long as the client reads. Over
+HTTP/2 and HTTP/3, some that are very slow can still be cut off:
+
+- The client accepts megabytes in advance and reads less than 8 KB per second. It
+  has to be faster if it accepts more than 16 MB, or if `ClientStallTimeout` is
+  lower than the default. With `1m`, a client that accepts 10 MB in advance can need
+  25 KB per second.
+- A slow download holds up other responses on its connection, because the client
+  accepts nothing more before it has read some of it. Without direct HTTP
+  forwarding, those that wait can end after `ClientStallTimeout`.
+
+TCP pass-through has no such limits.
 
 Some limits are fixed. A TLS handshake and an HTTP/1.1 request header have 10
 seconds each. An HTTP/3 connection closes after a minute without requests, or
 after 30 seconds if nothing arrives at all. A client that has not read all of its
-last response within that minute can lose the rest.
+last response within that minute can lose the rest, and so can a slow one that
+neither reports what it has read nor sends PINGs for 30 seconds.
 
 Request bodies have no limit, because uploads and gRPC streams can pause. A
 client can also stay within all limits by reading a little from time to time. To
@@ -292,12 +311,13 @@ filenames are resolved under `CertsPath`.
 Entries in `MtlsPolicy` and a hook's `match` are checked as well. Earlier
 versions accepted entries that could never match, which left the backend open
 although `MtlsEnabled` was set. `Paths` and `path_prefix` must start with `/`,
-be decoded, contain no `%`, `?`, `#`, `;`, backslash or `//`, and have no `.` or
-`..` segments. A hook's `host` is a single hostname, optionally with a port,
-which is ignored. `Queries` lists names only, such as `token` instead of
-`token=1`. A policy needs `Default: true` or at least one entry. Omit
-`MtlsPolicy` to require a certificate for every request. See
-[mTLS policies](../README.md#mtls-policies) for how entries are matched.
+be decoded, contain no `%`, `?`, `#`, `;`, `*`, backslash or `//`, and have no
+`.` or `..` segments. A final `/.` is allowed because it matches names such as
+`/.git`. A hook's `host` is a single hostname, optionally with a port, which is
+ignored. `Queries` lists names only, such as `token` instead of `token=1`, and
+`list` instead of `list[]` or `list[a]`. A policy needs `Default: true` or at
+least one entry. Omit `MtlsPolicy` to require a certificate for every request.
+See [mTLS policies](../README.md#mtls-policies) for how entries are matched.
 
 Earlier versions passed on `X-Real-IP`, `X-Forwarded-Host` and `Forwarded` from
 every client and appended to its `X-Forwarded-For`, so that clients could forge

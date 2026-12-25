@@ -186,6 +186,7 @@ type directH2Conn struct {
 	pending           []*h2Stream
 	headerBytes       int // sum over handlers and pending
 	connSendWindow    int64
+	maxSendWindow     int64 // highest connSendWindow so far
 	peerInitWindow    int64
 	maxSendDelta      int64 // at least the highest sendDelta of any stream
 	peerMaxFrame      int
@@ -230,6 +231,7 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		trusted:        b.trusts(remoteIP),
 		streams:        make(map[uint32]*h2Stream),
 		connSendWindow: h2DefaultWindow,
+		maxSendWindow:  h2DefaultWindow,
 		peerInitWindow: h2DefaultWindow,
 		peerMaxFrame:   h2MinMaxFrameSize,
 		connRecvAvail:  h2ConnRecvWindow,
@@ -624,6 +626,7 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		if c.connSendWindow > h2MaxWindow {
 			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
 		}
+		c.maxSendWindow = max(c.maxSendWindow, c.connSendWindow)
 		if !c.nextStall.IsZero() {
 			c.connCreditAt = time.Now()
 		}
@@ -647,6 +650,7 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		return nil
 	}
 	c.maxSendDelta = max(c.maxSendDelta, st.sendDelta)
+	st.maxDelta = max(st.maxDelta, st.sendDelta)
 	c.flowCond.Broadcast()
 	return nil
 }

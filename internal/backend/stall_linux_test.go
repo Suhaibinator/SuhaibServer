@@ -194,6 +194,51 @@ func TestFinishGivesUp(t *testing.T) {
 	c.finish(ctx)
 }
 
+// An HTTP/2 client can have data in memory that it reads before the rest.
+func TestFinishAllowsForUnreadData(t *testing.T) {
+	t.Parallel()
+	const size, limit = 256 << 10, 300 * time.Millisecond
+	client, c := closeUnsent(t, limit, size)
+	c.activity.http2.Store(true)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		c.finish(t.Context())
+	}()
+	time.Sleep(3 * limit)
+	require.NoError(t, client.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err := io.CopyN(io.Discard, client, size)
+	require.NoError(t, err)
+	<-finished
+}
+
+// A client gets no time for what it has not received.
+func TestPatienceIgnoresSendBuffer(t *testing.T) {
+	const size = 1 << 20
+	_, server := tcpPair(t)
+	require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(2*size))
+	c := &stallConn{Conn: server, limit: time.Hour}
+	c.activity.http2.Store(true)
+	_, err := c.Write(make([]byte, size))
+	require.NoError(t, err)
+	require.Less(t, c.patience(), stallLimit(time.Hour, size/2))
+}
+
+// A shutdown can close the connection when the one that serves it is done.
+func TestCloseAfterFinishClosesSocket(t *testing.T) {
+	client, server := tcpPair(t)
+	require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(512<<10))
+	c := &stallConn{Conn: server, limit: time.Hour}
+	_, err := c.Write(make([]byte, 256<<10))
+	require.NoError(t, err)
+	require.Greater(t, unsentBytes(server), closingBytes)
+	c.finish(t.Context())
+	require.NoError(t, c.Close())
+	require.ErrorIs(t, server.SetDeadline(time.Time{}), net.ErrClosed)
+	_, err = io.CopyN(io.Discard, client, 256<<10) // The system still sends it.
+	require.NoError(t, err)
+}
+
 // A client that is gone never acknowledges the end of an idle connection, which
 // should not keep the socket open for the whole time limit.
 func TestCloseDoesNotWaitForItself(t *testing.T) {
