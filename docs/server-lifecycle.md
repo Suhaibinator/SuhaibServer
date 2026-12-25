@@ -22,6 +22,8 @@ Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 `server.Run` or `server.RunWithConfigFile` in an embedding application. Both
 listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
+On Linux, this includes responses over HTTP/1.1 and HTTP/2 that a slow client
+has yet to receive in full.
 Allow at least this much time before forcing a process exit during deployment.
 
 On cancellation the library returns `ctx.Err()` after shutdown. The CLI treats

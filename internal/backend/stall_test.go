@@ -413,8 +413,16 @@ func TestFinishedStreamsStayClosed(t *testing.T) {
 				require.Equal(t, "ok", string(h2.wait(id).body))
 			}
 		}
+		// Read on, because a response to a stream that was reset late can follow.
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			for h2.readFrame() {
+			}
+		}()
 		time.Sleep(2 * testStallTimeout)
-		h2.wait(h2.get("/")) // after all earlier frames
+		_ = h2.conn.Close()
+		<-read
 		resets := 0
 		for _, r := range h2.resps {
 			if r.rst {
@@ -533,7 +541,7 @@ func TestStallConnKeepsWriteDeadlines(t *testing.T) {
 // gatedWriter is a response whose writes wait for the test, as they do for
 // flow-control credit.
 type gatedWriter struct {
-	http.ResponseWriter
+	header   http.Header
 	gate     chan struct{}
 	expired  chan struct{}
 	once     sync.Once
@@ -541,7 +549,7 @@ type gatedWriter struct {
 }
 
 func newGatedWriter() *gatedWriter {
-	return &gatedWriter{gate: make(chan struct{}), expired: make(chan struct{})}
+	return &gatedWriter{header: http.Header{}, gate: make(chan struct{}), expired: make(chan struct{})}
 }
 
 func (w *gatedWriter) Write(p []byte) (int, error) {
@@ -553,7 +561,15 @@ func (w *gatedWriter) Write(p []byte) (int, error) {
 	}
 }
 
-func (w *gatedWriter) WriteHeader(int) { _, _ = w.Write(nil) }
+func (w *gatedWriter) Header() http.Header { return w.header }
+
+// WriteHeader waits only for informational responses. A final header goes out
+// with the body.
+func (w *gatedWriter) WriteHeader(code int) {
+	if code < 200 {
+		_, _ = w.Write(nil)
+	}
+}
 
 func (w *gatedWriter) SetWriteDeadline(t time.Time) error {
 	if t.Before(time.Now()) {
@@ -565,38 +581,52 @@ func (w *gatedWriter) SetWriteDeadline(t time.Time) error {
 }
 
 // The servers send a response after others with priority. It is not stalled
-// while these move.
+// while these move. All responses of a connection share this information.
 func TestStallTimeoutAllowsForPriorities(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := &Backend{ClientStallTimeout: testStallTimeout}
-		data := make([]byte, responseBufferSize)
-		h := b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			for {
-				if _, err := w.Write(data); err != nil {
-					return
-				}
+	t.Run("h2", func(t *testing.T) { // matters since Go 1.27
+		synctest.Test(t, func(t *testing.T) {
+			ended := make(chan struct{}, 2)
+			p := startBubbleProxy(t, 0, endlessOrigin(ended))
+			h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+			go func() { _, _ = io.Copy(io.Discard, h2.conn) }()
+			h2.get("/endless", [2]string{"priority", "u=0"})
+			h2.get("/endless", [2]string{"priority", "u=7"})
+			for start := time.Now(); time.Since(start) < 3*testStallTimeout; {
+				time.Sleep(testStallTimeout / stallChecks / 2)
+				require.NoError(t, h2.fr.WriteWindowUpdate(0, responseBufferSize))
 			}
-		}), new(connActivity))
-		r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test/", nil)
-		require.NoError(t, err)
-		r.ProtoMajor = 3
-		first, second := newGatedWriter(), newGatedWriter()
-		var wg sync.WaitGroup
-		wg.Go(func() { h.ServeHTTP(first, r) })
-		wg.Go(func() { h.ServeHTTP(second, r) })
-		start := time.Now()
-		for time.Since(start) < 5*testStallTimeout {
-			time.Sleep(testStallTimeout / stallChecks / 2)
-			first.gate <- struct{}{}
-		}
-		select {
-		case <-second.expired:
-			t.Fatal("ended a response that waited for another")
-		default:
-		}
-		start = time.Now()
-		wg.Wait()
-		within(t, testStallTimeout, time.Second, start)
+			require.Empty(t, ended)
+			start := time.Now()
+			<-ended
+			<-ended
+			within(t, testStallTimeout-testStallTimeout/stallChecks, 2*testStallTimeout/stallChecks, start)
+		})
+	})
+	t.Run("h3", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := startBubbleProxy(t, 0, endlessOrigin(make(chan struct{}, 2)))
+			h := p.b.HTTP3Handler(p.ctx)
+			first, second := newGatedWriter(), newGatedWriter()
+			var wg sync.WaitGroup
+			for _, w := range []*gatedWriter{first, second} {
+				r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test/endless", nil)
+				require.NoError(t, err)
+				r.ProtoMajor = 3
+				wg.Go(func() { h.ServeHTTP(w, r) })
+			}
+			for start := time.Now(); time.Since(start) < 5*testStallTimeout; {
+				time.Sleep(testStallTimeout / stallChecks / 2)
+				first.gate <- struct{}{}
+			}
+			select {
+			case <-second.expired:
+				t.Fatal("ended a response that waited for another")
+			default:
+			}
+			start := time.Now()
+			wg.Wait()
+			within(t, testStallTimeout, time.Second, start)
+		})
 	})
 }
 

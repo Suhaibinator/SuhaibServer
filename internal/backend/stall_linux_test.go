@@ -1,14 +1,20 @@
 package backend
 
 import (
+	"bytes"
+	"context"
+	"crypto/tls"
 	"io"
 	"net"
+	"net/http"
 	"os"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 func tcpPair(t *testing.T) (client, server net.Conn) {
@@ -39,10 +45,11 @@ func TestStalledConnDropsSendBuffer(t *testing.T) {
 // The kernel reports space for more data only once a good part of the send
 // buffer is free. A slow client takes longer than the limit for that.
 func TestSlowClientWithLargeSendBuffer(t *testing.T) {
+	t.Parallel()
 	client, server := tcpPair(t)
 
 	const (
-		limit = time.Second
+		limit = 3 * time.Second // The client may have to wait for a busy CPU.
 		size  = 16 << 20
 	)
 	c := &stallConn{Conn: server, limit: limit}
@@ -52,7 +59,7 @@ func TestSlowClientWithLargeSendBuffer(t *testing.T) {
 		written <- err
 	}()
 	buf := make([]byte, 32<<10)
-	stop := time.Now().Add(3 * limit)
+	stop := time.Now().Add(2 * limit)
 	n := 0
 	for time.Now().Before(stop) {
 		m, err := io.ReadFull(client, buf)
@@ -68,4 +75,134 @@ func TestSlowClientWithLargeSendBuffer(t *testing.T) {
 	_, err := io.CopyN(io.Discard, client, int64(size-n))
 	require.NoError(t, err)
 	require.NoError(t, <-written)
+}
+
+// The server has written a response long before a slow client has received it.
+// The idle timeout must not take away the rest, even though a client that reads
+// on also sends WINDOW_UPDATE, which a closed socket answers with a reset.
+func TestIdleTimeoutLosesNoResponse(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789abcdef"), 1<<14) // 256 KiB
+	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel() // to wait at the same time
+			p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				_, _ = w.Write(body)
+			})
+			p.b.ClientIdleTimeout, p.b.ClientStallTimeout = 50*time.Millisecond, time.Hour
+			ctx, forceClose := context.WithCancel(p.ctx)
+			get := func() (c *rawH2Client, id uint32, ended chan struct{}) {
+				client, server := tcpPair(t)
+				require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(2*len(body)))
+				ended = make(chan struct{})
+				go func() {
+					defer close(ended)
+					p.HandleConnectionContext(ctx, server)
+				}()
+				conn := tls.Client(client, &tls.Config{RootCAs: p.roots, ServerName: "one.test", NextProtos: []string{"h2"}})
+				require.NoError(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
+				require.NoError(t, conn.Handshake())
+				c = newRawH2ClientOn(t, conn, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+				require.NoError(t, c.fr.WriteWindowUpdate(0, 1<<30))
+				return c, c.get("/"), ended
+			}
+			slow, id, slowEnded := get()
+			_, _, stalledEnded := get()
+			time.Sleep(2 * time.Second) // The servers wait a second after GOAWAY.
+			require.True(t, bytes.Equal(body, slow.wait(id).body))
+			for slow.readFrame() {
+			}
+			require.NotNil(t, slow.goAway)
+			_ = slow.conn.Close()
+			<-slowEnded
+
+			// The other client has taken nothing. A forced shutdown does not wait.
+			select {
+			case <-stalledEnded:
+				t.Fatal("gave up a client within its time limit")
+			default:
+			}
+			forceClose()
+			<-stalledEnded
+		})
+	}
+}
+
+// closeUnsent closes a connection with n bytes, which the client has not read.
+func closeUnsent(t *testing.T, limit time.Duration, n int) (client net.Conn, c *stallConn) {
+	t.Helper()
+	client, server := tcpPair(t)
+	require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(2*n))
+	require.NoError(t, server.(*net.TCPConn).SetReadBuffer(32<<10))
+	c = &stallConn{Conn: server, limit: limit}
+	_, err := c.Write(make([]byte, n))
+	require.NoError(t, err)
+	require.Greater(t, unsentBytes(server), closingBytes)
+	read := make(chan error, 1)
+	go func() {
+		_, err := c.Read(make([]byte, 1))
+		read <- err
+	}()
+	time.Sleep(10 * time.Millisecond) // Close also has to end a read in progress.
+	require.NoError(t, c.Close())
+	require.ErrorIs(t, <-read, net.ErrClosed)
+	require.ErrorIs(t, c.SetReadDeadline(time.Now().Add(time.Hour)), net.ErrClosed)
+	require.ErrorIs(t, c.SetWriteDeadline(time.Now().Add(time.Hour)), net.ErrClosed)
+	_, err = c.Read(make([]byte, 1))
+	require.ErrorIs(t, err, net.ErrClosed)
+	_, err = c.Write(make([]byte, 1))
+	require.Error(t, err)
+	require.ErrorIs(t, c.Close(), net.ErrClosed)
+	return client, c
+}
+
+func TestFinishWaitsWhileClientReceives(t *testing.T) {
+	t.Parallel()
+	const size, limit = 256 << 10, 4 * time.Second
+	client, c := closeUnsent(t, limit, size)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		c.finish(t.Context())
+	}()
+	require.NoError(t, client.SetDeadline(time.Now().Add(10*limit)))
+	require.NoError(t, client.(*net.TCPConn).SetWriteBuffer(32<<10))
+	buf := make([]byte, size/16)
+	for range 16 { // in all longer than the limit
+		// A closed socket would answer with a reset, and one that nobody reads
+		// from would block the client.
+		_, _ = client.Write(make([]byte, 64<<10))
+		_, err := io.ReadFull(client, buf)
+		require.NoError(t, err)
+		time.Sleep(limit / 12)
+	}
+	<-finished // although the client has not closed its side
+}
+
+func TestFinishGivesUp(t *testing.T) {
+	const size, limit = 256 << 10, 300 * time.Millisecond
+	client, c := closeUnsent(t, limit, size)
+	start := time.Now()
+	c.finish(t.Context())
+	within(t, limit, 10*time.Second, start)
+	_, err := io.Copy(io.Discard, client)
+	require.ErrorIs(t, err, syscall.ECONNRESET)
+
+	_, c = closeUnsent(t, time.Hour, size)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	c.finish(ctx)
+}
+
+// A client that is gone never acknowledges the end of an idle connection, which
+// should not keep the socket open for the whole time limit.
+func TestCloseDoesNotWaitForItself(t *testing.T) {
+	_, server := tcpPair(t)
+	c := &stallConn{Conn: server, limit: time.Hour}
+	for unsentBytes(server) == 0 { // The system delays some acknowledgements.
+		_, err := c.Write(make([]byte, 64)) // like GOAWAY and close_notify
+		require.NoError(t, err)
+	}
+	require.NoError(t, c.Close())
+	require.False(t, c.unsent)
 }

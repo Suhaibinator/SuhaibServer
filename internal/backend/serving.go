@@ -125,6 +125,8 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, state tls.ConnectionState, prefix []byte) error {
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
+			// HTTP/2 gets here only without a remote address, which TCP always
+			// has. So limitStalls, which does nothing for HTTP/1.1, is left out.
 			server: &http.Server{
 				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
 				ConnContext:       b.plainConnectionContext,

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -26,6 +27,10 @@ import (
 // stallChecks is how often progress is checked within ClientStallTimeout.
 const stallChecks = 10
 
+// closingBytes is more than GOAWAY, close_notify and FIN take. A client that is
+// gone never acknowledges them, so stallConn does not wait for them alone.
+const closingBytes = 256
+
 // noWriteTimeout never passes, but gives each HTTP/2 stream of net/http a timer
 // that ends with the stream. Without one, a deadline that stallHandler sets
 // just as the stream ends starts a timer for a closed stream. That would keep
@@ -34,24 +39,117 @@ const noWriteTimeout = 100 * 365 * 24 * time.Hour
 
 // stallConn closes the client's connection if a write makes no progress for
 // limit. It keeps to earlier write deadlines set by crypto/tls and the servers.
+// It relies on being able to go on after a write deadline, as Unix allows.
+//
+// The send buffer can hold megabytes that a slow client has yet to receive when
+// the servers close a connection, for example an idle one. An HTTP/2 client also
+// sends WINDOW_UPDATE as it reads. The kernel answers that with a reset if the
+// socket is closed, and the rest is lost. So Close then ends only the sending
+// side, and finish closes the socket.
 type stallConn struct {
 	net.Conn
 	limit time.Duration
 
 	mu       sync.Mutex
 	deadline time.Time // set through SetWriteDeadline; zero if none
+	unsent   bool      // Close has left the socket to finish
+
+	closed atomic.Bool // set under mu
+}
+
+func (c *stallConn) Read(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Read(p)
+	if err != nil && c.closed.Load() {
+		err = net.ErrClosed
+	}
+	return n, err
+}
+
+// Close does not wait. Whoever serves the connection must call finish.
+func (c *stallConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Swap(true) {
+		return net.ErrClosed
+	}
+	tcp, ok := c.Conn.(*net.TCPConn)
+	if !ok || unsentBytes(tcp) <= closingBytes || tcp.CloseWrite() != nil {
+		return c.Conn.Close()
+	}
+	c.unsent = true
+	c.deadline = aLongTimeAgo
+	return tcp.SetDeadline(aLongTimeAgo) // ends reads and writes in progress
+}
+
+// finish waits after Close until the client has received everything. It gives up
+// when ctx ends or when the client takes no data for limit.
+func (c *stallConn) finish(ctx context.Context) {
+	c.mu.Lock()
+	unsent := c.unsent
+	c.mu.Unlock()
+	if !unsent {
+		return
+	}
+	defer c.Conn.Close()
+	defer context.AfterFunc(ctx, func() { _ = c.Conn.Close() })()
+	discard := make([]byte, 4<<10)
+	left, moved := unsentBytes(c.Conn), time.Now()
+	for {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(min(time.Second, c.limit/stallChecks)))
+		var err error
+		for err == nil {
+			_, err = c.Conn.Read(discard)
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return // Nothing more arrives that could cause a reset.
+		}
+		n := unsentBytes(c.Conn)
+		if n == 0 {
+			return
+		}
+		if n < left {
+			left, moved = n, time.Now()
+		} else if time.Since(moved) >= c.limit {
+			c.drop()
+			return
+		}
+	}
+}
+
+// drop closes the socket of a client that takes no data.
+func (c *stallConn) drop() {
+	zap.S().Infof("Closing the stalled connection of %s: no data taken for %v", c.RemoteAddr(), c.limit)
+	if tcp, ok := c.Conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0) // Let the kernel drop its buffer as well.
+	}
+	_ = c.Conn.Close()
 }
 
 func (c *stallConn) SetDeadline(t time.Time) error {
-	if err := c.Conn.SetReadDeadline(t); err != nil {
+	if err := c.SetReadDeadline(t); err != nil {
 		return err
 	}
 	return c.SetWriteDeadline(t)
 }
 
+func (c *stallConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
 func (c *stallConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	c.deadline = t
 	return c.armLocked(time.Now())
 }
@@ -93,11 +191,7 @@ func (c *stallConn) Write(p []byte) (int, error) {
 			stuck = 0
 		}
 		if stuck > stallChecks { // It may have made room during the first.
-			zap.S().Infof("Closing the stalled connection of %s: no data taken for %v", c.RemoteAddr(), c.limit)
-			if tcp, ok := c.Conn.(*net.TCPConn); ok {
-				_ = tcp.SetLinger(0) // Let the kernel drop its buffer as well.
-			}
-			_ = c.Conn.Close()
+			c.drop()
 			return sent, err
 		}
 	}

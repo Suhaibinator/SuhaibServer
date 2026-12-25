@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,16 +27,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type pipeListener chan net.Conn
-
-func (l pipeListener) Accept() (net.Conn, error) {
-	if c, ok := <-l; ok {
-		return c, nil
-	}
-	return nil, net.ErrClosed
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
 }
-func (l pipeListener) Close() error   { return nil }
-func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// closeNotifier tells when the server closes a connection.
+type closeNotifier struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *closeNotifier) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
 
 func TestPlainHTTPTimeouts(t *testing.T) {
 	const request = " / HTTP/1.1\r\nHost: example.com\r\n"
@@ -53,19 +81,17 @@ func TestPlainHTTPTimeouts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				routes := newStaticRoutes(&Config{}, map[string]*backend.Backend{"example.com": {}})
-				srv := newRedirectServer(routes, "443")
-				closed := make(chan struct{})
-				srv.ConnState = func(_ net.Conn, s http.ConnState) {
-					if s == http.StateClosed {
-						close(closed)
-					}
-				}
-				ln := make(pipeListener)
-				go func() { _ = srv.Serve(ln) }()
-				defer close(ln)
+				ctx, cancel := context.WithCancel(t.Context())
+				plain, stopped := newPipeListener(), make(chan error, 1)
+				go func() { stopped <- serve(ctx, plain, newPipeListener(), routes, time.Second) }()
+				defer func() {
+					cancel()
+					require.ErrorIs(t, <-stopped, context.Canceled)
+				}()
 				client, server := net.Pipe()
 				defer client.Close()
-				ln <- server
+				conn := &closeNotifier{Conn: server, closed: make(chan struct{})}
+				plain.conns <- conn
 				start := time.Now()
 				_, err := io.WriteString(client, tc.send)
 				require.NoError(t, err)
@@ -73,7 +99,7 @@ func TestPlainHTTPTimeouts(t *testing.T) {
 					go func() { _, _ = io.Copy(io.Discard, client) }()
 				}
 				select {
-				case <-closed:
+				case <-conn.closed:
 				case <-time.After(time.Hour):
 				}
 				// net/http waits half a second for the client's end.
