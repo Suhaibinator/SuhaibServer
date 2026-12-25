@@ -16,6 +16,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -148,6 +150,7 @@ func TestClientTimeoutSettings(t *testing.T) {
 	for _, host := range hosts {
 		for _, proto := range protos {
 			t.Run(host+"/"+proto, func(t *testing.T) {
+				t.Parallel() // to wait at the same time
 				tr := p.transport(t, host, proto)
 				if tr, ok := tr.(*http3.Transport); ok {
 					tr.QUICConfig = &quic.Config{MaxStreamReceiveWindow: 64 << 10, InitialStreamReceiveWindow: 64 << 10}
@@ -191,6 +194,43 @@ func TestClientTimeoutSettings(t *testing.T) {
 				require.NoError(t, err, "the idle connection is still open")
 			})
 		}
+	}
+}
+
+// A client that still has data to read can be silent for longer than the limit.
+// HTTP/1.1 is different: the client's system reports what it has read.
+func TestClientReadsBeforeItReports(t *testing.T) {
+	const limit = 500 * time.Millisecond
+	body := make([]byte, 6<<20) // more than the clients accept in advance
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(origin.Close)
+	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
+	require.NoError(t, err)
+	p := startConfigProxy(t, &Config{
+		ClientStallTimeout: Duration{Duration: limit},
+		Backends: []BackendConfig{
+			{Hostname: "standard.test", OriginServer: host, OriginPort: port},
+			{Hostname: "direct.test", OriginServer: host, OriginPort: port, DirectHTTPMaxIdle: 8},
+		},
+	})
+	for _, name := range []string{"standard.test/h2", "direct.test/h2", "standard.test/h3"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel() // to wait at the same time
+			host, proto, _ := strings.Cut(name, "/")
+			req, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+p.secure, nil)
+			require.NoError(t, err)
+			req.Host = host
+			resp, err := p.transport(t, host, proto).RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			time.Sleep(3 * limit)
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Len(t, got, len(body))
+		})
 	}
 }
 

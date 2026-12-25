@@ -103,10 +103,8 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 		zap.S().Errorf("Error handling backend for SNI=%q: %v", sni, err)
 		pconn.Close()
 	}
-	if pc, ok := pconn.(*proxy_router.PeekedConn); ok {
-		if client, ok := pc.Conn.(*stallConn); ok {
-			client.finish(ctx)
-		}
+	if client := stallConnOf(pconn); client != nil {
+		client.finish(ctx)
 	}
 }
 

@@ -426,6 +426,9 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 	if state.NegotiatedProtocol == "h2" {
 		unregister()
+		if c := stallConnOf(conn); c != nil {
+			c.activity.http2.Store(true)
+		}
 		b.serveDirectH2(ctx, dialCtx, cancelDial, tlsConn, cork, state, remoteIP)
 		_ = tlsConn.Close()
 		return nil

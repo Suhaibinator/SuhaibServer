@@ -55,6 +55,7 @@ type h2Stream struct {
 
 	// Guarded by c.mu.
 	sendWindow   int64
+	maxDelta     int64 // highest sendWindow so far, less the connection's peerInitWindow
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
