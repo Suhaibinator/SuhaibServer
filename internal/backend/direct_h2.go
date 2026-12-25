@@ -34,13 +34,13 @@ import (
 // buffer, and any frames appended meanwhile, to the TLS connection. Under load
 // this coalesces frames from many streams into large writes. When the buffer is
 // full, streams wait for their turn before they add to it. There is extra room
-// for the start of each response, so that small ones need not wait for large
-// ones. A stream with a large body that finds no write in progress becomes the
-// flusher and sends its DATA frames from its own buffer, after the pending ones.
-// Either way, the TLS records of one pass share a socket write (see corkConn).
-// The reader never writes to or waits for the socket itself: a client may finish
-// sending before it reads, so blocking the reader on output could deadlock both
-// ends.
+// for those that have little to send, so that small responses and messages need
+// not wait for large responses. A stream with a large body that finds no write in
+// progress becomes the flusher and sends its DATA frames from its own buffer,
+// after the pending ones. Either way, the TLS records of one pass share a socket
+// write (see corkConn). The reader never writes to or waits for the socket
+// itself: a client may finish sending before it reads, so blocking the reader on
+// output could deadlock both ends.
 
 const (
 	h2ClientPreface        = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -67,10 +67,16 @@ const (
 	// flusher to take it.
 	h2MaxPendingWrite = 64 << 10
 	// Streams that have sent less than h2StartBytes also have extra room, so that
-	// small responses do not wait for large ones. There is only so much of it for
-	// each write, because the others must get their turn, too.
+	// small responses do not wait for large ones. Later they have it for pieces of
+	// up to h2ShortPiece, such as the messages of an event stream. There is only so
+	// much of it for each write, because the others must get their turn, too.
+	// Longer pieces that do not fill a frame have as much room of their own. If
+	// they waited for a turn each, their streams would get less than their share.
+	// They can also belong to a large response that arrives in chunks, and must
+	// not take the room of small ones.
 	h2StartBytes      = 64 << 10
-	h2MaxPendingStart = 16 << 10
+	h2ShortPiece      = 4 << 10
+	h2MaxPendingExtra = 16 << 10
 	h2ReadBufSize     = h2MinMaxFrameSize + h2FrameHeaderLen + 4096
 	// DATA payload per frame so a frame fills exactly one 16 KiB TLS record.
 	h2DataChunk = h2MinMaxFrameSize - h2FrameHeaderLen
@@ -209,8 +215,8 @@ type directH2Conn struct {
 	wbuf              []byte
 	wspare            []byte
 	roomWait          h2WaitQueue // for room in wbuf
+	pendingExtra      [2]int      // bytes in wbuf that could use extra room, by kind
 	flushing          bool
-	pendingStart      int   // bytes in wbuf of streams that had extra room
 	queuedControl     int   // control frames queued since a flusher took wbuf
 	werr              error // output is over: failed, closed or lingering
 	workClosed        bool
@@ -1310,21 +1316,35 @@ func (c *directH2Conn) sendErrLocked(st *h2Stream) error {
 	return nil
 }
 
-// atStart reports whether st has sent so little that there is extra room for it.
-func (st *h2Stream) atStart() bool { return st.sent < h2StartBytes }
+// Kinds of extra room in the pending output.
+const (
+	h2RoomShort = iota // for the start of a response and for short pieces
+	h2RoomPart         // for longer pieces that do not fill a frame
+)
+
+// extraRoom returns the kind of extra room for what st writes next, if any.
+func (st *h2Stream) extraRoom() (kind int, ok bool) {
+	if st.sent < h2StartBytes || st.next <= h2ShortPiece {
+		return h2RoomShort, true
+	}
+	return h2RoomPart, st.next < h2DataChunk
+}
 
 // hasRoomLocked reports whether st may add to the pending output now.
 func (c *directH2Conn) hasRoomLocked(st *h2Stream) bool {
-	if st.atStart() && c.pendingStart < h2MaxPendingStart {
+	if kind, ok := st.extraRoom(); ok && c.pendingExtra[kind] < h2MaxPendingExtra {
 		return true
 	}
 	return len(c.wbuf) < h2MaxPendingWrite && (len(c.roomWait) == 0 || c.roomWait[0] == st)
 }
 
-// wakeAtStartLocked wakes the first waiting stream that can use the extra room.
-func (c *directH2Conn) wakeAtStartLocked() {
-	if i := slices.IndexFunc(c.roomWait, (*h2Stream).atStart); i >= 0 {
-		c.roomWait[i].cond.Broadcast()
+// wakeExtraLocked wakes the first waiting stream for this kind of extra room.
+func (c *directH2Conn) wakeExtraLocked(kind int) {
+	for _, st := range c.roomWait {
+		if k, ok := st.extraRoom(); ok && k == kind {
+			st.cond.Broadcast()
+			return
+		}
 	}
 }
 
@@ -1338,8 +1358,8 @@ func (c *directH2Conn) waitRoomLocked(st *h2Stream) error {
 	c.roomWait = append(c.roomWait, st)
 	defer func() {
 		c.roomWait.leave(st)
-		if st.atStart() {
-			c.wakeAtStartLocked()
+		if kind, ok := st.extraRoom(); ok {
+			c.wakeExtraLocked(kind)
 		}
 	}()
 	for {
@@ -1410,6 +1430,7 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 
 // writeDataLocked appends DATA frames carrying p, waiting for flow control.
 func (c *directH2Conn) writeDataLocked(st *h2Stream, p []byte, endStream bool) error {
+	st.next = len(p)
 	if len(p) == 0 {
 		if !endStream {
 			return nil
@@ -1433,6 +1454,7 @@ func (c *directH2Conn) writeDataLocked(st *h2Stream, p []byte, endStream bool) e
 
 // sendHeadersLocked appends a header block once there is room for it.
 func (c *directH2Conn) sendHeadersLocked(st *h2Stream, block []byte, endStream bool) error {
+	st.next = len(block)
 	if err := c.waitRoomLocked(st); err != nil {
 		return err
 	}
@@ -1472,8 +1494,8 @@ func (c *directH2Conn) appendDataLocked(st *h2Stream, p []byte, endStream bool) 
 
 // countPendingLocked records that st has added n bytes to the pending output.
 func (c *directH2Conn) countPendingLocked(st *h2Stream, n int) {
-	if st.atStart() {
-		c.pendingStart += n
+	if kind, ok := st.extraRoom(); ok {
+		c.pendingExtra[kind] += n
 	}
 	st.sent += int64(n)
 }
@@ -1607,12 +1629,13 @@ func (c *directH2Conn) writePassLocked(body []byte, sid uint32, endStream bool) 
 	buf := c.wbuf
 	c.wbuf = c.wspare[:0]
 	c.wspare = nil
-	c.pendingStart = 0
+	c.pendingExtra = [2]int{}
 	c.queuedControl = 0
 	// There is room again. Do not wait for the write, which can block for as long
 	// as the client does not read.
 	c.roomWait.wakeFirst()
-	c.wakeAtStartLocked()
+	c.wakeExtraLocked(h2RoomShort)
+	c.wakeExtraLocked(h2RoomPart)
 	c.mu.Unlock()
 	err := c.writeRecords(buf, len(body) == 0)
 	if err == nil && len(body) > 0 {

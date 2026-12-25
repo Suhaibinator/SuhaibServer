@@ -58,6 +58,7 @@ type h2Stream struct {
 	// Guarded by c.mu.
 	sendDelta    int64 // send window less the connection's peerInitWindow
 	sent         int64 // bytes of the response queued or written so far
+	next         int   // size of the piece that it writes, or wrote last
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM

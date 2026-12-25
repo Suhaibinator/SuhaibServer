@@ -440,12 +440,18 @@ func TestDirectH2RepeatedSettingCost(t *testing.T) {
 	short := slices.Collect(slices.Chunk(long, 6)) // one setting per frame
 	cost := func(frames ...[]byte) time.Duration {
 		best := time.Hour
-		for range 200 {
+		for range 100 {
 			start := time.Now()
 			for _, frame := range frames {
 				require.NoError(t, sc.processSettings(0, 0, frame))
 			}
 			best = min(best, time.Since(start))
+			// Too many replies that have not been sent would end the connection.
+			eventually(t, "the replies to go out", func() bool {
+				sc.mu.Lock()
+				defer sc.mu.Unlock()
+				return sc.queuedControl == 0
+			})
 		}
 		return best
 	}

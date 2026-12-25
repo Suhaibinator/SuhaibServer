@@ -506,21 +506,34 @@ func TestDirectH2WaitingForRoomIsNoStall(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
-// Small responses reach the pending output although large ones wait for room
-// there. A client on a slow link would otherwise wait for a frame of each.
+// Small responses, and the messages of old ones, reach the pending output
+// although large ones wait for room there. A client on a slow link would
+// otherwise wait for a frame of each.
 func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
+	const largeSize, oldSize = 2 << 20, h2StartBytes + 200
+	next := make(chan struct{})
 	host, port := startHTTPOrigin(t, func(w http.ResponseWriter, r *http.Request) {
 		seed, _ := strconv.Atoi(r.URL.Query().Get("seed"))
 		size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+		body := numberedBody(uint32(seed), size)
 		w.Header().Set("X-Pad", r.Header.Get("X-Pad"))
-		if r.URL.Path == "/trailers" {
+		switch r.URL.Path {
+		case "/trailers":
 			w.Header().Set("Trailer", "X-End")
 			defer w.Header().Set("X-End", "1")
 			w.(http.Flusher).Flush()
-		} else {
+		case "/chunked":
+			w.(http.Flusher).Flush()
+		default:
 			w.Header().Set("Content-Length", strconv.Itoa(size))
 		}
-		_, _ = w.Write(numberedBody(uint32(seed), size))
+		if size > h2StartBytes && size < largeSize {
+			_, _ = w.Write(body[:h2StartBytes])
+			w.(http.Flusher).Flush()
+			<-next
+			body = body[h2StartBytes:]
+		}
+		_, _ = w.Write(body)
 	})
 	gates := make(chan *writeGate, 1)
 	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
@@ -528,7 +541,9 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 		gates <- g
 		return g
 	}})
-	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})
+	// None can finish before the client stops reading.
+	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: h2StartBytes})
+	c.autoWindow = false
 	require.NoError(t, c.fr.WriteWindowUpdate(0, 1<<30))
 	c.ping()
 	sc, gate := onlyH2Conn(t, b), <-gates
@@ -538,27 +553,67 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 		sizes[id] = size
 		return id
 	}
+	quiet := 0 // handlers that wait for the origin
 	allWait := func() bool {
 		writing := countStacks("(*directH2Conn).runStream", "writePassLocked")
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
 		return sc.maxClientStreamID == c.nextID-2 && len(sc.wbuf) >= h2MaxPendingWrite &&
-			sc.handlers == len(sc.roomWait)+writing
+			sc.handlers == len(sc.roomWait)+writing+quiet
+	}
+	finished := func(id uint32) func() bool {
+		return func() bool {
+			sc.mu.Lock()
+			defer sc.mu.Unlock()
+			return sc.maxClientStreamID >= id && sc.streams[id] == nil
+		}
 	}
 
-	var large []uint32
-	for range 12 {
-		large = append(large, get("/", 2<<20))
+	handler := [2]string{"te", "trailers"}
+	old := []uint32{
+		get("/", oldSize), get("/chunked", oldSize, handler), get("/trailers", oldSize, handler),
+		get("/", h2StartBytes+10_000), // longer, but less than a frame
 	}
-	for _, id := range large {
+	const large = 12
+	for range large {
+		get("/", largeSize)
+	}
+	for id := range sizes {
 		for len(c.resp(id).body) < h2StartBytes {
 			require.True(t, c.readFrame())
 		}
 	}
+	// An old one must not be the one that writes when the client stops reading.
+	eventually(t, "the output to end", func() bool {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		return len(sc.windowWait) == large && !sc.flushing
+	})
 	gate.hold(true)
-	eventually(t, "the large responses to wait for the client", allWait)
+	require.NoError(t, c.fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20}))
+	quiet = len(old)
+	eventually(t, "the large responses to wait for the client", func() bool {
+		if !allWait() {
+			return false
+		}
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		unused := sc.pendingExtra == [2]int{}
+		for _, st := range sc.roomWait {
+			_, ok := st.extraRoom()
+			unused = unused && !ok
+		}
+		if !unused {
+			gate.let(1) // One had little to write. Its next piece is likely larger.
+		}
+		return unused
+	})
 
-	handler := [2]string{"te", "trailers"}
+	close(next)
+	quiet = 0
+	for i, id := range old {
+		eventually(t, "a message and the end of old response "+strconv.Itoa(i), finished(id))
+	}
 	for _, test := range []struct {
 		name, path string
 		size       int
@@ -571,11 +626,7 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 		{"larger than the origin reader's buffer", "/", 10_000, nil},
 	} {
 		id := get(test.path, test.size, test.extra...)
-		eventually(t, "a response to be ready to go out: "+test.name, func() bool {
-			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			return sc.maxClientStreamID == id && sc.streams[id] == nil
-		})
+		eventually(t, "a response to be ready to go out: "+test.name, finished(id))
 	}
 
 	// There is an end to it. The rest wait, but each takes only one turn, so
@@ -593,7 +644,7 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 	sc.mu.Lock()
 	pending := len(sc.wbuf)
 	sc.mu.Unlock()
-	require.LessOrEqual(t, pending, h2MaxPendingWrite+h2MaxPendingStart+2*(h2MinMaxFrameSize+4096))
+	require.LessOrEqual(t, pending, h2MaxUnread)
 	gate.hold(false)
 	begun := uint32(0)
 	for id, size := range sizes {
@@ -616,10 +667,11 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 }
 
 // Large responses add to the pending output strictly in turn, also when one is
-// woken for another reason. In each pass, small ones use the extra room as well,
-// but no more than that.
+// woken for another reason. In each pass, small ones and longer pieces that do not
+// fill a frame use the extra room as well, but no more than that.
 func TestDirectH2StreamsTakeTurns(t *testing.T) {
-	const large, small, smallSize, passes = 7, 60, 3000, 40
+	const large, passes = 7, 40
+	extra := [2]struct{ streams, size int }{h2RoomShort: {60, 5000}, h2RoomPart: {40, 6000}}
 	host, port := startHTTPOrigin(t, echoRequest)
 	conns := make(chan *refillConn, 1)
 	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
@@ -641,10 +693,10 @@ func TestDirectH2StreamsTakeTurns(t *testing.T) {
 	sc.mu.Lock()
 	sc.flushing = true // The test writes.
 	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
-	sc.pendingStart = h2MaxPendingStart
+	sc.pendingExtra = [2]int{h2MaxPendingExtra, h2MaxPendingExtra}
 	sc.mu.Unlock()
-	var turns []int // of the large responses; guarded by sc.mu, like smallLeft
-	smallLeft := 0
+	var turns []int // of the large responses; guarded by sc.mu, like left
+	var left [2]int // streams that have not used the extra room yet, by kind
 	full := make([]byte, h2MinMaxFrameSize)
 	var wg sync.WaitGroup
 	stop := func() {
@@ -655,8 +707,12 @@ func TestDirectH2StreamsTakeTurns(t *testing.T) {
 	allWait := func() bool {
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
-		return len(sc.roomWait) == large+smallLeft && len(sc.wbuf) >= h2MaxPendingWrite &&
-			(smallLeft == 0 || sc.pendingStart >= h2MaxPendingStart)
+		for kind, n := range left {
+			if n > 0 && sc.pendingExtra[kind] < h2MaxPendingExtra {
+				return false
+			}
+		}
+		return len(sc.roomWait) == large+left[0]+left[1] && len(sc.wbuf) >= h2MaxPendingWrite
 	}
 	for i := range large {
 		wg.Go(func() {
@@ -674,37 +730,55 @@ func TestDirectH2StreamsTakeTurns(t *testing.T) {
 			return len(sc.roomWait) == i+1
 		})
 	}
-	sc.mu.Lock()
-	smallLeft = small
-	sc.mu.Unlock()
-	for i := range small {
-		wg.Go(func() {
-			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			st := addTestStreamLocked(sc, uint32(2001+2*i))
-			st.sent = 0
-			_ = sc.sendHeadersLocked(st, full[:smallSize], false)
-			smallLeft--
-		})
+	for kind, e := range extra {
+		sc.mu.Lock()
+		left[kind] = e.streams
+		sc.mu.Unlock()
+		for i := range e.streams {
+			wg.Go(func() {
+				sc.mu.Lock()
+				defer sc.mu.Unlock()
+				st := addTestStreamLocked(sc, uint32(2001+1000*kind+2*i))
+				size := e.size
+				if kind == h2RoomShort && i%2 == 0 {
+					size = h2ShortPiece
+				} else if kind == h2RoomShort {
+					st.sent = 0
+				}
+				_ = sc.sendHeadersLocked(st, full[:size], false)
+				left[kind]--
+			})
+		}
 	}
 	eventually(t, "all to wait", allWait)
+	sc.mu.Lock()
+	before := left
+	sc.mu.Unlock()
 	for pass := range passes {
 		sc.mu.Lock()
 		if pass%2 == 1 {
 			sc.wakeStreamsLocked() // as WINDOW_UPDATE frames could
 		}
 		sc.writePassLocked(nil, 0, false)
+		kept := cap(sc.wspare)
 		sc.mu.Unlock()
+		require.GreaterOrEqual(t, kept, h2MaxPendingWrite, "the buffer is made again for each write")
 		eventually(t, "all room to be used", allWait)
 		sc.mu.Lock()
-		pending, took, left := len(sc.wbuf), len(turns), smallLeft
+		pending, took, after := len(sc.wbuf), len(turns), left
 		sc.mu.Unlock()
-		require.Less(t, pending, h2MaxPendingWrite+h2MaxPendingStart+h2MinMaxFrameSize+smallSize+100)
+		require.Less(t, pending, h2MaxPendingWrite+2*h2MaxPendingExtra+h2MinMaxFrameSize+5000+6000+100)
 		if pass == 0 {
-			require.GreaterOrEqual(t, took, 3, "small responses keep large ones waiting")
+			require.GreaterOrEqual(t, took, 2, "small responses keep large ones waiting")
 		}
+		for kind, e := range extra {
+			if after[kind] > 0 {
+				require.Greater(t, before[kind]-after[kind], h2MaxPendingExtra/(h2FrameHeaderLen+e.size), "pass %d does not use extra room %d", pass, kind)
+			}
+		}
+		before = after
 		if pass == passes-1 {
-			require.Zero(t, left)
+			require.Zero(t, after)
 		}
 	}
 	stop()
@@ -754,7 +828,7 @@ func TestDirectH2AllOutputWaitsForRoom(t *testing.T) {
 			st := addTestStreamLocked(sc, uint32(1001+2*i))
 			st.sent = 0
 			st.remoteClosed = true
-			sc.pendingStart = h2MaxPendingStart
+			sc.pendingExtra = [2]int{h2MaxPendingExtra, h2MaxPendingExtra}
 			sc.flushing = true // a write that the client holds up
 			sc.wbuf = append(sc.wbuf[:0], make([]byte, h2MaxPendingWrite)...)
 			sc.mu.Unlock()

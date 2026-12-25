@@ -1248,9 +1248,10 @@ func (c *refillConn) Write(p []byte) (int, error) {
 }
 
 // addTestStreamLocked opens a stream that has no request and no handler. It has
-// sent so much already that it has to take turns with others.
+// sent so much already, and has so much to write, that it has to take turns with
+// others.
 func addTestStreamLocked(c *directH2Conn, id uint32) *h2Stream {
-	st := &h2Stream{c: c, id: id, sent: h2StartBytes}
+	st := &h2Stream{c: c, id: id, sent: h2StartBytes, next: h2MinMaxFrameSize}
 	st.cond.L = &c.mu
 	c.streams[id] = st
 	return st
