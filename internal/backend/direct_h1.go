@@ -452,6 +452,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 		}
 		logHandshakeError(conn.RemoteAddr().String(), err)
 		_ = tlsConn.Close()
+		closeAfterHandshakeError(conn)
 		return nil
 	}
 	_ = tlsConn.SetDeadline(time.Time{})

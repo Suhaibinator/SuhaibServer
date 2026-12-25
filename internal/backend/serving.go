@@ -84,12 +84,10 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 				ReadHeaderTimeout: 10 * time.Second,
 				WriteTimeout:      noWriteTimeout,
 				IdleTimeout:       b.ClientIdleTimeout,
+				ConnState:         b.connState,
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),
-		}
-		if b.metrics != nil {
-			s.server.ConnState = b.metrics.connState
 		}
 		b.httpServer = s
 		go func() {
@@ -332,6 +330,20 @@ func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(func() { close(c.done) })
 	return err
+}
+
+func (b *Backend) connState(conn net.Conn, state http.ConnState) {
+	if state != http.StateClosed {
+		return
+	}
+	if tc, ok := conn.(*tls.Conn); ok && !tc.ConnectionState().HandshakeComplete {
+		if c, ok := tc.NetConn().(*trackedConn); ok {
+			closeAfterHandshakeError(c.Conn)
+		}
+		if b.metrics != nil {
+			b.metrics.handshakeErrors.Add(1)
+		}
+	}
 }
 
 type connectionListener struct {
