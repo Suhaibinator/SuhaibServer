@@ -298,10 +298,8 @@ Requests the direct path does not handle, such as uploads, run the regular
 proxy handler on the same connection, with the same request and response
 behavior as Go's HTTP/2 server. Bursts of streams the client resets
 immediately are limited, and a connection that keeps opening streams beyond
-the limit is closed with `ENHANCE_YOUR_CALM`. If the client does not read, a
-stream that it resets can count until its queued response has been sent. A
-client that sends control frames without reading the replies is disconnected
-once 10,000 are waiting.
+the limit is closed with `ENHANCE_YOUR_CALM`. A client that sends control
+frames without reading the replies is disconnected once 10,000 are waiting.
 
 A GET without `Accept-Encoding` or `Range` is sent to the origin with
 `Accept-Encoding: gzip`, and a gzip response is decompressed for the client,
