@@ -129,6 +129,9 @@ func (httpErrorWriter) Write(p []byte) (int, error) {
 	if handshake, ok := strings.CutPrefix(text, "http: TLS handshake error from "); ok {
 		remoteAddr, reason, _ := strings.Cut(handshake, ": ")
 		logHandshakeError(remoteAddr, errors.New(reason))
+	} else if strings.HasPrefix(text, "http2: server: error reading preface from client ") {
+		// The client has reset its connection right after the handshake.
+		zap.L().Info("HTTP server error", zap.String("detail", text))
 	} else if strings.Contains(text, "panic serving") {
 		zap.L().Error("HTTP server panic", zap.String("detail", text))
 	} else {

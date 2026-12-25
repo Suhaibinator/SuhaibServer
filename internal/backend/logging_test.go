@@ -691,11 +691,13 @@ func TestHTTPErrorLog(t *testing.T) {
 	logs := captureLogs(t, zap.InfoLevel)
 	HTTPErrorLog.Printf("http: panic serving %v: %v\n%s", "192.0.2.1:1", "oops", "goroutine 1")
 	HTTPErrorLog.Printf("http: Accept error: %v; retrying in %v", "oops", time.Second)
+	HTTPErrorLog.Printf("http2: server: error reading preface from client %v: %v", "192.0.2.1:1", "connection reset by peer")
 	entries := logs.All()
-	require.Len(t, entries, 2)
+	require.Len(t, entries, 3)
 	require.Equal(t, zap.ErrorLevel, entries[0].Level)
 	require.Contains(t, entries[0].ContextMap()["detail"], "oops")
 	require.Equal(t, zap.WarnLevel, entries[1].Level)
+	require.Equal(t, zap.InfoLevel, entries[2].Level, "clients cause this at will")
 }
 
 // A panic comes from a bug, for example in an application's transport. No server
