@@ -41,8 +41,10 @@ func TestTunnelDialTimeout(t *testing.T) {
 	b, err := NewBackendFromConfig(config.BackendConfig{OriginServer: origin.OriginServer, OriginPort: origin.OriginPort}, config.BackendHookPlan{})
 	require.NoError(t, err)
 	b.metrics = &Metrics{}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	// A deadline of the context would limit the dial as well.
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	defer time.AfterFunc(5*time.Second, cancel).Stop()
 	client, conn := net.Pipe()
 	defer client.Close()
 	err = b.HandleContext(ctx, conn, "one.test")

@@ -19,6 +19,10 @@ type reloadableRoutes struct {
 	mu      sync.Mutex
 	current *staticRoutes
 	refs    map[*staticRoutes]int // one reference for current plus one per connection
+
+	// Routes that a reload has replaced and that no connection uses any longer.
+	// Add to it only while mu is held and current is set, so before shutdown waits.
+	retiring sync.WaitGroup
 }
 
 func newReloadableRoutes(initial *staticRoutes) *reloadableRoutes {
@@ -55,18 +59,15 @@ func (r *reloadableRoutes) HandleConnectionContext(ctx context.Context, conn net
 
 func (r *reloadableRoutes) release(routes *staticRoutes) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.current == nil { // Shutdown owns all remaining routes.
-		r.mu.Unlock()
 		return
 	}
 	r.refs[routes]--
-	retire := r.refs[routes] == 0
-	if retire {
+	if r.refs[routes] == 0 {
 		delete(r.refs, routes)
-	}
-	r.mu.Unlock()
-	if retire {
-		retireRoutes(routes)
+		// Completion hooks can still run for long. A reload does not wait for them.
+		r.retiring.Go(func() { retireRoutes(routes) })
 	}
 }
 
@@ -93,6 +94,8 @@ func (r *reloadableRoutes) shutdown(ctx context.Context, http3Done <-chan struct
 	for range all {
 		err = errors.Join(err, <-results)
 	}
+	// These started earlier with the same grace period, so they do not take longer.
+	r.retiring.Wait()
 	return err
 }
 

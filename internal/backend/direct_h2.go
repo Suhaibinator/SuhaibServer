@@ -81,8 +81,8 @@ const (
 	// still in flight would make the kernel reset the connection and discard
 	// response bytes the client has not read yet. net/http waits as long.
 	h2LingerTimeout = time.Second
-	// After a graceful end, it waits up to this long for a client that is still
-	// receiving a response. The server allows as much time for a shutdown.
+	// After a graceful end, it goes on for up to this long while the client sends
+	// something. The server allows as much time for a shutdown.
 	h2MaxLinger = 30 * time.Second
 	// A stream that flushes for the others stops after this many writes and
 	// hands the rest to a separate goroutine, so its own work can continue.
@@ -186,6 +186,7 @@ type directH2Conn struct {
 	pending           []*h2Stream
 	headerBytes       int // sum over handlers and pending
 	connSendWindow    int64
+	maxSendWindow     int64 // highest connSendWindow so far
 	peerInitWindow    int64
 	maxSendDelta      int64 // at least the highest sendDelta of any stream
 	peerMaxFrame      int
@@ -193,18 +194,18 @@ type directH2Conn struct {
 	connRecvUnsent    int64
 	goAwaySent        bool
 	lingering         bool // output finished; reading until the client closes
-	lingerLong        bool // for up to h2MaxLinger
 	closed            bool
 	sentTableUpdate   bool
 	wbuf              []byte
 	wspare            []byte
 	flushing          bool
 	flushGen          uint64 // incremented whenever a flusher takes wbuf
-	queuedControl     int    // control frames queued since then
+	queuedControl     int    // control frames and 100 Continue queued since then
 	werr              error  // output is over: failed, closed or lingering
 	workClosed        bool
 	largeBuffers      int       // in use by streams; at most h2MaxLargeBuffers
 	nextStall         time.Time // when to look for stalled streams, or zero
+	connCreditAt      time.Time // last connection credit while streams waited for any
 
 	// Streams served by each path; read by tests and diagnostics.
 	fastStreams atomic.Uint64
@@ -230,6 +231,7 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		trusted:        b.trusts(remoteIP),
 		streams:        make(map[uint32]*h2Stream),
 		connSendWindow: h2DefaultWindow,
+		maxSendWindow:  h2DefaultWindow,
 		peerInitWindow: h2DefaultWindow,
 		peerMaxFrame:   h2MinMaxFrameSize,
 		connRecvAvail:  h2ConnRecvWindow,
@@ -315,7 +317,7 @@ func (c *directH2Conn) serve() bool {
 			if !c.isLingering() {
 				return false
 			}
-			c.drainInput()
+			c.drainInput(c.rend > c.rstart) // part of a frame
 			return true
 		}
 		if first {
@@ -332,7 +334,7 @@ func (c *directH2Conn) serve() bool {
 		}
 		if stop, graceful := c.shouldStop(); stop {
 			if graceful {
-				c.drainInput()
+				c.drainInput(true) // This frame has just arrived.
 			}
 			return graceful
 		}
@@ -368,23 +370,22 @@ func (c *directH2Conn) isLingering() bool {
 	return c.lingering
 }
 
-// drainInput discards input until the client closes the connection or the
-// read deadline set by finishOutput passes. With lingerLong, it goes on while
-// the client still seems to be receiving: the kernel has output that the client
-// has not acknowledged, or the client sends something, such as WINDOW_UPDATE.
-func (c *directH2Conn) drainInput() {
-	c.mu.Lock()
-	long := c.lingerLong
-	c.mu.Unlock()
-	start, active := time.Now(), false
+// drainInput discards input after a graceful end until the client closes the
+// connection or sends nothing for h2LingerTimeout. While it sends something, such
+// as WINDOW_UPDATE, it may still be receiving a response. active tells whether
+// anything has arrived since finishOutput set the first deadline.
+//
+// On Linux, stallConn then goes on waiting for a silent client that has yet to
+// receive something. Other systems cannot tell.
+func (c *directH2Conn) drainInput(active bool) {
+	start := time.Now()
 	for {
 		n, err := c.tlsConn.Read(c.rbuf)
 		active = active || n > 0
 		if err == nil {
 			continue
 		}
-		if !long || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) >= h2MaxLinger ||
-			!active && unsentBytes(c.tlsConn.NetConn()) == 0 {
+		if !active || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) >= h2MaxLinger {
 			return
 		}
 		active = false
@@ -559,9 +560,8 @@ func (c *directH2Conn) processSettings(flags byte, sid uint32, p []byte) error {
 		return h2ConnError{h2ErrFrameSize, "bad SETTINGS length"}
 	}
 	if len(p)/6 > h2MaxSettings {
-		// Not in the RFC, but like net/http limit how much per-stream work
-		// one frame can ask for. Repeated parameters are valid and apply in
-		// order.
+		// Not in the RFC, but the same limit as in net/http. Repeated parameters
+		// are valid and apply in order.
 		return h2ConnError{h2ErrProtocol, "oversized SETTINGS"}
 	}
 	c.mu.Lock()
@@ -625,6 +625,10 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		if c.connSendWindow > h2MaxWindow {
 			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
 		}
+		c.maxSendWindow = max(c.maxSendWindow, c.connSendWindow)
+		if !c.nextStall.IsZero() {
+			c.connCreditAt = time.Now()
+		}
 		c.flowCond.Broadcast()
 		return nil
 	}
@@ -645,6 +649,7 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		return nil
 	}
 	c.maxSendDelta = max(c.maxSendDelta, st.sendDelta)
+	st.maxDelta = max(st.maxDelta, st.sendDelta)
 	c.flowCond.Broadcast()
 	return nil
 }
@@ -713,13 +718,13 @@ func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block 
 	c.mu.Lock()
 	existing := c.streams[sid]
 	isNew := existing == nil && sid > c.maxClientStreamID
-	ignore := isNew && c.goAwaySent || !isNew && existing == nil && c.takeResetLocked(sid)
+	late := existing == nil && !isNew && c.takeResetLocked(sid)
 	c.mu.Unlock()
 
 	if existing != nil {
 		return c.onTrailers(sid, existing, endStream, block)
 	}
-	if ignore {
+	if late {
 		if err := c.dec.decode(block, discardH2Fields); err != nil {
 			return h2ConnError{h2ErrCompression, "bad header block"}
 		}
@@ -1021,7 +1026,6 @@ func (c *directH2Conn) goAway(code h2ErrCode) {
 		return
 	}
 	c.goAwaySent = true
-	c.lingerLong = false
 	// The client may have stopped reading. Do not wait for it for long.
 	_ = c.tlsConn.SetWriteDeadline(time.Now().Add(h2LingerTimeout))
 	for _, st := range c.streams {
@@ -1030,7 +1034,7 @@ func (c *directH2Conn) goAway(code h2ErrCode) {
 	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, code)
 	c.mu.Unlock()
 	c.finishOutput()
-	c.drainInput()
+	_, _ = io.Copy(io.Discard, c.tlsConn) // finishOutput has set a deadline.
 }
 
 // startGracefulShutdown sends GOAWAY(NO_ERROR) and lets in-flight streams
@@ -1043,9 +1047,6 @@ func (c *directH2Conn) startGracefulShutdown() {
 	}
 	c.goAwaySent = true
 	idle := c.handlers == 0 && len(c.pending) == 0
-	// An idle client that has received everything need not hold up a shutdown,
-	// even if it does not react. Ask before GOAWAY adds to the output.
-	c.lingerLong = !idle || c.flushing || len(c.wbuf) > 0 || unsentBytes(c.tlsConn.NetConn()) > 0
 	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, h2ErrNo)
 	c.unlockFlush()
 	if idle {
@@ -1207,10 +1208,25 @@ func (c *directH2Conn) runStream(st *h2Stream) {
 	if st.fastEligible() {
 		c.fastStreams.Add(1)
 		c.serveFast(st)
-		return
+	} else {
+		c.slowStreams.Add(1)
+		c.serveSlow(st)
 	}
-	c.slowStreams.Add(1)
-	c.serveSlow(st)
+	if st.canceled.Load() {
+		c.waitQueued(st)
+	}
+}
+
+// waitQueued waits while too much is pending if st, which was reset, has queued
+// response headers. They stay in wbuf until the client reads. If st did not count
+// as a handler for that time, a client could open and reset streams without
+// reading until their headers fill the memory.
+func (c *directH2Conn) waitQueued(st *h2Stream) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st.sentAny && len(c.wbuf) >= h2MaxPendingWrite {
+		_ = c.flushLocked()
+	}
 }
 
 // handlerDone retires a finished stream and returns the next queued stream to
@@ -1348,6 +1364,7 @@ func (c *directH2Conn) appendHeadersLocked(st *h2Stream, block []byte, endStream
 	if c.closed || c.werr != nil {
 		return errH2ConnClosed
 	}
+	st.sentAny = true
 	var first byte
 	extra := 0
 	if !c.sentTableUpdate {

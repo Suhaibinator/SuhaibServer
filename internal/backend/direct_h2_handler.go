@@ -194,6 +194,12 @@ func (c *directH2Conn) streamContext(st *h2Stream) (context.Context, context.Can
 
 func (c *directH2Conn) serveSlow(st *h2Stream) {
 	st.noPool = true
+	if st.truncated {
+		// There may be no request to build: :path can be what is missing.
+		isHEAD := string(st.pseudoBytes(h2PseudoMethod)) == http.MethodHead
+		c.runHandler(st, &h2ResponseWriter{c: c, st: st, isHEAD: isHEAD}, nil, handleH2HeaderListTooLong)
+		return
+	}
 	ctx, cancel := c.streamContext(st)
 	defer cancel()
 	req := c.buildRequest(st, ctx)
@@ -202,9 +208,7 @@ func (c *directH2Conn) serveSlow(st *h2Stream) {
 		return
 	}
 	handler := c.handler.ServeHTTP
-	if st.truncated {
-		handler = handleH2HeaderListTooLong
-	} else if err := checkValidH2RequestHeaders(req.Header); err != nil {
+	if err := checkValidH2RequestHeaders(req.Header); err != nil {
 		handler = func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
@@ -324,8 +328,8 @@ func (c *directH2Conn) write100Continue(st *h2Stream) {
 	blk := appendHpackStatus(nil, http.StatusContinue)
 	c.mu.Lock()
 	// Like net/http: once the final response has begun, it is too late.
-	if !st.sentFinal {
-		_ = c.appendHeadersLocked(st, blk, false)
+	if !st.sentFinal && c.appendHeadersLocked(st, blk, false) == nil {
+		c.queuedControl++ // Nothing waits until the client has read it.
 	}
 	c.unlockQueued()
 }

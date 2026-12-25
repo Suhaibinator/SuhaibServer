@@ -472,6 +472,9 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 	if state.NegotiatedProtocol == "h2" {
 		unregister()
+		if c := stallConnOf(conn); c != nil {
+			c.activity.http2.Store(true)
+		}
 		b.serveDirectH2(ctx, dialCtx, cancelDial, tlsConn, cork, state, remoteIP)
 		_ = tlsConn.Close()
 		return nil
@@ -951,7 +954,8 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 	}
 
 	if lastErr != nil {
-		if h.canceled.Load() {
+		// A forced shutdown can end the dial before it calls forceClose.
+		if h.canceled.Load() || ctx.Err() != nil {
 			return false
 		}
 		return h.writeOriginError(lastErr, isHEAD, altSvcLine)

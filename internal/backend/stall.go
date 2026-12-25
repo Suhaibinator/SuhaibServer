@@ -1,7 +1,9 @@
 package backend
 
 import (
+	"context"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/proxy_router"
 	"go.uber.org/zap"
 )
 
@@ -22,37 +25,186 @@ import (
 //   - resetStalledLocked does the same for the direct HTTP/2 path.
 //
 // A response that waits for its origin has nothing to send and is not limited.
+//
+// HTTP/2 and HTTP/3 clients can take in megabytes and then read these for a long
+// time before they grant more credit or read from the socket again. So a slow
+// client can read all the time and seem to be stalled. All limits but the one for
+// HTTP/1.1 therefore allow time to read what the client has been sent.
 
 // stallChecks is how often progress is checked within ClientStallTimeout.
 const stallChecks = 10
 
+const (
+	// minReadRate is how many bytes a client should read per second at least.
+	minReadRate = 8 << 10
+	// maxReadExtension limits the time for unread data to a multiple of
+	// ClientStallTimeout.
+	maxReadExtension = 6
+)
+
+// stallLimit is how long a client may take nothing if it has yet to read up to
+// unread bytes of what it was sent.
+func stallLimit(limit time.Duration, unread int64) time.Duration {
+	extra := time.Duration(min(unread, 1<<40)/minReadRate) * time.Second
+	if extra/maxReadExtension > limit {
+		extra = maxReadExtension * limit
+	}
+	return limit + min(extra, math.MaxInt64-limit)
+}
+
+// closingBytes is more than GOAWAY, close_notify and FIN take. A client that is
+// gone never acknowledges them, so stallConn does not wait for them alone.
+const closingBytes = 256
+
+// noWriteTimeout never passes, but gives each HTTP/2 stream of net/http a timer
+// that ends with the stream. Without one, a deadline that stallHandler sets
+// just as the stream ends starts a timer for a closed stream. That would keep
+// the connection in memory and reset the stream long after its response.
+const noWriteTimeout = 100 * 365 * 24 * time.Hour
+
 // stallConn closes the client's connection if a write makes no progress for
 // limit. It keeps to earlier write deadlines set by crypto/tls and the servers.
+// It relies on being able to go on after a write deadline, as Unix allows.
+//
+// The send buffer can hold megabytes that a slow client has yet to receive when
+// the servers close a connection, for example an idle one. An HTTP/2 client also
+// sends WINDOW_UPDATE as it reads. The kernel answers that with a reset if the
+// socket is closed, and the rest is lost. So Close then ends only the sending
+// side, and finish closes the socket.
 type stallConn struct {
 	net.Conn
-	limit time.Duration
+	limit    time.Duration
+	activity connActivity
+	sent     atomic.Int64 // bytes written to the socket
 
 	mu       sync.Mutex
-	deadline time.Time // set through SetWriteDeadline; zero if none
+	deadline time.Time     // set through SetWriteDeadline; zero if none
+	check    time.Duration // when Write next looks for progress
+	unsent   bool          // Close has left the socket to finish
+	finished bool          // finish has been called
+
+	closed atomic.Bool // set under mu
+}
+
+func (c *stallConn) Read(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Read(p)
+	if err != nil && c.closed.Load() {
+		err = net.ErrClosed
+	}
+	return n, err
+}
+
+// stallConnOf returns the stallConn under a connection from replayConn, or nil.
+func stallConnOf(conn net.Conn) *stallConn {
+	if pc, ok := conn.(*proxy_router.PeekedConn); ok {
+		c, _ := pc.Conn.(*stallConn)
+		return c
+	}
+	return nil
+}
+
+// patience is how long the client may take nothing. What the kernel still holds
+// has not reached the client, but only Linux tells how much that is.
+func (c *stallConn) patience() time.Duration {
+	if !c.activity.http2.Load() {
+		return c.limit
+	}
+	return stallLimit(c.limit, c.sent.Load()-int64(unsentBytes(c.Conn)))
+}
+
+// Close does not wait. Whoever serves the connection must call finish.
+func (c *stallConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Swap(true) {
+		return net.ErrClosed
+	}
+	tcp, ok := c.Conn.(*net.TCPConn)
+	if !ok || c.finished || unsentBytes(tcp) <= closingBytes || tcp.CloseWrite() != nil {
+		return c.Conn.Close()
+	}
+	c.unsent = true
+	return tcp.SetDeadline(aLongTimeAgo) // ends reads and writes in progress
+}
+
+// finish waits after Close until the client has received everything. It gives up
+// when ctx ends or when the client takes no data for too long.
+func (c *stallConn) finish(ctx context.Context) {
+	c.mu.Lock()
+	c.finished = true // A later Close closes the socket itself.
+	unsent := c.unsent
+	c.mu.Unlock()
+	if !unsent {
+		return
+	}
+	defer c.Conn.Close()
+	defer context.AfterFunc(ctx, func() { _ = c.Conn.Close() })()
+	discard := make([]byte, 4<<10)
+	left, moved := unsentBytes(c.Conn), time.Now()
+	for {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(min(time.Second, c.limit/stallChecks)))
+		var err error
+		for err == nil {
+			_, err = c.Conn.Read(discard)
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return // Nothing more arrives that could cause a reset.
+		}
+		n := unsentBytes(c.Conn)
+		if n == 0 {
+			return
+		}
+		if n < left {
+			left, moved = n, time.Now()
+		} else if time.Since(moved) >= c.patience() {
+			c.drop()
+			return
+		}
+	}
+}
+
+// drop closes the socket of a client that takes no data.
+func (c *stallConn) drop() {
+	zap.L().Info("Closing a stalled connection that takes no data",
+		zap.Stringer("remoteAddr", c.RemoteAddr()), zap.Duration("limit", c.limit))
+	if tcp, ok := c.Conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0) // Let the kernel drop its buffer as well.
+	}
+	_ = c.Conn.Close()
 }
 
 func (c *stallConn) SetDeadline(t time.Time) error {
-	if err := c.Conn.SetReadDeadline(t); err != nil {
+	if err := c.SetReadDeadline(t); err != nil {
 		return err
 	}
 	return c.SetWriteDeadline(t)
 }
 
+func (c *stallConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
 func (c *stallConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	c.deadline = t
 	return c.armLocked(time.Now())
 }
 
 // armLocked makes a blocked write return in time for the next check.
 func (c *stallConn) armLocked(now time.Time) error {
-	next := now.Add(c.limit / stallChecks)
+	next := now.Add(c.check)
 	if !c.deadline.IsZero() && c.deadline.Before(next) {
 		next = c.deadline
 	}
@@ -60,10 +212,12 @@ func (c *stallConn) armLocked(now time.Time) error {
 }
 
 func (c *stallConn) Write(p []byte) (int, error) {
-	now := time.Now()
-	sent, stuck := 0, 0
+	interval := c.limit / stallChecks
+	check, now := interval, time.Now()
+	sent, moved := 0, now
 	for {
 		c.mu.Lock()
+		c.check = check
 		err := c.armLocked(now)
 		c.mu.Unlock()
 		if err != nil {
@@ -71,6 +225,7 @@ func (c *stallConn) Write(p []byte) (int, error) {
 		}
 		n, err := c.Conn.Write(p[sent:])
 		sent += n
+		c.sent.Add(int64(n))
 		if err == nil || !errors.Is(err, os.ErrDeadlineExceeded) {
 			return sent, err
 		}
@@ -83,23 +238,29 @@ func (c *stallConn) Write(p []byte) (int, error) {
 		}
 		// Writing again also finds space that is too little for the kernel to
 		// report. A large send buffer takes a slow client minutes to empty.
-		if stuck++; n > 0 {
-			stuck = 0
+		if n > 0 {
+			moved = now
 		}
-		if stuck > stallChecks { // It may have made room during the first.
-			zap.L().Info("Closing a stalled connection that takes no data",
-				zap.Stringer("remoteAddr", c.RemoteAddr()), zap.Duration("limit", c.limit))
-			if tcp, ok := c.Conn.(*net.TCPConn); ok {
-				_ = tcp.SetLinger(0) // Let the kernel drop its buffer as well.
-			}
-			_ = c.Conn.Close()
+		// The client may just have made space that only another write finds.
+		left := c.patience() + interval - now.Sub(moved)
+		if left <= 0 {
+			c.drop()
 			return sent, err
 		}
+		check = min(interval, left)
 	}
 }
 
-// connActivity is when one of a connection's responses last moved.
-type connActivity struct{ last atomic.Int64 }
+// serverBuffer is how much of a response net/http and quic-go can accept
+// without sending any of it.
+const serverBuffer = 4 << 10
+
+// connActivity is when the client last took data of a response. Small responses
+// do not count, because they can remain in the server's buffers.
+type connActivity struct {
+	last  atomic.Int64
+	http2 atomic.Bool // the connection serves HTTP/2
+}
 
 type connActivityKey struct{}
 
@@ -112,10 +273,12 @@ func (a *connActivity) touch() {
 }
 
 func (a *connActivity) idle() time.Duration {
-	if a == nil {
-		return time.Duration(1<<63 - 1)
+	if a != nil {
+		if last := a.last.Load(); last != 0 {
+			return time.Since(activityEpoch) - time.Duration(last)
+		}
 	}
-	return time.Since(activityEpoch) - time.Duration(a.last.Load())
+	return time.Duration(1<<63 - 1)
 }
 
 type stallHandler struct {
@@ -140,12 +303,15 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.activity == nil {
 		h.activity, _ = r.Context().Value(connActivityKey{}).(*connActivity)
 	}
+	if h.activity != nil && r.ProtoMajor == 2 {
+		h.activity.http2.Store(true)
+	}
 	s := &stallWriter{ResponseWriter: w, limit: h.limit, activity: h.activity, client: r.RemoteAddr}
 	h.next.ServeHTTP(s, r)
 	// The server sends the rest once this returns: the end of the body or, over
-	// HTTP/3, all of a small response.
+	// HTTP/3, all of a small response. See also noWriteTimeout.
 	if s.timer != nil || r.ProtoMajor == 3 {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(h.limit))
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(stallLimit(h.limit, s.sent)))
 	}
 }
 
@@ -157,20 +323,23 @@ type stallWriter struct {
 	limit    time.Duration
 	activity *connActivity
 	client   string
+	accepted int   // bytes since the last activity.touch
+	sent     int64 // body bytes; the servers do not tell how many were read
 
 	mu    sync.Mutex
 	timer *time.Timer // nil before the first write
-	since time.Time   // start of the current write; zero if there is none
+	due   time.Time   // when the current write is stalled; zero if there is none
 }
 
 func (w *stallWriter) begin() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.since = time.Now()
+	limit := stallLimit(w.limit, w.sent)
+	w.due = time.Now().Add(limit)
 	if w.timer == nil {
-		w.timer = time.AfterFunc(w.limit, w.expired)
+		w.timer = time.AfterFunc(limit, w.expired)
 	} else {
-		w.timer.Reset(w.limit)
+		w.timer.Reset(limit)
 	}
 }
 
@@ -179,14 +348,14 @@ func (w *stallWriter) begin() {
 func (w *stallWriter) end() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.since = time.Time{}
+	w.due = time.Time{}
 	w.timer.Stop()
 }
 
 func (w *stallWriter) expired() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.since.IsZero() || time.Since(w.since) < w.limit {
+	if w.due.IsZero() || time.Now().Before(w.due) {
 		return // That write has ended.
 	}
 	// The servers send responses in order of priority, so a large one can hold
@@ -214,7 +383,9 @@ func (w *stallWriter) Write(p []byte) (int, error) {
 	w.begin()
 	defer w.end()
 	n, err := w.ResponseWriter.Write(p)
-	if n > 0 {
+	w.sent += int64(n)
+	if w.accepted += n; err == nil && w.accepted > serverBuffer {
+		w.accepted = 0
 		w.activity.touch()
 	}
 	return n, err
@@ -231,8 +402,8 @@ func (w *stallWriter) Flush() { _ = w.FlushError() }
 // Unwrap lets http.ResponseController reach the server's writer.
 func (w *stallWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// resetStalledLocked ends the streams that have waited for flow-control credit
-// for ClientStallTimeout. It returns how many it reset.
+// resetStalledLocked ends the streams that have waited too long for flow-control
+// credit. It returns how many it reset.
 func (c *directH2Conn) resetStalledLocked(now time.Time) int {
 	if c.nextStall.IsZero() || now.Before(c.nextStall) {
 		return 0
@@ -243,25 +414,41 @@ func (c *directH2Conn) resetStalledLocked(now time.Time) int {
 		if st.blockedSince.IsZero() {
 			continue
 		}
-		due := st.blockedSince.Add(c.b.ClientStallTimeout)
-		if !now.Before(due) {
-			c.resetStreamLocked(st, h2ErrInternal, true) // as net/http does
-			n++
-		} else if c.nextStall.IsZero() || due.Before(c.nextStall) {
-			c.nextStall = due
+		if now.Before(c.stallDueLocked(st)) {
+			c.scheduleStallLocked(st)
+			continue
 		}
+		c.resetStreamLocked(st, h2ErrInternal, true) // as net/http does
+		n++
 	}
 	return n
 }
 
+// stallDueLocked returns when st, which waits for credit, counts as stalled.
+func (c *directH2Conn) stallDueLocked(st *h2Stream) time.Time {
+	limit := c.b.ClientStallTimeout
+	since, unread := st.blockedSince, st.maxDelta-st.sendDelta
+	if st.sendWindow() > 0 { // It waits for the connection's credit, which others can take.
+		unread = c.maxSendWindow - c.connSendWindow
+		if spared := c.connCreditAt.Add(limit/stallChecks - limit); spared.After(since) {
+			since = spared
+		}
+	}
+	return since.Add(stallLimit(limit, unread))
+}
+
+// scheduleStallLocked has the monitor look for stalled streams in time for st.
+func (c *directH2Conn) scheduleStallLocked(st *h2Stream) {
+	if due := c.stallDueLocked(st); c.nextStall.IsZero() || due.Before(c.nextStall) {
+		c.nextStall = due
+	}
+}
+
 // blockedLocked records that st has data to send, but no credit.
 func (c *directH2Conn) blockedLocked(st *h2Stream) {
-	limit := c.b.ClientStallTimeout
-	if limit <= 0 || !st.blockedSince.IsZero() {
+	if c.b.ClientStallTimeout <= 0 || !st.blockedSince.IsZero() {
 		return
 	}
 	st.blockedSince = time.Now()
-	if c.nextStall.IsZero() {
-		c.nextStall = st.blockedSince.Add(limit)
-	}
+	c.scheduleStallLocked(st)
 }
