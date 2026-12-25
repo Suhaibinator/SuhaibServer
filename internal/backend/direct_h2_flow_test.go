@@ -655,6 +655,22 @@ func TestDirectH2CreditWithoutOthersIsFree(t *testing.T) {
 	require.Len(t, c.resp(2001).body, before+size)
 }
 
+// A large write that need not wait for credit counts as large output, although the
+// stream last sent a short header block.
+func TestDirectH2CreditOfDirectWrite(t *testing.T) {
+	const size = h2LargeFrames * h2DataChunk
+	c := newCreditTest(t, echoRequest)
+	require.NoError(t, c.fr.WriteWindowUpdate(0, size))
+	c.eventually("the credit", func(sc *directH2Conn) bool { return sc.connSendWindow == size && !sc.flushing })
+	c.write(1001, size, func(st *h2Stream, b []byte) bool {
+		st.next = 100
+		return c.onceBody(st, b)
+	})
+	c.readAll(size)
+	c.eventually("the write to end", func(sc *directH2Conn) bool { return !sc.flushing })
+	require.Equal(t, [h2Kinds]int{h2Short: -h2CreditLead[h2Short], h2Part: -h2CreditLead[h2Part]}, c.sc.creditUsed)
+}
+
 // Small responses and messages go first, but only so far, also if there have been
 // none for long. However many streams there are of each kind, all then get their
 // share of the credit.
