@@ -81,8 +81,8 @@ const (
 	// still in flight would make the kernel reset the connection and discard
 	// response bytes the client has not read yet. net/http waits as long.
 	h2LingerTimeout = time.Second
-	// After a graceful end, it waits up to this long for a client that is still
-	// receiving a response. The server allows as much time for a shutdown.
+	// After a graceful end, it goes on for up to this long while the client sends
+	// something. The server allows as much time for a shutdown.
 	h2MaxLinger = 30 * time.Second
 	// A stream that flushes for the others stops after this many writes and
 	// hands the rest to a separate goroutine, so its own work can continue.
@@ -193,7 +193,6 @@ type directH2Conn struct {
 	connRecvUnsent    int64
 	goAwaySent        bool
 	lingering         bool // output finished; reading until the client closes
-	lingerUnsent      bool // until the client has acknowledged all output
 	closed            bool
 	sentTableUpdate   bool
 	wbuf              []byte
@@ -317,7 +316,7 @@ func (c *directH2Conn) serve() bool {
 			if !c.isLingering() {
 				return false
 			}
-			c.drainInput(true)
+			c.drainInput(c.rend > c.rstart) // part of a frame
 			return true
 		}
 		if first {
@@ -334,7 +333,7 @@ func (c *directH2Conn) serve() bool {
 		}
 		if stop, graceful := c.shouldStop(); stop {
 			if graceful {
-				c.drainInput(true)
+				c.drainInput(true) // This frame has just arrived.
 			}
 			return graceful
 		}
@@ -370,24 +369,22 @@ func (c *directH2Conn) isLingering() bool {
 	return c.lingering
 }
 
-// drainInput discards input until the client closes the connection or the
-// read deadline set by finishOutput passes. After a graceful end, it goes on
-// while the client still seems to be receiving: the client sends something, such
-// as WINDOW_UPDATE, or the kernel has output that it has not acknowledged. Not
-// every system can tell the latter.
-func (c *directH2Conn) drainInput(graceful bool) {
-	c.mu.Lock()
-	unsent := c.lingerUnsent
-	c.mu.Unlock()
-	start, active := time.Now(), false
+// drainInput discards input after a graceful end until the client closes the
+// connection or sends nothing for h2LingerTimeout. While it sends something, such
+// as WINDOW_UPDATE, it may still be receiving a response. active tells whether
+// anything has arrived since finishOutput set the first deadline.
+//
+// On Linux, stallConn then goes on waiting for a silent client that has yet to
+// receive something. Other systems cannot tell.
+func (c *directH2Conn) drainInput(active bool) {
+	start := time.Now()
 	for {
 		n, err := c.tlsConn.Read(c.rbuf)
 		active = active || n > 0
 		if err == nil {
 			continue
 		}
-		if !graceful || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) >= h2MaxLinger ||
-			!active && (!unsent || unsentBytes(c.tlsConn.NetConn()) == 0) {
+		if !active || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) >= h2MaxLinger {
 			return
 		}
 		active = false
@@ -718,13 +715,13 @@ func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block 
 	c.mu.Lock()
 	existing := c.streams[sid]
 	isNew := existing == nil && sid > c.maxClientStreamID
-	ignore := isNew && c.goAwaySent || !isNew && existing == nil && c.takeResetLocked(sid)
+	late := existing == nil && !isNew && c.takeResetLocked(sid)
 	c.mu.Unlock()
 
 	if existing != nil {
 		return c.onTrailers(sid, existing, endStream, block)
 	}
-	if ignore {
+	if late {
 		if err := c.dec.decode(block, discardH2Fields); err != nil {
 			return h2ConnError{h2ErrCompression, "bad header block"}
 		}
@@ -1034,7 +1031,7 @@ func (c *directH2Conn) goAway(code h2ErrCode) {
 	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, code)
 	c.mu.Unlock()
 	c.finishOutput()
-	c.drainInput(false)
+	_, _ = io.Copy(io.Discard, c.tlsConn) // finishOutput has set a deadline.
 }
 
 // startGracefulShutdown sends GOAWAY(NO_ERROR) and lets in-flight streams
@@ -1047,10 +1044,6 @@ func (c *directH2Conn) startGracefulShutdown() {
 	}
 	c.goAwaySent = true
 	idle := c.handlers == 0 && len(c.pending) == 0
-	// An idle client that has received everything need not hold up a shutdown,
-	// even if it is gone and never acknowledges GOAWAY. So ask before that adds
-	// to the output.
-	c.lingerUnsent = !idle || c.flushing || len(c.wbuf) > 0 || unsentBytes(c.tlsConn.NetConn()) > 0
 	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, h2ErrNo)
 	c.unlockFlush()
 	if idle {

@@ -186,7 +186,8 @@ like Go's server.
 
 The headers of one HTTP/2 request, including its URL, may take up to 64 KiB,
 counted uncompressed and with 32 bytes added for each field, and have up to 500
-fields. Larger ones get status 431. The standard path and direct HTTP/1.1 allow
+fields. Larger ones get status 431, and those of more than about 1 MiB in
+compressed form end the connection. The standard path and direct HTTP/1.1 allow
 about 1 MiB. All unfinished requests of a connection together may hold 4 MiB of
 headers and trailers, which is 16 KiB for each of 250 streams. Beyond that, new
 streams are refused with `REFUSED_STREAM`, which tells the client that it can

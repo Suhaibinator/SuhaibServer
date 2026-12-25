@@ -350,9 +350,8 @@ func TestDirectH2Linger(t *testing.T) {
 		w.Header().Set("Content-Length", strconv.Itoa(size))
 		_, _ = w.Write(make([]byte, size))
 	}
-	shutdown := func(p *bubbleProxy) (ended func() time.Duration) {
+	shutdown := func(p *bubbleProxy) (ended func()) {
 		synctest.Wait() // What the client sent before does not count.
-		start := time.Now()
 		done := make(chan error, 1)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -360,10 +359,7 @@ func TestDirectH2Linger(t *testing.T) {
 			done <- p.b.Shutdown(ctx)
 		}()
 		synctest.Wait()
-		return func() time.Duration {
-			require.NoError(t, <-done)
-			return time.Since(start)
-		}
+		return func() { require.NoError(t, <-done) }
 	}
 	bubble := func(name string, test func(t *testing.T, p *bubbleProxy, c *rawH2Client)) {
 		t.Run(name, func(t *testing.T) {
@@ -421,16 +417,50 @@ func TestDirectH2Linger(t *testing.T) {
 			ended()
 		})
 	}
-	bubble("silent_client", func(t *testing.T, p *bubbleProxy, c *rawH2Client) {
-		c.wait(c.get("/2"))
-		within(t, h2LingerTimeout, time.Second, time.Now().Add(-shutdown(p)()))
-	})
+	// Something every second is enough, even if it is only half a frame.
+	const pingLen = h2FrameHeaderLen + 8
+	for name, size := range map[string]int{"rare_messages": pingLen, "rare_halves": pingLen / 2} {
+		bubble(name, func(t *testing.T, p *bubbleProxy, c *rawH2Client) {
+			r := startDownload(t, c, small)
+			c.autoWindow = false
+			ended := shutdown(p)
+			var pings []byte
+			for !r.done {
+				time.Sleep(9 * h2LingerTimeout / 10)
+				if len(pings) < size {
+					pings = append(appendH2FrameHeader(pings, 8, h2FramePing, 0, 0), make([]byte, 8)...)
+				}
+				_, err := c.conn.Write(pings[:size])
+				require.NoErrorf(t, err, "closed after %d bytes", len(r.body))
+				pings = pings[size:]
+				require.Truef(t, c.readFrame(), "cut off after %d bytes", len(r.body))
+			}
+			require.Len(t, r.body, small)
+			_ = c.conn.Close()
+			ended()
+		})
+	}
+	for name, messages := range map[string]int{"silent_client": 0, "one_message": 1} {
+		bubble(name, func(t *testing.T, p *bubbleProxy, c *rawH2Client) {
+			c.wait(c.get("/2"))
+			start := time.Now()
+			ended := shutdown(p)
+			for range messages {
+				time.Sleep(h2LingerTimeout / 2)
+				require.NoError(t, c.fr.WritePing(false, [8]byte{}))
+			}
+			ended()
+			within(t, time.Duration(1+messages)*h2LingerTimeout, h2LingerTimeout/2, start)
+		})
+	}
 	bubble("chatty_client", func(t *testing.T, p *bubbleProxy, c *rawH2Client) {
 		startDownload(t, c, large)
+		start := time.Now()
 		ended := shutdown(p)
 		go func() { _, _ = io.Copy(io.Discard, c.conn) }()
 		chat(c)
-		within(t, h2MaxLinger, 2*h2LingerTimeout, time.Now().Add(-ended()))
+		ended()
+		within(t, h2MaxLinger, 2*h2LingerTimeout, start)
 	})
 	for name, stopping := range map[string]bool{"after_error": false, "after_error_in_shutdown": true} {
 		bubble(name, func(t *testing.T, p *bubbleProxy, c *rawH2Client) {
