@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -93,4 +95,108 @@ func TestSetupIsLogged(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(printed), `"msg":"Created Backend struct"`)
 	require.NotContains(t, string(printed), `"level":"error"`)
+}
+
+// A client can close its connection at any time. The origin is fine, and the
+// operator must not look for the cause there.
+func TestClosedConnectionIsNotAnOriginFailure(t *testing.T) {
+	arrived, ended := make(chan struct{}), make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/silent" {
+			_, _ = io.WriteString(w, "part")
+			_ = http.NewResponseController(w).Flush()
+		}
+		arrived <- struct{}{}
+		<-r.Context().Done()
+		ended <- struct{}{}
+	}))
+	defer origin.Close()
+	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
+	require.NoError(t, err)
+	core, logs := observer.New(zap.InfoLevel)
+	defer zap.ReplaceGlobals(zap.New(core))()
+	t.Run("clients", func(t *testing.T) { // The proxy has stopped once this returns.
+		p := startPolicyProxy(t, nil,
+			BackendConfig{Hostname: "standard.test", OriginServer: host, OriginPort: port},
+			BackendConfig{Hostname: "direct.test", OriginServer: host, OriginPort: port, DirectHTTPMaxIdle: 8},
+			BackendConfig{Hostname: "pool.test", OriginServer: host, OriginPort: port,
+				Routes: []RouteConfig{{PathPrefix: "/", Origins: []OriginConfig{{OriginServer: host, OriginPort: port}}}}},
+		)
+		for _, name := range []string{"standard.test", "direct.test", "pool.test"} {
+			for _, proto := range []string{"h1", "h2", "h3"} {
+				for _, path := range []string{"/silent", "/part"} {
+					client := p.transport(t, name, proto)
+					leave := closeConnections(client)
+					req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+p.secure+path, nil)
+					require.NoError(t, err)
+					req.Host = name
+					responded := make(chan struct{})
+					go func() {
+						defer close(responded)
+						_, _ = client.RoundTrip(req)
+					}()
+					<-arrived
+					if path == "/part" {
+						<-responded
+					}
+					leave()
+					<-ended
+				}
+			}
+		}
+	})
+	require.NotEmpty(t, logs.FilterMessage("New connection").All())
+	for _, e := range logs.All() {
+		require.Less(t, e.Level, zap.WarnLevel, "%s: %v", e.Message, e.ContextMap())
+	}
+}
+
+// Go's and quic-go's servers report some errors only in their own logs. All of
+// these must be ours.
+func TestServerErrorsAreLogged(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	defer zap.ReplaceGlobals(zap.New(core))()
+	check := func(t *testing.T, level zapcore.Level, message, detail string) {
+		t.Helper()
+		require.Eventually(t, func() bool { return logs.Len() > 0 }, 5*time.Second, time.Millisecond)
+		entry := logs.TakeAll()[0]
+		require.Equal(t, level, entry.Level)
+		require.Equal(t, message, entry.Message)
+		require.Contains(t, entry.ContextMap()["detail"], detail)
+	}
+	// Running out of file descriptors.
+	exhausted := func(t *testing.T) net.Listener {
+		return &exhaustedListener{Listener: lifecycleListener(t), fail: 1, accepted: make(chan struct{})}
+	}
+	t.Run("redirect", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- serve(ctx, exhausted(t), lifecycleListener(t), newStaticRoutes(&Config{}, nil), time.Second)
+		}()
+		check(t, zap.WarnLevel, "HTTP server error", "Accept error")
+		cancel()
+		<-done
+	})
+	t.Run("metrics", func(t *testing.T) {
+		_, stop, err := startMetrics("127.0.0.1:0", func(string, string) (net.Listener, error) { return exhausted(t), nil })
+		require.NoError(t, err)
+		defer stop()
+		check(t, zap.WarnLevel, "HTTP server error", "Accept error")
+	})
+	// The other servers of a backend are covered in internal/backend.
+	t.Run("HTTP/3 panic", func(t *testing.T) {
+		p := startPolicyProxy(t, nil, BackendConfig{Hostname: "one.test"})
+		p.routes.mu.Lock() // Each connection takes it as well.
+		p.routes.current.backends["one.test"].SetOriginTransport(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			panic("broken transport")
+		}))
+		p.routes.mu.Unlock()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+p.secure, nil)
+		require.NoError(t, err)
+		req.Host = "one.test"
+		_, err = p.transport(t, "one.test", "h3").RoundTrip(req)
+		require.Error(t, err)
+		check(t, zap.ErrorLevel, "HTTP server panic", "broken transport")
+	})
 }

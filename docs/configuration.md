@@ -54,7 +54,7 @@ internal addresses, is in the log:
 | `Connection to the origin failed` | `warn` | The proxy closed a client's TCP pass-through connection. |
 | `Origin is unavailable`, `Origin is available again` | `warn`, `info` | The state of a [pool member](origins.md#health-and-failure) has changed. |
 | `request hook blocked request` | `warn` | The client got status 403. |
-| `TLS handshake failed` | `info` | Often caused by clients, for example if they do not trust the certificate. |
+| `TLS handshake failed` | `info` | Often caused by clients, for example if they do not trust the certificate. With [ACME](acme.md), it can also say why there is no certificate. Failed HTTP/3 handshakes are not logged. |
 
 For each backend, the server logs at most five of the first three messages in ten
 seconds, so that an outage does not flood the log. The field `omitted` says how
@@ -64,7 +64,8 @@ but not responses that were cut short.
 
 Logged URLs contain the names of query parameters but not their values, for
 example `/reset?token=***`. Paths are logged as they are. Anything beyond 256
-characters is left out.
+characters is left out. The reason for an origin failure can quote what the
+origin has sent, so it is cut after 1024 characters.
 
 ## Client timeouts
 
@@ -381,9 +382,14 @@ requests.
 
 Log messages no longer contain addresses and hostnames, which are now in fields
 such as `remoteAddr`, `sni` and `origin`. Check filters and alerts that match the
-text. Connections that end before a ClientHello, such as port checks, are only
-logged at `debug`. Applications that have set zap's global logger now
-[keep it](#embed-from-go).
+text. The server's own logger writes the first 100 entries with the same message
+in a second, and then every 100th. This now also applies to `New connection`, so
+the log is no basis for counting connections. Connections that end before a
+ClientHello, such as port checks, are only logged at `debug`. Applications that
+have set zap's global logger now [keep it](#embed-from-go).
+
+The metric `suhaibserver_origin_errors_total` no longer counts requests that fail
+because of the client, for example when it breaks off an upload.
 
 ## Embed from Go
 

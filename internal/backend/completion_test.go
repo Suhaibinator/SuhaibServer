@@ -304,21 +304,29 @@ func TestCompletionHooksInBackgroundAreLimited(t *testing.T) {
 	})
 }
 
+// It is the server's last chance to wait for hooks. Neither of the ones that
+// have started nor of the ones to come may be lost, unless time runs out.
 func TestFinishHooks(t *testing.T) {
+	const grace = 30 * time.Second
 	for _, tc := range []struct {
-		name        string
-		hook, grace time.Duration
-		want        error
+		name          string
+		request, hook time.Duration
+		waits, took   time.Duration // FinishHooks, and the hook until its context ended
+		want          error
 	}{
-		{"in_time", 5 * time.Second, 30 * time.Second, nil},
-		{"too_slow", time.Hour, 30 * time.Second, context.DeadlineExceeded},
-		{"nothing_runs", 0, 0, nil},
+		{"hook_runs", 0, 5 * time.Second, 5 * time.Second, 5 * time.Second, nil},
+		{"request_runs", 10 * time.Second, 5 * time.Second, 15 * time.Second, 5 * time.Second, nil},
+		{"slow_hook", 0, time.Hour, grace, grace, context.DeadlineExceeded},
+		{"slow_request", time.Minute, time.Hour, grace, 0, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				b := forwardingBackend(t, func(*http.Request) (*http.Response, error) {
+					time.Sleep(tc.request / 2)
 					return &http.Response{Header: make(http.Header), StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
 				})
+				b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestReceived,
+					Handler: hooks.RequestHook(func(context.Context, hooks.RequestCtx) error { time.Sleep(tc.request / 2); return nil })}}}
 				var took time.Duration
 				b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestCompleted,
 					Handler: hooks.CompletionHook(func(ctx context.Context, _ hooks.ResponseCtx) error {
@@ -333,24 +341,30 @@ func TestFinishHooks(t *testing.T) {
 				send := func() {
 					b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/", nil))
 				}
-				if tc.hook > 0 {
-					send()
-				}
-				ctx, cancel := context.WithTimeout(t.Context(), tc.grace)
-				defer cancel()
+				ended, cancel := context.WithCancel(t.Context())
+				cancel()
+				require.NoError(t, b.FinishHooks(ended), "nothing to wait for")
+
+				go send()
+				synctest.Wait()
+				ctx, cancel := context.WithTimeout(t.Context(), grace)
 				start := time.Now()
 				require.ErrorIs(t, b.FinishHooks(ctx), tc.want)
-				limit := min(tc.hook, tc.grace)
-				require.Equal(t, limit, time.Since(start))
+				require.Equal(t, tc.waits, time.Since(start))
+				cancel()
+				time.Sleep(tc.request)
 				synctest.Wait()
-				require.Equal(t, limit, took)
+				require.Equal(t, tc.took, took)
 
-				// Hooks of a request that was interrupted at the end must not go on.
-				time.Sleep(tc.grace)
-				tc.hook = time.Hour
-				send()
-				synctest.Wait()
-				require.Zero(t, took)
+				// A connection can close before the handler of its last request starts.
+				// That hooks were finished before says nothing about its own.
+				if tc.want == nil {
+					took = 0
+					send()
+					time.Sleep(tc.hook)
+					synctest.Wait()
+					require.Equal(t, tc.hook, took)
+				}
 			})
 		})
 	}

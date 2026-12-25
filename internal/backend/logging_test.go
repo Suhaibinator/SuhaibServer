@@ -274,6 +274,38 @@ type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
+// ReverseProxy refuses this itself. It is no failure of an origin, and must not
+// use up the entries for real ones.
+func TestInvalidUpgradeIsNotAnOriginFailure(t *testing.T) {
+	b := forwardingBackend(t, func(*http.Request) (*http.Response, error) { return nil, errors.New("refused") })
+	b.metrics = &Metrics{}
+	logs := captureLogs(t, zap.WarnLevel)
+	for upgrade, failures := range map[string]int{"\x80": 0, "websocket": 1} {
+		r := httptest.NewRequest(http.MethodGet, "https://one.test/", nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", upgrade)
+		w := httptest.NewRecorder()
+		before := b.metrics.httpErrors.Load()
+		b.serveHTTP(w, r)
+		require.Equal(t, http.StatusBadGateway, w.Code)
+		require.Len(t, logs.TakeAll(), failures, "%q", upgrade)
+		require.EqualValues(t, failures, b.metrics.httpErrors.Load()-before, "%q", upgrade)
+	}
+}
+
+// An error can quote all that an origin has sent.
+func TestLoggedOriginErrorIsLimited(t *testing.T) {
+	logs := captureLogs(t, zap.WarnLevel)
+	long := errors.New("malformed HTTP response " + strings.Repeat("x", 1<<20))
+	b := forwardingBackend(t, func(*http.Request) (*http.Response, error) { return nil, long })
+	b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	(&origin{}).log(long)
+	require.Equal(t, 2, logs.Len())
+	for _, e := range logs.All() {
+		require.Equal(t, long.Error()[:1024], e.ContextMap()["error"], e.Message)
+	}
+}
+
 // Neither an error nor the URL in an entry may give away what a client sent as
 // a value, at any level.
 func TestLogsHideQueryValues(t *testing.T) {
@@ -305,6 +337,9 @@ func TestLogsHideQueryValues(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, logs.FilterMessage("mTLS decision").All())
+	b.UseMTLS = buildMTLSLogic(config.BackendConfig{MTLSEnabled: true}) // for all paths
+	b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/"+query, nil))
+	require.NotEmpty(t, logs.FilterMessage("mTLSLogic => true").All())
 	for _, e := range logs.All() {
 		require.NotContains(t, e.Message+fmt.Sprint(e.ContextMap()), "s3cret")
 	}
@@ -411,6 +446,40 @@ func TestHTTPErrorLog(t *testing.T) {
 	require.Equal(t, zap.WarnLevel, entries[1].Level)
 }
 
+// A panic comes from a bug, for example in an application's transport. No server
+// may report it elsewhere. For HTTP/3, see the test in the server package.
+func TestPanicIsLogged(t *testing.T) {
+	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
+		t.Run(name, func(t *testing.T) {
+			b, addr, roots := startTLSBackendMode(t, nil, directIdle, false)
+			if directIdle == 0 {
+				b.SetOriginTransport(forwardTransport(func(*http.Request) (*http.Response, error) { panic("broken transport") }))
+			} else {
+				b.SetOriginTransport(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { panic("broken transport") }})
+			}
+			logs := captureLogs(t, zap.WarnLevel)
+			check := func(proto string) {
+				t.Helper()
+				eventually(t, "a log entry for "+proto, func() bool { return logs.Len() > 0 })
+				entries := logs.TakeAll()
+				require.Len(t, entries, 1)
+				require.Equal(t, zap.ErrorLevel, entries[0].Level)
+				require.Equal(t, "HTTP server panic", entries[0].Message)
+				require.Contains(t, fmt.Sprint(entries[0].ContextMap()), "broken transport")
+			}
+			// The Content-Length makes the direct path pass these to net/http or
+			// to a handler, as it does with uploads.
+			h1 := dialDirectH1TLS(t, addr, roots, "http/1.1")
+			_, err := io.WriteString(h1, "GET / HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\nContent-Length: 0\r\n\r\n")
+			require.NoError(t, err)
+			check("h1")
+			h2 := newRawH2Client(t, addr, roots)
+			require.True(t, h2.wait(h2.send(h2Req("GET", "/", ae, [2]string{"content-length", "0"}), true)).rst)
+			check("h2")
+		})
+	}
+}
+
 // One line says that a pool lost a member and why, and one that it is back.
 func TestOriginStateIsLogged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -435,6 +504,15 @@ func TestOriginStateIsLogged(t *testing.T) {
 		check()
 		p.set(1, func(m *fakeMember) { m.refuses = true })
 		run()
+		check("warn Origin is unavailable: 1:80")
+		p.set(1, func(m *fakeMember) { m.refuses = false })
+		run()
+		check("info Origin is available again: 1:80")
+		// A request can find out before a check does.
+		p.set(1, func(m *fakeMember) { m.refuses = true })
+		for range 4 {
+			_, _ = p.get()
+		}
 		check("warn Origin is unavailable: 1:80")
 		p.set(1, func(m *fakeMember) { m.refuses = false })
 		run()

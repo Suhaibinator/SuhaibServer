@@ -82,6 +82,10 @@ func refuseMisdirected(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
+	if len(b.hookPlan.Completion) != 0 {
+		b.unfinished.add()
+		defer b.unfinished.done()
+	}
 	logger := zap.L()
 	if ce := logger.Check(zap.DebugLevel, "mTLS check details"); ce != nil {
 		ce.Write(zap.Bool("hasMTLSFunc", b.UseMTLS != nil), zap.String("url", logTarget(r.URL.RequestURI())))

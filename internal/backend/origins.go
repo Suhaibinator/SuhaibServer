@@ -313,7 +313,7 @@ func (pool *originPool) markFailed(o *origin, err error, down bool) {
 // it is back.
 func (o *origin) log(err error) {
 	if err != nil {
-		zap.L().Warn("Origin is unavailable", zap.String("origin", o.target.Host), zap.Error(err))
+		zap.L().Warn("Origin is unavailable", zap.String("origin", o.target.Host), originErrorField(err))
 	} else {
 		zap.L().Info("Origin is available again", zap.String("origin", o.target.Host))
 	}

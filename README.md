@@ -253,7 +253,7 @@ If a request hook returns an error, the client gets status 403 with the text `Fo
 
 `timeout` sets when the hook's `ctx` ends. The proxy cannot stop a hook, so pass `ctx` to everything that takes time and return when it ends. A request hook that takes longer has failed, even if it returns no error in the end.
 
-Completion hooks run in the background, so clients do not wait for them. Hooks of several requests can run at the same time. Their `ctx` does not end when the client leaves. At shutdown, the server waits for them like for active requests. To limit slow hooks, a backend runs those of at most 1000 requests in the background. Beyond that, clients wait again.
+Completion hooks run in the background, so clients do not wait for them. Hooks of several requests can run at the same time. Their `ctx` does not end when the client leaves. At shutdown, the server waits for them like for active requests. If a request is still running at the [end of this time](docs/server-lifecycle.md), for example an open WebSocket, the `ctx` of its hooks has ended as well. To limit slow hooks, a backend runs those of at most 1000 requests in the background. Beyond that, clients wait again.
 
 If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
 

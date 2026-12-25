@@ -23,7 +23,10 @@ Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
 Completion hooks have the rest of this time before their context is cancelled.
-Allow at least this much time before forcing a process exit during deployment.
+This includes the hooks of WebSockets that end during this time. Requests that
+are cut off at the end leave their hooks no time. Their context has ended as
+well, and the process may exit before they do anything.
+Allow at least 30 seconds before forcing a process exit during deployment.
 
 HTTP/2 downloads can end sooner. On the standard path, Go's HTTP/2 server closes
 a connection one second after it has passed the last data to the operating
