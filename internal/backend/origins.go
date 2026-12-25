@@ -274,6 +274,15 @@ func (b *clientBody) Close() error {
 
 func (e clientBodyError) Unwrap() error { return e.error }
 
+// markUpload tells a broken upload from a failed origin. An application's request
+// hook can wrap the body, for example to limit its size, and the errors of its
+// reader are not the origin's either. So this must come after the hooks.
+func markUpload(r *http.Request) {
+	if r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody {
+		r.Body = &clientBody{ReadCloser: r.Body}
+	}
+}
+
 // watchUpload is for an origin that responds before the client has sent all.
 // When the client then breaks off its upload, the transport closes the connection
 // to the origin, and reading the response fails, too.

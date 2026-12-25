@@ -51,9 +51,6 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		refuseMisdirected(w, r)
 		return
 	}
-	if r.ContentLength != 0 {
-		r.Body = &clientBody{ReadCloser: r.Body} // tells a broken upload from a failed origin
-	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
 	if b.direct != nil && b.hasNoMTLS() && b.metrics == nil &&
@@ -62,6 +59,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if b.serveBodyless(w, r, remoteIP) {
 			return
 		}
+		markUpload(r)
 		b.setForwardingHeaders(r, remoteIP)
 		b.forward(w, r)
 		return
@@ -143,6 +141,7 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	markUpload(r) // after the hooks, which can replace the body
 	if !observe {
 		b.forward(w, r)
 		return

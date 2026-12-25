@@ -91,7 +91,7 @@ func clientsOf(t *testing.T, tcp, udp string, roots *x509.CertPool) map[string]h
 
 // eachForwardingPath runs the test over every protocol with a backend that
 // forwards on the standard path, on the direct one, or to a pool.
-func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *testing.T, b *Backend, client http.RoundTripper)) {
+func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *testing.T, b *Backend, client http.RoundTripper), requestHooks ...hooks.ResolvedHook) {
 	for name, cfg := range map[string]config.BackendConfig{
 		"standard": {OriginServer: origin.OriginServer, OriginPort: origin.OriginPort},
 		"direct":   {OriginServer: origin.OriginServer, OriginPort: origin.OriginPort, DirectHTTPMaxIdle: 8},
@@ -108,6 +108,7 @@ func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *t
 		t.Cleanup(tr.CloseIdleConnections)
 		t.Cleanup(b.CloseDirectConnections)
 		require.Equal(t, name == "direct", b.canServeDirectH1())
+		b.hookPlan.Request = requestHooks
 		if b.origins != nil {
 			t.Cleanup(b.StopHealthChecks)
 			warmOrigins(b.origins.fallback)
@@ -137,6 +138,18 @@ func get(t *testing.T, client http.RoundTripper, method, target string, body io.
 	got, err := io.ReadAll(resp.Body)
 	return resp, string(got), err
 }
+
+// replaceBody returns a request hook that puts its own reader around the body, as
+// an application does to count, limit or decompress uploads.
+func replaceBody(replace func(io.ReadCloser) io.ReadCloser) hooks.ResolvedHook {
+	return hooks.ResolvedHook{Registration: hooks.Registration{Name: "body", Kind: hooks.OnRequestReceived,
+		Handler: hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
+			rc.Req.Body = replace(rc.Req.Body)
+			return nil
+		})}}
+}
+
+func wrapBody(body io.ReadCloser) io.ReadCloser { return struct{ io.ReadCloser }{body} }
 
 // The reason for a failure can name internal addresses. It is for the operator.
 func TestOriginFailureIsLoggedNotShown(t *testing.T) {
@@ -173,6 +186,9 @@ func TestOriginFailureIsLoggedNotShown(t *testing.T) {
 				require.Contains(t, fmt.Sprint(fields), addr, "%s: the origin", tc.path)
 			}
 			require.NotEmpty(t, fields["error"], tc.path)
+			if tc.want == responseCut {
+				require.Contains(t, fields["error"], io.ErrUnexpectedEOF.Error(), tc.path)
+			}
 			if tc.want == requestFailed {
 				require.Equal(t, "one.test", fields["host"], tc.path)
 				require.Equal(t, tc.path+"?token=***&=***", fields["url"])
@@ -246,7 +262,7 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 			ended <- struct{}{}
 		}
 	})
-	eachForwardingPath(t, origin, func(t *testing.T, b *Backend, client http.RoundTripper) {
+	test := func(t *testing.T, b *Backend, client http.RoundTripper) {
 		logs := captureLogs(t, zap.WarnLevel)
 		giveUp := readerFunc(func([]byte) (int, error) {
 			<-started
@@ -310,7 +326,42 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 		_, _, err := get(t, client, http.MethodGet, "/", nil)
 		require.NoError(t, err)
 		require.Empty(t, logs.All())
+	}
+	eachForwardingPath(t, origin, test)
+	t.Run("body replaced", func(t *testing.T) { eachForwardingPath(t, origin, test, replaceBody(wrapBody)) })
+}
+
+// An application can limit uploads in a request hook, as there is no setting for
+// that. Clients that send more say nothing about the origin.
+func TestUploadLimitIsNotAnOriginFailure(t *testing.T) {
+	limit := replaceBody(func(body io.ReadCloser) io.ReadCloser { return http.MaxBytesReader(nil, body, 1000) })
+	origin := localOrigin(t, func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) })
+	eachForwardingPath(t, origin, func(t *testing.T, b *Backend, client http.RoundTripper) {
+		logs := captureLogs(t, zap.WarnLevel)
+		for size, want := range map[int]int{1000: http.StatusOK, 1001: http.StatusBadGateway} {
+			resp, _, err := get(t, client, http.MethodPost, "/", strings.NewReader(strings.Repeat("x", size)))
+			require.NoError(t, err)
+			require.Equal(t, want, resp.StatusCode, size)
+		}
+		require.Empty(t, logs.All())
+		if b.origins != nil {
+			pool := b.origins.fallback
+			pool.mu.Lock()
+			defer pool.mu.Unlock()
+			require.True(t, pool.members[0].healthy)
+		}
+	}, limit)
+
+	b := forwardingBackend(t, func(r *http.Request) (*http.Response, error) {
+		_, err := io.Copy(io.Discard, r.Body)
+		return nil, err
 	})
+	b.metrics = &Metrics{}
+	b.hookPlan.Request = []hooks.ResolvedHook{limit}
+	w := httptest.NewRecorder()
+	b.serveHTTP(w, httptest.NewRequest(http.MethodPost, "https://one.test/", strings.NewReader(strings.Repeat("x", 1001))))
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.Zero(t, b.metrics.httpErrors.Load())
 }
 
 // A transport closes the connection to the origin when an upload breaks off, and
@@ -332,10 +383,14 @@ func TestFailureOfTwoWayStream(t *testing.T) {
 			"standard": {OriginServer: "localhost", OriginPort: "9000"},
 			"pool":     {TerminateTLS: true, Origins: []config.OriginConfig{{OriginServer: "localhost", OriginPort: "9000"}}},
 		} {
-			for _, withHook := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/hook=%v", name, path, withHook), func(t *testing.T) {
+			for i := range 4 {
+				withHook, replaced := i&1 != 0, i&2 != 0
+				t.Run(fmt.Sprintf("%s/%s/hook=%v/replaced=%v", name, path, withHook, replaced), func(t *testing.T) {
 					var completed []error
 					b := localHTTPBackend(t, cfg)
+					if replaced {
+						b.hookPlan.Request = []hooks.ResolvedHook{replaceBody(wrapBody)}
+					}
 					if withHook {
 						b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Name: "observer", Kind: hooks.OnRequestCompleted,
 							Handler: hooks.CompletionHook(func(_ context.Context, result hooks.ResponseCtx) error {

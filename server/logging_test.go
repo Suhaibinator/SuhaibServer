@@ -128,12 +128,15 @@ func TestClosedConnectionIsNotAnOriginFailure(t *testing.T) {
 		)
 		for _, name := range []string{"standard.test", "direct.test", "pool.test"} {
 			for _, proto := range []string{"h1", "h2", "h3"} {
-				for _, path := range []string{"/silent", "/part", "/upload"} {
+				for _, path := range []string{"/silent", "/part", "/empty", "/upload"} {
 					client := p.transport(t, name, proto)
 					leave := closeConnections(client)
 					req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+p.secure+path, nil)
 					require.NoError(t, err)
-					if path == "/upload" { // The response starts before it has ended.
+					switch path {
+					case "/empty": // Says that it has no body, unlike a GET over HTTP/3.
+						req.Method = http.MethodPost
+					case "/upload": // The response starts before it has ended.
 						body, upload := io.Pipe()
 						defer upload.Close()
 						go io.WriteString(upload, "part")
@@ -143,11 +146,14 @@ func TestClosedConnectionIsNotAnOriginFailure(t *testing.T) {
 					responded := make(chan struct{})
 					go func() {
 						defer close(responded)
-						_, _ = client.RoundTrip(req)
+						if resp, err := client.RoundTrip(req); err == nil {
+							// Then the proxy waits for more, and no write fails.
+							_, _ = io.ReadFull(resp.Body, make([]byte, 4))
+						}
 					}()
 					<-arrived
 					// Over HTTP/1.1, Go's server holds the response back during the upload.
-					if path == "/part" || path == "/upload" && proto != "h1" {
+					if path != "/silent" && (path != "/upload" || proto != "h1") {
 						<-responded
 					}
 					leave()

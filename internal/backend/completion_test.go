@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -182,7 +183,8 @@ func TestCompletionReportsOriginErrorsAndCancellation(t *testing.T) {
 }
 
 func TestCompletionAfterProtocolUpgrade(t *testing.T) {
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			t.Error(err)
@@ -196,12 +198,14 @@ func TestCompletionAfterProtocolUpgrade(t *testing.T) {
 	defer origin.Close()
 	b, results := completionBackend(t, origin)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		markUpload(r)
 		b.serveProxy(w, r, hooks.RequestCtx{}, time.Now())
 	}))
 	defer proxy.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", proxy.URL, nil)
+	// Such a request can have a body. Watching it must not hide the stream.
+	req, err := http.NewRequestWithContext(ctx, "POST", proxy.URL, strings.NewReader("body"))
 	if err != nil {
 		t.Fatal(err)
 	}
