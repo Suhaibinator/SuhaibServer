@@ -198,7 +198,6 @@ func TestClientTimeoutSettings(t *testing.T) {
 }
 
 // A client that still has data to read can be silent for longer than the limit.
-// HTTP/1.1 is different: the client's system reports what it has read.
 func TestClientReadsBeforeItReports(t *testing.T) {
 	const limit = 500 * time.Millisecond
 	body := make([]byte, 6<<20) // more than the clients accept in advance
@@ -216,7 +215,7 @@ func TestClientReadsBeforeItReports(t *testing.T) {
 			{Hostname: "direct.test", OriginServer: host, OriginPort: port, DirectHTTPMaxIdle: 8},
 		},
 	})
-	for _, name := range []string{"standard.test/h2", "direct.test/h2", "standard.test/h3"} {
+	for _, name := range []string{"standard.test/h1", "direct.test/h1", "standard.test/h2", "direct.test/h2", "standard.test/h3"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel() // to wait at the same time
 			host, proto, _ := strings.Cut(name, "/")

@@ -68,8 +68,9 @@ func (b *Backend) setForwardingHeaders(r *http.Request, remoteIP string) {
 	h := r.Header
 	removeConnectionHeaders(h)
 	trusted := b.trusts(remoteIP)
-	for name := range h {
-		if found, exact := forwardingHeader(name); found && !(exact && trusted) {
+	for name, values := range h {
+		// An empty header says nothing, so it counts as left out.
+		if found, exact := forwardingHeader(name); found && !(exact && trusted && strings.Join(values, "") != "") {
 			delete(h, name)
 		}
 	}
@@ -77,7 +78,7 @@ func (b *Backend) setForwardingHeaders(r *http.Request, remoteIP string) {
 	for _, v := range [...][2]string{
 		{"X-Real-Ip", remoteIP}, {"X-Forwarded-Host", r.Host}, {"X-Forwarded-Proto", "https"},
 	} {
-		if h.Get(v[0]) == "" {
+		if len(h[v[0]]) == 0 { // Not Get: a proxy can add its line after an empty one of its client.
 			h.Set(v[0], v[1])
 		}
 	}
@@ -86,6 +87,8 @@ func (b *Backend) setForwardingHeaders(r *http.Request, remoteIP string) {
 // removeConnectionHeaders deletes the headers that the client lists in
 // Connection. ReverseProxy would do that after the proxy and its hooks have
 // added theirs, so that a client could remove those. It needs Upgrade and TE.
+// Forwarding headers are left to setForwardingHeaders: a trusted proxy may pass
+// on this list from its client, who must not remove what that proxy has set.
 func removeConnectionHeaders(h http.Header) {
 	upgrade := false
 	for _, list := range h["Connection"] {
@@ -94,7 +97,9 @@ func removeConnectionHeaders(h http.Header) {
 			case strings.EqualFold(name, "Upgrade"):
 				upgrade = true
 			case !strings.EqualFold(name, "TE"):
-				h.Del(name)
+				if found, _ := forwardingHeader(name); !found {
+					h.Del(name)
+				}
 			}
 		}
 	}
