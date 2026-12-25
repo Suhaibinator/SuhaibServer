@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,6 +62,7 @@ func (s *directH1Scratch) release() {
 // returned to directH1ScratchPool if the connection sits idle.
 type directH1Conn struct {
 	b            *Backend
+	dialCtx      context.Context
 	cancelDial   context.CancelFunc
 	tlsConn      *tls.Conn
 	rbuf         []byte
@@ -105,7 +105,11 @@ func (h *directH1Conn) forceClose() {
 	}
 }
 
-func (h *directH1Conn) attachOrigin(c *directConn) bool {
+func (h *directH1Conn) dialOrigin(dt *directTransport) (*directConn, error) {
+	return dt.dialDirect(h.dialCtx, dt.originAddr)
+}
+
+func (h *directH1Conn) attachOrigin(c *directConn, _ *directTransport) bool {
 	h.activeOrigin.Store(c)
 	if h.canceled.Load() {
 		if h.activeOrigin.Swap(nil) != nil {
@@ -115,6 +119,13 @@ func (h *directH1Conn) attachOrigin(c *directConn) bool {
 	}
 	return true
 }
+
+func (h *directH1Conn) writeOrigin(c *directConn) error {
+	_, err := c.Conn.Write(h.originReqBuf)
+	return err
+}
+
+func (h *directH1Conn) clientGone() bool { return h.canceled.Load() }
 
 func (h *directH1Conn) discardOrigin(c *directConn) {
 	h.activeOrigin.Swap(nil)
@@ -363,25 +374,6 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 	}
 }
 
-func (b *Backend) canServeDirectH1() bool {
-	p := b.ReverseProxy
-	dt := b.direct
-	return dt != nil && p != nil &&
-		p.Transport == dt.base &&
-		p.Director != nil && b.defaultDirectorPtr != 0 &&
-		reflect.ValueOf(p.Director).Pointer() == b.defaultDirectorPtr &&
-		p.Rewrite == nil && p.ModifyResponse == nil &&
-		p.ErrorHandler != nil && b.defaultErrorHandlerPtr != 0 &&
-		reflect.ValueOf(p.ErrorHandler).Pointer() == b.defaultErrorHandlerPtr &&
-		p.ErrorLog == b.defaultErrorLog &&
-		p.BufferPool == &responseBuffers &&
-		p.FlushInterval == 0 &&
-		b.hasNoMTLS() &&
-		b.metrics == nil &&
-		len(b.hookPlan.Request) == 0 &&
-		len(b.hookPlan.Completion) == 0
-}
-
 func (b *Backend) directTLSConfig() (*tls.Config, error) {
 	b.directTLSOnce.Do(func() {
 		cfg := b.InboundTLSConfig.Clone()
@@ -403,7 +395,7 @@ func (b *Backend) directTLSConfig() (*tls.Config, error) {
 	return b.directTLS, b.directTLSErr
 }
 
-func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) error {
+func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn, remoteIP string) error {
 	tlsCfg, err := b.directTLSConfig()
 	if err != nil {
 		return err
@@ -413,7 +405,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	tlsConn := tls.Server(cork, tlsCfg)
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	defer cancelDial()
-	h := &directH1Conn{b: b, tlsConn: tlsConn, cancelDial: cancelDial}
+	h := &directH1Conn{b: b, tlsConn: tlsConn, dialCtx: dialCtx, cancelDial: cancelDial}
 
 	b.directMu.Lock()
 	if b.draining.Load() {
@@ -461,15 +453,6 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	}
 
 	state := tlsConn.ConnectionState()
-	var remoteIP string
-	if ra := tlsConn.RemoteAddr(); ra != nil {
-		remoteIP, _, _ = net.SplitHostPort(ra.String())
-	}
-	if remoteIP == "" {
-		unregister()
-		cancelDial()
-		return b.handoffToPlainHTTP(ctx, tlsConn, state, nil)
-	}
 	if state.NegotiatedProtocol == "h2" {
 		unregister()
 		b.serveDirectH2(ctx, dialCtx, cancelDial, tlsConn, cork, state, remoteIP)
@@ -483,7 +466,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	h.scratch.Store(sc)
 
 	stop := context.AfterFunc(ctx, h.forceClose)
-	handoff := h.serveLoop(b, dialCtx, remoteIP)
+	handoff := h.serveLoop(b, remoteIP)
 	stop()
 	if h.probeActive.Load() {
 		_, _ = h.stopClientProbe()
@@ -511,7 +494,7 @@ func looksLikePlainHTTP(hdr [5]byte) bool {
 	return false
 }
 
-func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP string) (handoff []byte) {
+func (h *directH1Conn) serveLoop(b *Backend, remoteIP string) (handoff []byte) {
 	dt := b.direct
 	fwdSuffix := []byte("X-Forwarded-For: " + remoteIP + "\r\nX-Original-Remote-Ip: " + remoteIP +
 		"\r\nX-Real-Ip: " + remoteIP + "\r\nX-Forwarded-Proto: https\r\n\r\n")
@@ -615,7 +598,7 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 		rstart = hdrEnd + 4
 
 		h.beginOriginWait()
-		keep := h.exchangeAndWrite(ctx, dt, method, isHEAD, altSvcLine)
+		keep := h.exchangeAndWrite(dt, method, isHEAD, altSvcLine)
 		h.endOriginWait()
 
 		sc.originReqBuf = h.originReqBuf[:0]
@@ -901,62 +884,16 @@ func isHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport, method string, isHEAD bool, altSvcLine []byte) bool {
-	limit := dt.base.MaxResponseHeaderBytes
-	if limit <= 0 {
-		limit = 10 << 20
-	}
-
-	var c *directConn
-	var lastErr error
-	for attempt := range 2 {
-		reused := false
-		if attempt == 0 {
-			c = dt.takeLive()
-			reused = c != nil
-		} else {
-			c = nil
-		}
-		if c == nil {
-			var err error
-			c, err = dt.dialDirect(ctx, dt.originAddr)
-			if err != nil {
-				lastErr = err
-				break
-			}
-		}
-		if !h.attachOrigin(c) {
-			return false
-		}
-		c.in.N = limit
-
-		_, err := c.Conn.Write(h.originReqBuf)
-		if err == nil {
-			err = c.awaitResponse()
-		}
-		if err == nil {
-			lastErr = nil
-			break
-		}
-		h.discardOrigin(c)
-		c = nil
-		lastErr = err
+func (h *directH1Conn) exchangeAndWrite(dt *directTransport, method string, isHEAD bool, altSvcLine []byte) bool {
+	c, err := dt.exchange(h)
+	if err != nil {
 		if h.canceled.Load() {
 			return false
 		}
-		if reused && attempt == 0 && canRetry(err) {
-			continue
-		}
-		break
+		return h.writeOriginError(err, isHEAD, altSvcLine)
 	}
 
-	if lastErr != nil {
-		if h.canceled.Load() {
-			return false
-		}
-		return h.writeOriginError(lastErr, isHEAD, altSvcLine)
-	}
-
+	limit := dt.headerLimit()
 	buffered, _ := c.br.Peek(c.br.Buffered())
 	parsed, _, ok := parseOriginResponseHeader(buffered, isHEAD, nil)
 	if !ok || int64(parsed.headerEnd+4) > limit || (h.addedGzip && parsed.gzip) {

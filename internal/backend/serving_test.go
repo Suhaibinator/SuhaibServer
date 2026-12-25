@@ -54,7 +54,7 @@ func TestHTTPShutdownBeforeFirstConnection(t *testing.T) {
 	left, right := net.Pipe()
 	defer left.Close()
 	defer right.Close()
-	if err := b.Handle(left, "one.test"); !errors.Is(err, http.ErrServerClosed) {
+	if err := b.HandleContext(t.Context(), left, "one.test"); !errors.Is(err, http.ErrServerClosed) {
 		t.Fatalf("late handoff returned %v", err)
 	}
 }
@@ -65,7 +65,7 @@ func TestHTTPSetupFailureUnblocksHandoff(t *testing.T) {
 	defer left.Close()
 	defer right.Close()
 	result := make(chan error, 1)
-	go func() { result <- b.Handle(left, "one.test") }()
+	go func() { result <- b.HandleContext(t.Context(), left, "one.test") }()
 	select {
 	case err := <-result:
 		if err == nil || errors.Is(err, http.ErrServerClosed) {
@@ -152,7 +152,7 @@ func TestSharedHTTPServer(t *testing.T) {
 				return
 			}
 			accepted.Add(1)
-			go func() { closed <- b.Handle(c, "one.test") }()
+			go func() { closed <- b.HandleContext(t.Context(), c, "one.test") }()
 		}
 	}()
 	clientFor := func(name string, h2 bool) *http.Client {

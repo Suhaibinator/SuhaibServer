@@ -78,7 +78,7 @@ func TestDirectH2HeaderBudget(t *testing.T) {
 		d := &hangingDialer{release: make(chan struct{})}
 		defer close(d.release)
 		d.hang.Store(true)
-		b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{dial: d.dial})
+		b, addr, roots := startBackend(t, host, port, backendOptions{transport: &http.Transport{DialContext: d.dial}})
 		c := newRawH2Client(t, addr, roots)
 		sc := onlyH2Conn(t, b)
 		amp := &amplifier{c: c}
@@ -144,7 +144,7 @@ func TestDirectH2ResetStreamsDoNotPileUp(t *testing.T) {
 		_, _ = w.Write(make([]byte, size))
 	})
 	var gate atomic.Pointer[writeGate]
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+	b, addr, roots := startBackend(t, host, port, backendOptions{wrapConn: func(c net.Conn) net.Conn {
 		g := newWriteGate(c)
 		gate.Store(g)
 		return g
@@ -179,7 +179,7 @@ func TestDirectH2ResetStreamsDoNotPileUp(t *testing.T) {
 // that moment must be answered if GOAWAY covers it, and dropped otherwise.
 func TestDirectH2RequestDuringGoAway(t *testing.T) {
 	host, port := startHTTPOrigin(t, echoRequest)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	covered := 0
 	const rounds = 60
 	for round := range rounds {
@@ -227,7 +227,7 @@ func TestDirectH2FramesAfterGoAway(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	})
 	start := func(t *testing.T) (c *rawH2Client, accepted uint32) {
-		b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+		b, addr, roots := startBackend(t, host, port, backendOptions{})
 		c = newRawH2Client(t, addr, roots)
 		hits.Store(0)
 		accepted = c.get("/")
@@ -360,7 +360,7 @@ func TestDirectH2WindowSettings(t *testing.T) {
 	host, port := startHTTPOrigin(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(make([]byte, 5000))
 	})
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
 	c.autoWindow = false
 	set := func(v uint32) {
@@ -417,7 +417,7 @@ func TestDirectH2RepeatedSettingCost(t *testing.T) {
 	d := &hangingDialer{release: make(chan struct{})}
 	defer close(d.release)
 	d.hang.Store(true)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{dial: d.dial})
+	b, addr, roots := startBackend(t, host, port, backendOptions{transport: &http.Transport{DialContext: d.dial}})
 	c := newRawH2Client(t, addr, roots)
 	go func() { _, _ = io.Copy(io.Discard, c.conn) }()
 	sc := onlyH2Conn(t, b)
@@ -459,7 +459,7 @@ func TestDirectH2TrailersAfterReset(t *testing.T) {
 		w.Header().Set("Content-Length", "2")
 		_, _ = io.WriteString(w, "ok")
 	})
-	_, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	_, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots)
 	other := c.get("/other")
 	trailers := func(id uint32) {
@@ -505,7 +505,7 @@ func TestDirectH2BadPriorityStopsStream(t *testing.T) {
 		<-r.Context().Done()
 		close(canceled)
 	})
-	_, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	_, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots)
 	r := c.resp(c.get("/"))
 	for r.status == 0 {
@@ -525,7 +525,7 @@ func TestDirectH2BadPriorityStopsStream(t *testing.T) {
 
 func TestDirectH2NoContinueAfterResponse(t *testing.T) {
 	host, port := startHTTPOrigin(t, echoRequest)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots)
 	c.wait(c.get("/warm"))
 	onlyH2Conn(t, b).handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -107,7 +107,7 @@ func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *t
 		b.SetOriginTransport(tr)
 		t.Cleanup(tr.CloseIdleConnections)
 		t.Cleanup(b.CloseDirectConnections)
-		require.Equal(t, name == "direct", b.canServeDirectH1())
+		require.Equal(t, name == "direct", b.servesDirectly())
 		if b.origins != nil {
 			t.Cleanup(b.StopHealthChecks)
 			warmOrigins(b.origins.fallback)
@@ -382,7 +382,7 @@ func TestFailedHandshakeIsLogged(t *testing.T) {
 	defer log.SetOutput(os.Stderr)
 	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
 		t.Run(name, func(t *testing.T) {
-			_, addr, _ := startTLSBackendMode(t, nil, directIdle, false)
+			_, addr, _ := startBackendFor(t, nil, backendOptions{standard: directIdle == 0})
 			logs := captureLogs(t, zap.InfoLevel)
 			conn, err := dialLoopback(t.Context(), "tcp", addr)
 			require.NoError(t, err)

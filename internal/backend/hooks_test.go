@@ -10,6 +10,8 @@ import (
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 // TestRunRequestHooks_Success verifies that request hooks are executed in order.
@@ -403,8 +405,10 @@ func TestExecuteHook_NoTimeout(t *testing.T) {
 	}
 }
 
-// TestRunCompletionHooks_ErrorLogged verifies that completion hook errors are handled gracefully.
+// TestRunCompletionHooks_ErrorLogged verifies that the error of a completion hook is
+// logged and does not keep the next hook from running.
 func TestRunCompletionHooks_ErrorLogged(t *testing.T) {
+	logs := captureLogs(t, zap.WarnLevel)
 	ctx := context.Background()
 	var calledAfterError bool
 
@@ -440,6 +444,10 @@ func TestRunCompletionHooks_ErrorLogged(t *testing.T) {
 	if !calledAfterError {
 		t.Error("expected hook after error to be called")
 	}
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	require.Equal(t, "failingHook", entries[0].ContextMap()["hook"])
+	require.Equal(t, "hook failingHook: hook error", entries[0].ContextMap()["error"])
 }
 
 // A path that the origin may read as one below the prefix runs the hook, both

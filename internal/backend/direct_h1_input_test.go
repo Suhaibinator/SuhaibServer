@@ -26,6 +26,18 @@ func directH1Conns(b *Backend) (conns []*directH1Conn) {
 	return conns
 }
 
+// directH1Served returns how many requests the direct path has forwarded on the
+// one client connection that it has, or 0 if net/http has taken it over.
+func directH1Served(t *testing.T, b *Backend) uint64 {
+	t.Helper()
+	conns := directH1Conns(b)
+	if len(conns) == 0 {
+		return 0
+	}
+	require.Len(t, conns, 1)
+	return (conns[0].originWaitSeq.Load() + 1) / 2
+}
+
 // Many clients send "Connection: keep-alive", which asks for what HTTP/1.1 does
 // anyway. The direct path takes it. It leaves other values to the standard path,
 // which removes the headers that they name.
@@ -34,10 +46,10 @@ func TestDirectH1ConnectionHeader(t *testing.T) {
 		t.Skip("direct forwarding unavailable")
 	}
 	origin, host, port := startRawOrigin(t, func(string) string { return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" })
-	standard, stdAddr, stdRoots := startBackendForOrigin(t, host, port, 0)
-	direct, dirAddr, dirRoots := startBackendForOrigin(t, host, port, 8)
-	require.True(t, direct.canServeDirectH1())
-	require.False(t, standard.canServeDirectH1())
+	standard, stdAddr, stdRoots := startBackend(t, host, port, backendOptions{standard: true})
+	direct, dirAddr, dirRoots := startBackend(t, host, port, backendOptions{})
+	require.True(t, direct.servesDirectly())
+	require.False(t, standard.servesDirectly())
 	for _, tc := range []struct {
 		header string
 		direct bool
@@ -79,6 +91,37 @@ func TestDirectH1ConnectionHeader(t *testing.T) {
 	}
 }
 
+type unnamedConn struct{ net.Conn }
+
+func (unnamedConn) RemoteAddr() net.Addr { return &net.UnixAddr{Net: "unix"} }
+
+// The direct path tells the origin the client's IP address. It leaves clients
+// without one to net/http.
+func TestDirectClientWithoutAddress(t *testing.T) {
+	host, port := startHTTPOrigin(t, func(w http.ResponseWriter, r *http.Request) { _ = r.Header.Write(w) })
+	seen := map[string]string{}
+	for _, standard := range []bool{true, false} {
+		b, addr, roots := startBackend(t, host, port, backendOptions{
+			standard: standard,
+			wrapConn: func(c net.Conn) net.Conn { return unnamedConn{c} },
+		})
+		h1 := &directH1Client{t: t, conn: dialDirectH1TLS(t, addr, roots, "http/1.1"), eol: "\r\n"}
+		h2 := &directH2Client{rawH2Client: newRawH2Client(t, addr, roots)}
+		for proto, client := range map[string]directClient{"h1": h1, "h2": h2} {
+			client.get("/")
+			got, err := client.finish()
+			require.NoError(t, err)
+			require.Contains(t, got, "X-Forwarded-Host: one.test")
+			if standard {
+				seen[proto] = got
+			}
+			require.Equal(t, seen[proto], got, proto)
+		}
+		require.Empty(t, directH1Conns(b))
+		require.Empty(t, h2Conns(b))
+	}
+}
+
 // The same holds after another request has moved the connection to net/http.
 func TestBodylessConnectionHeader(t *testing.T) {
 	b := directFlowBackend(t, func(w http.ResponseWriter, r *http.Request) {
@@ -86,9 +129,7 @@ func TestBodylessConnectionHeader(t *testing.T) {
 			w.Header().Add("Got", name)
 		}
 	})
-	original := b.ReverseProxy.Director
-	for _, director := range []func(*http.Request){original, func(r *http.Request) { original(r); r.Header.Set("X-Added", "1") }} {
-		b.ReverseProxy.Director = director
+	for _, pad := range []string{"", strings.Repeat("x", 4096)} { // too long for writeBodylessOriginRequest
 		for _, tc := range []struct {
 			header http.Header
 			direct bool
@@ -102,6 +143,7 @@ func TestBodylessConnectionHeader(t *testing.T) {
 			r := httptest.NewRequestWithContext(context.WithValue(t.Context(), http.ServerContextKey, &http.Server{}), http.MethodGet, "/", nil)
 			r.Header = tc.header.Clone()
 			r.Header.Set("Accept-Encoding", "identity")
+			r.Header.Set("X-Pad", pad)
 			w := httptest.NewRecorder()
 			require.Equal(t, tc.direct, b.serveBodyless(w, r, "192.0.2.1"), tc.header)
 			require.Equal(t, tc.header.Values("Connection"), r.Header.Values("Connection"), "net/http still needs it")

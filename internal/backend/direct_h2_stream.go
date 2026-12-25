@@ -486,7 +486,8 @@ func bodyAllowedForStatus(code int) bool {
 // dialOrigin opens an origin connection for st. A client reset cancels the
 // dial, which could otherwise hold one of the connection's handler slots until
 // the dialer's own timeout.
-func (c *directH2Conn) dialOrigin(st *h2Stream, dt *directTransport) (*directConn, error) {
+func (st *h2Stream) dialOrigin(dt *directTransport) (*directConn, error) {
+	c := st.c
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	c.mu.Lock()
@@ -502,68 +503,31 @@ func (c *directH2Conn) dialOrigin(st *h2Stream, dt *directTransport) (*directCon
 	return oc, err
 }
 
+func (st *h2Stream) writeOrigin(oc *directConn) error {
+	_, err := oc.Conn.Write(st.originReq)
+	return err
+}
+
+func (st *h2Stream) clientGone() bool { return st.canceled.Load() }
+
 // serveFast forwards a simple GET or HEAD over the direct origin pool and
 // writes the response as HTTP/2 frames without building net/http objects.
 func (c *directH2Conn) serveFast(st *h2Stream) {
 	dt := c.b.direct
 	isHEAD := string(st.pseudoBytes(h2PseudoMethod)) == http.MethodHead
-	req := st.stageOriginRequest(c.remoteIP)
-	limit := dt.base.MaxResponseHeaderBytes
-	if limit <= 0 {
-		limit = 10 << 20
+	st.stageOriginRequest(c.remoteIP)
+	if st.canceled.Load() {
+		return
 	}
-
-	var oc *directConn
-	var lastErr error
-	for attempt := range 2 {
-		if st.canceled.Load() {
-			return
-		}
-		reused := false
-		if attempt == 0 {
-			oc = dt.takeLive()
-			reused = oc != nil
-		} else {
-			oc = nil
-		}
-		if oc == nil {
-			var err error
-			oc, err = c.dialOrigin(st, dt)
-			if err != nil {
-				lastErr = err
-				break
-			}
-		}
-		if !st.attachOrigin(oc, dt) {
-			return
-		}
-		oc.in.N = limit
-		_, err := oc.Conn.Write(req)
-		if err == nil {
-			err = oc.awaitResponse()
-		}
-		if err == nil {
-			lastErr = nil
-			break
-		}
-		st.discardOrigin(oc)
-		oc = nil
-		lastErr = err
-		if st.canceled.Load() {
-			return
-		}
-		if reused && attempt == 0 && canRetry(err) {
-			continue
-		}
-		break
-	}
-	if lastErr != nil {
+	oc, err := dt.exchange(st)
+	if err != nil {
 		if !st.canceled.Load() {
-			c.writeOriginError(st, lastErr, isHEAD)
+			c.writeOriginError(st, err, isHEAD)
 		}
 		return
 	}
 
+	limit := dt.headerLimit()
 	buffered, _ := oc.br.Peek(oc.br.Buffered())
 	parsed, fields, ok := parseOriginResponseHeader(buffered, isHEAD, st.respFields[:0])
 	if !ok || int64(parsed.headerEnd+4) > limit || (st.addGzip && parsed.gzip) {
@@ -639,7 +603,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	}
 
 	c.mu.Lock()
-	err := c.sendHeadersLocked(st, blk, false)
+	err = c.sendHeadersLocked(st, blk, false)
 	c.mu.Unlock()
 	if err != nil {
 		st.discardOrigin(oc)

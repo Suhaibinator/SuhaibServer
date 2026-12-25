@@ -157,7 +157,7 @@ func TestBodylessHintsHaveNoContentLength(t *testing.T) {
 	_, host, port := startRawOrigin(t, func(string) string {
 		return "HTTP/1.1 103 Early Hints\r\nContent-Length: 5\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 	})
-	b, _, _ := startBackendForOrigin(t, host, port, 8)
+	b, _, _ := startBackend(t, host, port, backendOptions{})
 	w := &headerLog{ResponseWriter: httptest.NewRecorder()}
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 	r.Header.Set("Accept-Encoding", "identity")

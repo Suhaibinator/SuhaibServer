@@ -21,7 +21,7 @@ func TestDirectH2ShutdownWaitsForUnsentData(t *testing.T) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		_, _ = w.Write(body)
 	})
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+	b, addr, roots := startBackend(t, host, port, backendOptions{wrapConn: func(c net.Conn) net.Conn {
 		require.NoError(t, c.(*net.TCPConn).SetWriteBuffer(2*len(body)))
 		return c
 	}})

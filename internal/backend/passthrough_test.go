@@ -1,7 +1,6 @@
 package backend
 
 import (
-	"context"
 	"io"
 	"net"
 	"testing"
@@ -10,13 +9,13 @@ import (
 
 // TestTunnelTCP verifies that data is tunneled correctly over a raw TCP connection.
 func TestTunnelTCP(t *testing.T) {
-	_, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	// This is your "client" connection:
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
 	defer serverConn.Close()
+	if err := clientConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 
 	// Start a real TCP listener to represent the backend.
 	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -37,9 +36,9 @@ func TestTunnelTCP(t *testing.T) {
 		_, _ = io.Copy(backendConn, backendConn)
 	}()
 
-	// Launch tunnelTCP in a goroutine, using the real backend address
+	// Launch the tunnel in a goroutine, using the real backend address
 	go func() {
-		_ = tunnelTCP(serverConn, backendLn.Addr().String())
+		_ = tunnelTCPContext(t.Context(), serverConn, backendLn.Addr().String())
 	}()
 
 	// Now test that data from clientConn goes through the tunnel -> backend -> back
@@ -82,7 +81,7 @@ func TestBackendHandle_PassThrough(t *testing.T) {
 		io.Copy(conn, conn)
 	}()
 
-	// net.Pipe to simulate client -> b.Handle -> server
+	// net.Pipe to simulate client -> b.HandleContext -> server
 	clientConn, serverSide := net.Pipe()
 	defer clientConn.Close()
 	defer serverSide.Close()
@@ -90,9 +89,9 @@ func TestBackendHandle_PassThrough(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// We'll run b.Handle in a goroutine
+	// We'll run b.HandleContext in a goroutine
 	go func() {
-		_ = b.Handle(serverSide, "some-sni")
+		_ = b.HandleContext(t.Context(), serverSide, "some-sni")
 	}()
 
 	// Write data from client side

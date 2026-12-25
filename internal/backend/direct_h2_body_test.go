@@ -113,7 +113,7 @@ func TestDirectH2LargeBodies(t *testing.T) {
 			body = body[n:]
 		}
 	})
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	const full = h2LargeFrames * h2DataChunk
 	sizes := []int{
 		h2DataChunk, h2DataChunk + 1, 2*h2DataChunk - 1, 64 << 10, full - 1, full, full + 1,
@@ -162,7 +162,7 @@ func TestDirectH2PartialBodyIsNotHeldBack(t *testing.T) {
 		<-more
 		_, _ = w.Write(body[first:])
 	})
-	_, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	_, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots)
 	id := c.get("/")
 	require.NoError(t, c.conn.SetReadDeadline(time.Now().Add(10*time.Second)))
@@ -182,7 +182,7 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 		_, _ = w.Write(make([]byte, 256<<10)) // past crypto/tls's small first records
 	})
 	conns := make(chan *writeCounter, 1)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+	b, addr, roots := startBackend(t, host, port, backendOptions{wrapConn: func(c net.Conn) net.Conn {
 		wc := &writeCounter{Conn: c}
 		conns <- wc
 		return wc
@@ -241,7 +241,7 @@ func TestDirectH2UnreadBodiesAreBounded(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			gates := make(chan *writeGate, 1)
-			b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+			b, addr, roots := startBackend(t, host, port, backendOptions{wrapConn: func(c net.Conn) net.Conn {
 				g := newWriteGate(c)
 				gates <- g
 				return g

@@ -22,11 +22,11 @@ const testResponseTimeout = time.Minute
 // off the direct path.
 func limitResponses(t *testing.T, b *Backend, d time.Duration) {
 	t.Helper()
-	direct := b.canServeDirectH1()
+	direct := b.servesDirectly()
 	tr := b.ReverseProxy.Transport.(*http.Transport)
 	tr.ResponseHeaderTimeout = d
 	b.SetOriginTransport(tr)
-	require.Equal(t, direct, b.canServeDirectH1())
+	require.Equal(t, direct, b.servesDirectly())
 }
 
 func TestOriginResponseTimeout(t *testing.T) {
@@ -163,8 +163,10 @@ func TestOriginResponseTimeoutOnReusedConnection(t *testing.T) {
 					return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 				})
 				defer close(release)
-				b, addr, roots := startBackendOnTransport(t, host, port, directIdle,
-					&http.Transport{DialContext: dialLoopback, ResponseHeaderTimeout: limit})
+				b, addr, roots := startBackend(t, host, port, backendOptions{
+					standard:  directIdle == 0,
+					transport: &http.Transport{DialContext: dialLoopback, ResponseHeaderTimeout: limit},
+				})
 				var get func(string) int
 				switch proto {
 				case "HTTP/1.1":

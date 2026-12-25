@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"reflect"
 	"strings"
 	"time"
 
@@ -34,6 +33,13 @@ func ValidRequestTarget(r *http.Request) bool {
 	return false
 }
 
+// servesDirectly reports whether the direct path may handle requests on its own.
+// It checks no client certificates, runs no hooks and records no metrics.
+func (b *Backend) servesDirectly() bool {
+	return b.direct != nil && b.UseMTLS == nil && b.metrics == nil &&
+		len(b.hookPlan.Request) == 0 && len(b.hookPlan.Completion) == 0
+}
+
 func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ValidRequestTarget(r) {
 		http.Error(w, "invalid request target", http.StatusBadRequest)
@@ -56,8 +62,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
-	if b.direct != nil && b.hasNoMTLS() && b.metrics == nil &&
-		len(b.hookPlan.Request) == 0 && len(b.hookPlan.Completion) == 0 {
+	if b.servesDirectly() {
 		remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 		if b.serveBodyless(w, r, remoteIP) {
 			return
@@ -147,6 +152,8 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 }
 
 // buildReverseProxy constructs an httputil.ReverseProxy for the origin server.
+// The direct path does by itself what this proxy does with a simple request, so
+// a change to one of them is needed in both.
 func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
 	zap.L().Debug("Entering buildReverseProxy",
 		zap.String("OriginScheme", b.OriginScheme),
@@ -167,9 +174,6 @@ func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
 	proxy.BufferPool = &responseBuffers
 	proxy.ErrorHandler = b.writeProxyError
 	proxy.ErrorLog = log.New(proxyErrorWriter{b}, "", 0)
-	b.defaultDirectorPtr = reflect.ValueOf(proxy.Director).Pointer()
-	b.defaultErrorHandlerPtr = reflect.ValueOf(proxy.ErrorHandler).Pointer()
-	b.defaultErrorLog = proxy.ErrorLog
 	zap.L().Debug("Exiting buildReverseProxy with success.")
 	return proxy, nil
 }

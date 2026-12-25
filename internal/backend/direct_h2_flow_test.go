@@ -94,7 +94,7 @@ func TestDirectH2ParallelUploads(t *testing.T) {
 			w.WriteHeader(http.StatusConflict)
 		}
 	})
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	conn := dialDirectH1TLS(t, addr, roots, "h2")
 	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 	cc, err := (&http2.Transport{}).NewClientConn(conn)
@@ -178,7 +178,7 @@ func TestDirectH2SmallUploadChunksShareWindowUpdates(t *testing.T) {
 			}
 		}
 	})
-	_, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	_, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots)
 	id := c.send(h2Req("POST", "/"), false)
 	for i := range chunks {
@@ -227,7 +227,7 @@ func TestDirectH2TransferAllocations(t *testing.T) {
 		}
 	}
 	host, port := startHTTPOrigin(t, origin)
-	_, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	_, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
 	require.NoError(t, c.fr.WriteWindowUpdate(0, 1<<30))
 	c.fr.SetReuseFrames()
@@ -310,7 +310,7 @@ func TestDirectH2CreditWakesFewStreams(t *testing.T) {
 		{"connection", 1 << 20},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+			b, addr, roots := startBackend(t, host, port, backendOptions{})
 			c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: test.window})
 			c.autoWindow = false
 			var id uint32
@@ -361,7 +361,7 @@ func TestDirectH2CreditInAnyOrder(t *testing.T) {
 		w.Header().Set("Content-Length", strconv.Itoa(size))
 		_, _ = w.Write(numberedBody(uint32(seed), size))
 	})
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	for round := range 6 {
 		rng := rand.New(rand.NewPCG(uint64(round), 7))
 		window := int64(5000)
@@ -462,7 +462,7 @@ func TestDirectH2CreditInAnyOrder(t *testing.T) {
 // output, does not count as stalled any more.
 func TestDirectH2WaitingForRoomIsNoStall(t *testing.T) {
 	host, port := startHTTPOrigin(t, echoRequest)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	b.ClientStallTimeout = time.Hour
 	c := newRawH2Client(t, addr, roots)
 	require.Equal(t, 200, c.wait(c.get("/")).status)

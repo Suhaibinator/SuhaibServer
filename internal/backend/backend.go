@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http/httputil"
 	"net/netip"
@@ -30,7 +29,7 @@ type Backend struct {
 	ClientIdleTimeout  time.Duration // without a request
 	ClientStallTimeout time.Duration // without taking data that is ready for it
 
-	UseMTLS func(*url.URL) bool
+	UseMTLS func(*url.URL) bool // nil without mTLS
 
 	TLSCertFile string
 	TLSKeyFile  string
@@ -47,25 +46,20 @@ type Backend struct {
 	mtlsPolicy       *config.MTLSPolicy
 	ReverseProxy     *httputil.ReverseProxy
 
-	directMaxIdle          int
-	direct                 *directTransport
-	defaultDirectorPtr     uintptr
-	defaultErrorHandlerPtr uintptr
-	defaultErrorLog        *log.Logger
-	origins                *originRouter
-	acme                   *acmeTransport
-	hookPlan               config.BackendHookPlan
-	hookSlots              chan struct{} // held by completion hooks in the background
-	hookCtx                context.Context
-	cancelHooks            context.CancelFunc
-	failures               failureLog
+	directMaxIdle int
+	direct        *directTransport
+	origins       *originRouter
+	acme          *acmeTransport
+	hookPlan      config.BackendHookPlan
+	hookSlots     chan struct{} // held by completion hooks in the background
+	hookCtx       context.Context
+	cancelHooks   context.CancelFunc
+	failures      failureLog
 
 	startHTTP       sync.Once
 	httpServer      *backendHTTPServer
 	startPlainHTTP  sync.Once
 	plainHTTPServer *backendHTTPServer
-	plainConnsMu    sync.Mutex
-	plainConns      map[*tls.Conn]*plainConnTrack
 
 	directTLSOnce sync.Once
 	directTLS     *tls.Config
@@ -181,16 +175,12 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	return b, nil
 }
 
-// Handle processes an incoming connection using this backend’s config.
+// HandleContext processes an incoming connection using this backend’s config.
 // If TerminateTLS==true, we locally terminate TLS and reverse-proxy HTTP.
 // If TerminateTLS==false, we do a raw TCP tunnel to the origin server/port.
-func (b *Backend) Handle(conn net.Conn, sni string) error {
-	return b.HandleContext(context.Background(), conn, sni)
-}
-
-// HandleContext is Handle with cancellation for forced shutdown.
+// Cancel ctx for a forced shutdown.
 func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) error {
-	zap.L().Debug("Entering Backend.Handle",
+	zap.L().Debug("Entering Backend.HandleContext",
 		zap.String("remoteAddr", conn.RemoteAddr().String()),
 		zap.String("sni", sni),
 		zap.Bool("terminateTLS", b.TerminateTLS),
@@ -207,7 +197,7 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 	if b.TerminateTLS {
 		zap.L().Debug("TerminateTLS => will terminate TLS locally and proxy via HTTP")
 		err := b.terminateTLSAndProxyHTTPContext(ctx, conn)
-		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
+		zap.L().Debug("Exiting Backend.HandleContext", zap.Error(err))
 		return err
 	} else {
 		zap.L().Debug("TerminateTLS=false => tunnel raw TCP directly to origin")
@@ -215,7 +205,7 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 		if isDialError(err) && ctx.Err() == nil && b.metrics != nil {
 			b.metrics.tcpErrors.Add(1)
 		}
-		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
+		zap.L().Debug("Exiting Backend.HandleContext", zap.Error(err))
 		return err
 	}
 }
