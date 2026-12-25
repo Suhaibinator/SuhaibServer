@@ -359,7 +359,9 @@ The server clones Go's default HTTP transport for each pool, preserving
 dial and HTTP/2 settings. If your application replaces `http.DefaultTransport`
 with a different implementation of `http.RoundTripper`, it retains control
 of pooling, proxies and timeouts. The two idle connection settings and
-`OriginResponseTimeout` then have no effect.
+`OriginResponseTimeout` then have no effect. It must give up a request when the
+request's context ends. Otherwise, a health check that hangs never ends, and that
+member of an [origin pool](origins.md#health-and-failure) is not checked again.
 
 A `Proxy` function that your application sets on the default transport is kept
 and used for all origins. Do not return an HTTP proxy for plain HTTP origins, or

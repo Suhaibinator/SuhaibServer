@@ -72,7 +72,9 @@ starts a new check in the background, at most one per member. Meanwhile, the
 proxy prefers members with a current result. If there are none, it goes on
 using members that were healthy before. So a request only waits for a check if
 no member is known to be healthy. This is the case after startup or a reload,
-after about ten seconds without requests, and when all members are down.
+after about ten seconds without requests, and when all members are down. The
+request then waits for four seconds at most. If no member has passed a check by
+then, the client gets a 502.
 
 If a connection to a member cannot be opened or its check fails, the member
 stays unavailable for five seconds. It returns once a later check passes.
@@ -103,7 +105,8 @@ TCP pass-through selects a pool member per connection. The dial itself
 checks availability with a two-second timeout per candidate. A failed dial
 skips that candidate for five seconds and immediately tries the next. After
 that, the proxy opens a connection in the background to see whether the
-candidate is back, so that clients do not wait for it again. If every dial
-fails, the proxy closes the client connection. Established tunnels stay on one
-origin until close. TCP pass-through does not inspect HTTP requests, so `Routes`
-and `HealthCheckPath` require TLS termination.
+candidate is back, so that clients do not wait for it again. If all candidates
+are down, a client waits for these checks for up to four seconds. If no origin
+can be reached, the proxy closes the client connection. Established tunnels stay
+on one origin until close. TCP pass-through does not inspect HTTP requests, so
+`Routes` and `HealthCheckPath` require TLS termination.

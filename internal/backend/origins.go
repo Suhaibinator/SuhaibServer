@@ -266,8 +266,12 @@ func (pool *originPool) markFailed(o *origin, down bool) {
 }
 
 // pick returns the first available member, counting from start. A request only
-// waits for a health check if no member is known to be healthy.
+// waits for a health check if no member is known to be healthy. The wait needs a
+// limit, because in a larger pool that is down, some check may always be running.
+// It allows for two checks, as the first does not count if a request fails on the
+// member in the meantime.
 func (pool *originPool) pick(ctx context.Context, start int) (*origin, error) {
+	var limit <-chan time.Time
 	for {
 		pool.mu.Lock()
 		o, wait := pool.pickLocked(start)
@@ -279,9 +283,14 @@ func (pool *originPool) pick(ctx context.Context, start int) (*origin, error) {
 		if !wait {
 			return nil, errNoHealthyOrigins
 		}
+		if limit == nil {
+			limit = time.After(2 * healthTimeout)
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-limit:
+			return nil, errNoHealthyOrigins
 		case <-checked:
 		}
 	}
