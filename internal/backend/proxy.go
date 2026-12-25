@@ -164,11 +164,23 @@ func (p *Proxy) lookup(host []byte) *Backend {
 // for all hosts of a wildcard backend.
 func (b *Backend) servesHost(host []byte) bool {
 	if b.proxy == nil {
-		return true // No other backend to compare with, as in some tests.
+		// Only tests serve requests without NewProxy. There is no other
+		// backend that the request could be for.
+		return true
 	}
 	owner := b.proxy.lookupHost(host)
 	if owner == nil {
 		owner = b.proxy.defaultBck
 	}
 	return owner == b
+}
+
+// servesHostString is servesHost for a string, without the allocation that
+// converting a long one takes. It is not inlined, because serveHTTP needs a
+// small stack frame.
+//
+//go:noinline
+func (b *Backend) servesHostString(host string) bool {
+	var buf [config.MaxHostnameLen + len(".:65535")]byte
+	return b.servesHost(append(buf[:0], host...))
 }
