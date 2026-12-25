@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/backend"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
@@ -80,9 +81,17 @@ func listenHTTP3(addr string, routes routing) (*http3Service, error) {
 	})}
 	srv := &http3.Server{
 		Handler:           handler.Handler,
+		Logger:            backend.HTTP3ErrorLog,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       time.Minute,
 		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
+			// The cause of quic-go's context says how the connection ended. Go's
+			// transport returns this cause when a client leaves during a response,
+			// which then looks like an error of the origin. Drop the cause, so that
+			// it returns context.Canceled as it does for other protocols.
+			quicCtx := ctx
+			ctx, cancel := context.WithCancel(context.WithoutCancel(quicCtx))
+			context.AfterFunc(quicCtx, cancel)
 			snapshot := ctx.Value(quicRoutesKey{}).(*staticRoutes)
 			b := snapshot.LookupSNI(c.ConnectionState().TLS.ServerName)
 			ctx = context.WithValue(ctx, http.ServerContextKey, handler)

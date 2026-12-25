@@ -250,19 +250,72 @@ func (b originBody) Read(p []byte) (int, error) {
 
 // clientBody marks errors from reading the client's upload. A transport returns
 // them in the same way as errors from the origin.
-type clientBody struct{ io.ReadCloser }
+type clientBody struct {
+	io.ReadCloser
+	failure atomic.Pointer[clientBodyError] // the last one, or nil
+	closed  atomic.Bool
+}
 
 type clientBodyError struct{ error }
 
-func (b clientBody) Read(p []byte) (int, error) {
+func (b *clientBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF {
-		err = clientBodyError{err}
+	// A transport also ends a Read by closing the body when the origin fails.
+	if err == nil || err == io.EOF || b.closed.Load() && b.failure.Load() == nil {
+		return n, err
 	}
-	return n, err
+	failure := clientBodyError{err}
+	b.failure.Store(&failure)
+	return n, failure
+}
+
+func (b *clientBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
 }
 
 func (e clientBodyError) Unwrap() error { return e.error }
+
+// markUpload tells a broken upload from a failed origin. An application's request
+// hook can wrap the body, for example to limit its size, and the errors of its
+// reader are not the origin's either. So this must come after the hooks.
+func markUpload(r *http.Request) {
+	if r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody {
+		r.Body = &clientBody{ReadCloser: r.Body}
+	}
+}
+
+// watchUpload is for an origin that responds before the client has sent all.
+// When the client then breaks off its upload, the transport closes the connection
+// to the origin, and reading the response fails, too.
+func watchUpload(r *http.Request, resp *http.Response) {
+	// A protocol upgrade requires the original bidirectional stream.
+	if upload, ok := r.Body.(*clientBody); ok && resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Body = uploadResponse{resp.Body, r, upload}
+	}
+}
+
+type uploadResponse struct {
+	io.ReadCloser
+	r      *http.Request // the client's
+	upload *clientBody
+}
+
+func (b uploadResponse) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == nil || err == io.EOF || err == context.Canceled {
+		return n, err
+	}
+	cause := b.r.Context().Err()
+	if failure := b.upload.failure.Load(); failure != nil {
+		cause = *failure
+	}
+	if cause == nil {
+		return n, err
+	}
+	logClientFailure(b.r, cause)
+	return n, context.Canceled // ReverseProxy does not report this one.
+}
 
 func (pool *originPool) start() int {
 	return int((pool.next.Add(1) - 1) % uint64(len(pool.members)))
@@ -315,15 +368,19 @@ func (pool *originPool) markFailed(o *origin, err error, down bool) {
 // it is back.
 func (o *origin) log(err error) {
 	if err != nil {
-		zap.L().Warn("Origin is unavailable", zap.String("origin", o.target.Host), zap.Error(err))
+		zap.L().Warn("Origin is unavailable", zap.String("origin", o.target.Host), originErrorField(err))
 	} else {
 		zap.L().Info("Origin is available again", zap.String("origin", o.target.Host))
 	}
 }
 
 // pick returns the first available member, counting from start. A request only
-// waits for a health check if no member is known to be healthy.
+// waits for a health check if no member is known to be healthy. The wait needs a
+// limit, because in a larger pool that is down, some check may always be running.
+// It allows for two checks, as the first does not count if a request fails on the
+// member in the meantime.
 func (pool *originPool) pick(ctx context.Context, start int) (*origin, error) {
+	var limit <-chan time.Time
 	for {
 		pool.mu.Lock()
 		o, wait := pool.pickLocked(start)
@@ -335,9 +392,14 @@ func (pool *originPool) pick(ctx context.Context, start int) (*origin, error) {
 		if !wait {
 			return nil, errNoHealthyOrigins
 		}
+		if limit == nil {
+			limit = time.After(2 * healthTimeout)
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-limit:
+			return nil, errNoHealthyOrigins
 		case <-checked:
 		}
 	}
@@ -408,9 +470,17 @@ func (pool *originPool) checkLocked(o *origin) {
 }
 
 // probe returns why the member cannot be used, if so.
-func (o *origin) probe(parent context.Context, transport http.RoundTripper) error {
+func (o *origin) probe(parent context.Context, transport http.RoundTripper) (err error) {
 	ctx, cancel := context.WithTimeout(parent, healthTimeout)
 	defer cancel()
+	// An embedding application's transport can panic. During a request, net/http
+	// recovers from this. Here it would end the process.
+	defer func() {
+		if e := recover(); e != nil {
+			zap.L().Error("Health check panicked", zap.String("origin", o.target.Host), zap.Any("panic", e), zap.Stack("stack"))
+			err = fmt.Errorf("health check panicked: %v", e)
+		}
+	}()
 	if o.healthPath == "" {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", o.target.Host)
 		if err != nil {

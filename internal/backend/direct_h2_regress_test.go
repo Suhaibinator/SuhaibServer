@@ -932,9 +932,47 @@ func TestDirectH2ResponseWriter(t *testing.T) {
 	c.wait(c.get("/warm"))
 	sc := onlyH2Conn(t, b)
 	slow := [2]string{"te", "trailers"} // selects the handler path
+	method := "GET"
 	serve := func(h http.HandlerFunc) *rawH2Resp {
 		sc.handler = h // no stream is running
-		return c.wait(c.send(h2Req("GET", "/", ae, slow), true))
+		return c.wait(c.send(h2Req(method, "/", ae, slow), true))
+	}
+	// A short response goes out in one step, whatever it ends with.
+	for _, test := range []struct {
+		declared, set string // trailers
+		size, frames  int
+	}{
+		{"", "", 0, 1},
+		{"", "", 4, 2},
+		{"", "", 3*h2MinMaxFrameSize + 1, 6},
+		{"X-Late", "", 0, 2},
+		{"X-Late", "", 4, 2},
+		{"X-Late", "t", 0, 2},
+		{"X-Late", "t", 4, 3},
+	} {
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			if test.declared != "" {
+				w.Header().Set("Trailer", test.declared)
+			}
+			n, err := w.Write(make([]byte, test.size))
+			if n != test.size || err != nil {
+				t.Errorf("wrote %d of %d bytes: %v", n, test.size, err)
+			}
+			if test.set != "" {
+				w.Header().Set(test.declared, test.set)
+			}
+		}
+		r := serve(handler)
+		require.Equal(t, 200, r.status)
+		require.Len(t, r.body, test.size)
+		require.Equal(t, test.set, r.trailer.Get("X-Late"))
+		require.Equal(t, test.frames, r.frames, "%+v", test)
+		method = "HEAD"
+		r = serve(handler)
+		method = "GET"
+		require.Equal(t, 200, r.status)
+		require.Empty(t, r.body)
+		require.Equal(t, 1, r.frames, "%+v", test)
 	}
 	r := serve(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "body")
@@ -1143,9 +1181,11 @@ func (c *refillConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-// addTestStreamLocked opens a stream that has no request and no handler.
+// addTestStreamLocked opens a stream that has no request and no handler. It has
+// sent so much already, and has so much to write, that it has to take turns with
+// others.
 func addTestStreamLocked(c *directH2Conn, id uint32) *h2Stream {
-	st := &h2Stream{c: c, id: id}
+	st := &h2Stream{c: c, id: id, sent: h2StartBytes, next: h2MinMaxFrameSize}
 	st.cond.L = &c.mu
 	c.streams[id] = st
 	return st

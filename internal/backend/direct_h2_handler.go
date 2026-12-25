@@ -194,6 +194,12 @@ func (c *directH2Conn) streamContext(st *h2Stream) (context.Context, context.Can
 
 func (c *directH2Conn) serveSlow(st *h2Stream) {
 	st.noPool = true
+	if st.truncated {
+		// There may be no request to build: :path can be what is missing.
+		isHEAD := string(st.pseudoBytes(h2PseudoMethod)) == http.MethodHead
+		c.runHandler(st, &h2ResponseWriter{c: c, st: st, isHEAD: isHEAD}, nil, handleH2HeaderListTooLong)
+		return
+	}
 	ctx, cancel := c.streamContext(st)
 	defer cancel()
 	req := c.buildRequest(st, ctx)
@@ -202,9 +208,7 @@ func (c *directH2Conn) serveSlow(st *h2Stream) {
 		return
 	}
 	handler := c.handler.ServeHTTP
-	if st.truncated {
-		handler = handleH2HeaderListTooLong
-	} else if err := checkValidH2RequestHeaders(req.Header); err != nil {
+	if err := checkValidH2RequestHeaders(req.Header); err != nil {
 		handler = func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
@@ -321,16 +325,16 @@ func (c *directH2Conn) write100Continue(st *h2Stream) {
 	blk := appendHpackStatus(nil, http.StatusContinue)
 	c.mu.Lock()
 	// Like net/http: once the final response has begun, it is too late.
-	if !st.sentFinal {
-		_ = c.appendHeadersLocked(st, blk, false)
+	if !st.sentFinal && c.appendHeadersLocked(st, blk, false) == nil {
+		c.queuedControl++ // Nothing waits until the client has read it.
 	}
 	c.unlockQueued()
 }
 
 // writeHeaderBlock encodes a response or trailer header block the way
 // x/net/http2 does: :status, then fields sorted by key, then the computed
-// content-length and date.
-func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header, keys []string, endStream bool, clen, date string) error {
+// content-length and date. It sends the block and then body.
+func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header, keys []string, body []byte, endStream bool, clen, date string) error {
 	var blk []byte
 	if status != 0 {
 		blk = appendHpackStatus(blk, status)
@@ -361,10 +365,7 @@ func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	st.sentFinal = st.sentFinal || status >= http.StatusOK
-	if err := c.sendHeadersLocked(st, blk, endStream); err != nil {
-		return err
-	}
-	return c.flushLocked()
+	return c.sendResponseLocked(st, blk, body, endStream)
 }
 
 func lowerASCIIHeader(s string) (string, bool) {
@@ -422,7 +423,7 @@ func (w *h2ResponseWriter) WriteHeader(code int) {
 			h.Del("Content-Length")
 			h.Del("Transfer-Encoding")
 		}
-		_ = w.c.writeHeaderBlock(w.st, code, h, nil, w.done && len(w.trailers) == 0, "", "")
+		_ = w.c.writeHeaderBlock(w.st, code, h, nil, nil, w.done && len(w.trailers) == 0, "", "")
 		return
 	}
 	w.wroteHeader = true
@@ -530,6 +531,7 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 	if w.done {
 		w.promoteUndeclaredTrailers()
 	}
+	sent := false // p, with the headers
 	if !w.sentHeader {
 		w.sentHeader = true
 		var clen string
@@ -563,12 +565,17 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 				go w.c.startGracefulShutdown()
 			}
 		}
+		var body []byte
 		endStream := (w.done && len(w.trailers) == 0 && len(p) == 0) || w.isHEAD
-		if err := w.c.writeHeaderBlock(w.st, w.status, w.snapHeader, nil, endStream, clen, date); err != nil {
+		if len(p) > 0 && !w.isHEAD {
+			body, sent = p, true
+			endStream = w.done && !w.hasNonemptyTrailers()
+		}
+		if err := w.c.writeHeaderBlock(w.st, w.status, w.snapHeader, nil, body, endStream, clen, date); err != nil {
 			return 0, err
 		}
 		if endStream {
-			return 0, nil
+			return len(body), nil
 		}
 	}
 	if w.isHEAD {
@@ -579,7 +586,7 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 	}
 	hasNonemptyTrailers := w.done && w.hasNonemptyTrailers()
 	endStream := w.done && !hasNonemptyTrailers
-	if len(p) > 0 || endStream {
+	if !sent && (len(p) > 0 || endStream) {
 		c := w.c
 		c.mu.Lock()
 		err := c.writeDataLocked(w.st, p, endStream)
@@ -593,7 +600,7 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 			slices.Sort(w.trailers)
 			w.trailers = slices.Compact(w.trailers)
 		}
-		return len(p), w.c.writeHeaderBlock(w.st, 0, w.handlerHeader, w.trailers, true, "", "")
+		return len(p), w.c.writeHeaderBlock(w.st, 0, w.handlerHeader, w.trailers, nil, true, "", "")
 	}
 	return len(p), nil
 }
