@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
-	"go.uber.org/zap"
 )
 
 // completionSlots limits the completion hooks that run in the background for
@@ -23,7 +22,7 @@ const completionSlots = 1000
 // learns that, because the reason can name internal addresses.
 func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err error) {
 	if clientCaused(r, err) {
-		zap.L().Debug("Request failed because of the client", zap.String("remoteAddr", r.RemoteAddr), zap.Error(err))
+		logClientFailure(r, err)
 	} else {
 		b.logRequestFailure(err, r.Host, r.URL.RequestURI())
 	}
@@ -58,6 +57,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 	proxy := *b.ReverseProxy
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		result.Status = resp.StatusCode
+		watchUpload(r, resp)
 		// Metrics need only status and elapsed time.
 		if !withHooks {
 			return nil

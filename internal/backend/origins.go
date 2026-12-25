@@ -248,19 +248,63 @@ func (b originBody) Read(p []byte) (int, error) {
 
 // clientBody marks errors from reading the client's upload. A transport returns
 // them in the same way as errors from the origin.
-type clientBody struct{ io.ReadCloser }
+type clientBody struct {
+	io.ReadCloser
+	failure atomic.Pointer[clientBodyError] // the last one, or nil
+	closed  atomic.Bool
+}
 
 type clientBodyError struct{ error }
 
-func (b clientBody) Read(p []byte) (int, error) {
+func (b *clientBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF {
-		err = clientBodyError{err}
+	// A transport also ends a Read by closing the body when the origin fails.
+	if err == nil || err == io.EOF || b.closed.Load() && b.failure.Load() == nil {
+		return n, err
 	}
-	return n, err
+	failure := clientBodyError{err}
+	b.failure.Store(&failure)
+	return n, failure
+}
+
+func (b *clientBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
 }
 
 func (e clientBodyError) Unwrap() error { return e.error }
+
+// watchUpload is for an origin that responds before the client has sent all.
+// When the client then breaks off its upload, the transport closes the connection
+// to the origin, and reading the response fails, too.
+func watchUpload(r *http.Request, resp *http.Response) {
+	// A protocol upgrade requires the original bidirectional stream.
+	if upload, ok := r.Body.(*clientBody); ok && resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Body = uploadResponse{resp.Body, r, upload}
+	}
+}
+
+type uploadResponse struct {
+	io.ReadCloser
+	r      *http.Request // the client's
+	upload *clientBody
+}
+
+func (b uploadResponse) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == nil || err == io.EOF || err == context.Canceled {
+		return n, err
+	}
+	cause := b.r.Context().Err()
+	if failure := b.upload.failure.Load(); failure != nil {
+		cause = *failure
+	}
+	if cause == nil {
+		return n, err
+	}
+	logClientFailure(b.r, cause)
+	return n, context.Canceled // ReverseProxy does not report this one.
+}
 
 func (pool *originPool) start() int {
 	return int((pool.next.Add(1) - 1) % uint64(len(pool.members)))

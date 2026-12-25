@@ -221,6 +221,14 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 			started <- struct{}{}
 			_, _ = io.Copy(io.Discard, r.Body)
 			ended <- struct{}{}
+		case "/both": // Responds during the upload, as with gRPC.
+			rc := http.NewResponseController(w)
+			_ = rc.EnableFullDuplex()
+			_, _ = io.WriteString(w, "part")
+			_ = rc.Flush()
+			started <- struct{}{}
+			_, _ = io.Copy(io.Discard, r.Body)
+			ended <- struct{}{}
 		case "/busy":
 			started <- struct{}{}
 			for r.Context().Err() == nil {
@@ -263,9 +271,198 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 			<-ended
 		}
 
+		for _, cancels := range []bool{true, false} {
+			body, upload := io.Pipe()
+			ctx, cancel := context.WithCancel(t.Context())
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://one.test/both", body)
+			require.NoError(t, err)
+			go io.WriteString(upload, "part")
+			responses := make(chan *http.Response, 1)
+			go func() {
+				resp, _ := client.RoundTrip(req)
+				responses <- resp
+			}()
+			<-started
+			var resp *http.Response
+			tr, tcp := client.(*http.Transport)
+			// Go's HTTP/1.1 server holds the response back until it has more of the upload.
+			if !tcp || tr.Protocols.HTTP2() {
+				resp = <-responses
+				require.NotNil(t, resp)
+			}
+			if !cancels {
+				upload.CloseWithError(errors.New("the client gives up"))
+			} else if cancel(); tcp && resp != nil {
+				resp.Body.Close() // Go's HTTP/2 client only stops the upload now.
+			}
+			<-ended
+			upload.Close()
+			if resp == nil {
+				resp = <-responses
+			}
+			if resp != nil {
+				resp.Body.Close()
+			}
+			cancel()
+		}
+
 		// By the time of another response, the proxy has dealt with these.
 		_, _, err := get(t, client, http.MethodGet, "/", nil)
 		require.NoError(t, err)
+		require.Empty(t, logs.All())
+	})
+}
+
+// A transport closes the connection to the origin when an upload breaks off, and
+// the upload when the origin fails. After either, reading the response fails.
+func TestFailureOfTwoWayStream(t *testing.T) {
+	cut := errors.New("use of closed network connection")
+	for name, tc := range map[string]struct {
+		fail     func(fromClient *io.PipeWriter, cancel func(), toOrigin io.Closer)
+		isOrigin bool
+	}{
+		"upload breaks off": {func(fromClient *io.PipeWriter, _ func(), _ io.Closer) { fromClient.CloseWithError(io.ErrUnexpectedEOF) }, false},
+		"client cancels": {func(_ *io.PipeWriter, cancel func(), toOrigin io.Closer) {
+			cancel()
+			toOrigin.Close()
+		}, false},
+		"origin fails": {func(_ *io.PipeWriter, _ func(), toOrigin io.Closer) { toOrigin.Close() }, true},
+	} {
+		for path, cfg := range map[string]config.BackendConfig{
+			"standard": {OriginServer: "localhost", OriginPort: "9000"},
+			"pool":     {TerminateTLS: true, Origins: []config.OriginConfig{{OriginServer: "localhost", OriginPort: "9000"}}},
+		} {
+			for _, withHook := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/hook=%v", name, path, withHook), func(t *testing.T) {
+					var completed []error
+					b := localHTTPBackend(t, cfg)
+					if withHook {
+						b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Name: "observer", Kind: hooks.OnRequestCompleted,
+							Handler: hooks.CompletionHook(func(_ context.Context, result hooks.ResponseCtx) error {
+								completed = append(completed, result.Err)
+								return nil
+							})}}}
+					}
+					ctx, cancel := context.WithCancel(context.WithValue(t.Context(), http.ServerContextKey, &http.Server{}))
+					defer cancel()
+					body, upload := io.Pipe()
+					b.SetOriginTransport(forwardTransport(func(r *http.Request) (*http.Response, error) {
+						responding := false
+						return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(readerFunc(func(p []byte) (int, error) {
+							if !responding {
+								responding = true
+								return copy(p, "part"), nil
+							}
+							tc.fail(upload, cancel, r.Body)
+							_, err := r.Body.Read(p)
+							require.Error(t, err)
+							return 0, cut
+						}))}, nil
+					}))
+					if b.origins != nil {
+						t.Cleanup(b.StopHealthChecks)
+						warmOrigins(b.origins.fallback)
+					}
+					logs := captureLogs(t, zap.WarnLevel)
+					w := httptest.NewRecorder()
+					require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+						b.serveHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "https://one.test/", body))
+					})
+					require.Equal(t, "part", w.Body.String())
+					finishHooks(t, b)
+					if tc.isOrigin {
+						require.Len(t, logs.All(), 1)
+						require.Equal(t, responseCut, logs.All()[0].Message)
+						require.Contains(t, logs.All()[0].ContextMap()["error"], cut.Error())
+					} else {
+						require.Empty(t, logs.All())
+					}
+					if withHook {
+						require.Len(t, completed, 1)
+						want := context.Canceled
+						if tc.isOrigin {
+							want = cut
+						}
+						require.ErrorIs(t, completed[0], want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// lateCloseConn waits before it closes.
+type lateCloseConn struct {
+	net.Conn
+	wait func()
+}
+
+func (c lateCloseConn) Close() error {
+	c.wait()
+	return c.Conn.Close()
+}
+
+// On the direct path, a dial ends when the client closes its connection or when
+// the server stops, possibly before the request is marked as canceled.
+func TestDialEndedByProxyIsNotAnOriginFailure(t *testing.T) {
+	if !supportsIdleCheck {
+		t.Skip("direct forwarding unavailable")
+	}
+	b := localHTTPBackend(t, config.BackendConfig{Hostname: "one.test", OriginServer: "127.0.0.1", OriginPort: "9", DirectHTTPMaxIdle: 8})
+	dialing := make(chan struct{}, 1)
+	b.SetOriginTransport(&http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dialing <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}})
+	t.Run("h1", func(t *testing.T) {
+		logs := captureLogs(t, zap.WarnLevel)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		client, server := net.Pipe()
+		client.Close()
+		h := &directH1Conn{b: b, tlsConn: tls.Server(server, b.InboundTLSConfig)}
+		require.False(t, h.exchangeAndWrite(ctx, b.direct, http.MethodGet, false, nil))
+		<-dialing
+		require.Empty(t, logs.All())
+	})
+	t.Run("h2", func(t *testing.T) {
+		logs := captureLogs(t, zap.WarnLevel)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+		ended := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				ended <- err
+				return
+			}
+			// It marks its streams after it has closed the connection.
+			ended <- b.HandleContext(ctx, lateCloseConn{conn, func() {
+				for _, c := range h2Conns(b) {
+					busy := func() bool {
+						c.mu.Lock()
+						defer c.mu.Unlock()
+						return c.handlers > 0
+					}
+					for deadline := time.Now().Add(5 * time.Second); busy() && time.Now().Before(deadline); {
+						time.Sleep(time.Millisecond)
+					}
+				}
+			}}, "one.test")
+		}()
+		pem, err := os.ReadFile(b.TLSCertFile)
+		require.NoError(t, err)
+		roots := x509.NewCertPool()
+		require.True(t, roots.AppendCertsFromPEM(pem))
+		client := newRawH2Client(t, ln.Addr().String(), roots)
+		client.get("/")
+		<-dialing
+		cancel()
+		require.NoError(t, <-ended)
 		require.Empty(t, logs.All())
 	})
 }

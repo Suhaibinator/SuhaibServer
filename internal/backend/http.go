@@ -52,7 +52,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.ContentLength != 0 {
-		r.Body = clientBody{r.Body} // tells a broken upload from a failed origin
+		r.Body = &clientBody{ReadCloser: r.Body} // tells a broken upload from a failed origin
 	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
@@ -63,7 +63,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b.setForwardingHeaders(r, remoteIP)
-		b.ReverseProxy.ServeHTTP(w, r)
+		b.forward(w, r)
 		return
 	}
 	b.serveHTTPFull(w, r)
@@ -144,10 +144,24 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !observe {
-		b.ReverseProxy.ServeHTTP(w, r)
+		b.forward(w, r)
 		return
 	}
 	b.serveProxy(w, r, reqCtx, start)
+}
+
+// forward passes on a request that nothing observes.
+func (b *Backend) forward(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength == 0 {
+		b.ReverseProxy.ServeHTTP(w, r)
+		return
+	}
+	proxy := *b.ReverseProxy
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		watchUpload(r, resp)
+		return nil
+	}
+	proxy.ServeHTTP(w, r)
 }
 
 // buildReverseProxy constructs an httputil.ReverseProxy for the origin server.

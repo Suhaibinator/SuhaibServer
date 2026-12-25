@@ -6,6 +6,7 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +80,10 @@ func (b *Backend) logCutResponse(err error, host, target string) {
 		err = io.ErrUnexpectedEOF
 	}
 	b.logOriginFailure(cutResponse, err, requestFields(host, target)...)
+}
+
+func logClientFailure(r *http.Request, err error) {
+	zap.L().Debug("Request failed because of the client", zap.String("remoteAddr", r.RemoteAddr), zap.Error(err))
 }
 
 func requestFields(host, target string) []zap.Field {

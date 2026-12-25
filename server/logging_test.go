@@ -103,11 +103,15 @@ func TestClosedConnectionIsNotAnOriginFailure(t *testing.T) {
 	arrived, ended := make(chan struct{}), make(chan struct{})
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/silent" {
+			rc := http.NewResponseController(w)
+			_ = rc.EnableFullDuplex()
 			_, _ = io.WriteString(w, "part")
-			_ = http.NewResponseController(w).Flush()
+			_ = rc.Flush()
 		}
 		arrived <- struct{}{}
-		<-r.Context().Done()
+		if _, err := io.Copy(io.Discard, r.Body); err == nil {
+			<-r.Context().Done()
+		}
 		ended <- struct{}{}
 	}))
 	defer origin.Close()
@@ -124,11 +128,17 @@ func TestClosedConnectionIsNotAnOriginFailure(t *testing.T) {
 		)
 		for _, name := range []string{"standard.test", "direct.test", "pool.test"} {
 			for _, proto := range []string{"h1", "h2", "h3"} {
-				for _, path := range []string{"/silent", "/part"} {
+				for _, path := range []string{"/silent", "/part", "/upload"} {
 					client := p.transport(t, name, proto)
 					leave := closeConnections(client)
 					req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+p.secure+path, nil)
 					require.NoError(t, err)
+					if path == "/upload" { // The response starts before it has ended.
+						body, upload := io.Pipe()
+						defer upload.Close()
+						go io.WriteString(upload, "part")
+						req.Method, req.Body, req.ContentLength = http.MethodPost, body, -1
+					}
 					req.Host = name
 					responded := make(chan struct{})
 					go func() {
@@ -136,7 +146,8 @@ func TestClosedConnectionIsNotAnOriginFailure(t *testing.T) {
 						_, _ = client.RoundTrip(req)
 					}()
 					<-arrived
-					if path == "/part" {
+					// Over HTTP/1.1, Go's server holds the response back during the upload.
+					if path == "/part" || path == "/upload" && proto != "h1" {
 						<-responded
 					}
 					leave()

@@ -870,7 +870,8 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 	}
 
 	if lastErr != nil {
-		if h.canceled.Load() {
+		// A forced shutdown can end the dial before it calls forceClose.
+		if h.canceled.Load() || ctx.Err() != nil {
 			return false
 		}
 		return h.writeOriginError(lastErr, isHEAD, altSvcLine)

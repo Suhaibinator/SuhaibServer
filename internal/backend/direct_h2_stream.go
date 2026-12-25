@@ -556,7 +556,9 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		break
 	}
 	if lastErr != nil {
-		if !st.canceled.Load() {
+		// When the connection ends, so does the dial, maybe before the stream
+		// is marked as canceled.
+		if !st.canceled.Load() && c.ctx.Err() == nil {
 			c.writeOriginError(st, lastErr, isHEAD)
 		}
 		return
