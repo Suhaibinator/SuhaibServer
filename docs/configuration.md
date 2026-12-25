@@ -160,7 +160,10 @@ connections.
   in it. Read it from the end. The last address is the connection to
   SuhaibServer, and the trusted proxy added the one before.
 - Do not list a load balancer that passes TLS through. It cannot change
-  headers, so every client behind it would be trusted.
+  headers, so every client behind it would be trusted. The same goes for
+  gateways that replace the client's address with their own (source NAT), as
+  Docker's userland proxy and Kubernetes services with
+  `externalTrafficPolicy: Cluster` can do.
 - `0.0.0.0/0` and `::/0` trust everyone. Use them only if nothing but your proxy
   can connect.
 
