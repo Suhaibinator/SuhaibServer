@@ -57,6 +57,9 @@ type h2Stream struct {
 
 	// Guarded by c.mu.
 	sendDelta    int64 // send window less the connection's peerInitWindow
+	maxDelta     int64 // highest sendDelta so far
+	sent         int64 // bytes of the response queued or written so far
+	next         int   // size of the piece that it writes, or wrote last
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
@@ -558,7 +561,9 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		break
 	}
 	if lastErr != nil {
-		if !st.canceled.Load() {
+		// When the connection ends, so does the dial, maybe before the stream
+		// is marked as canceled.
+		if !st.canceled.Load() && c.ctx.Err() == nil {
 			c.writeOriginError(st, lastErr, isHEAD)
 		}
 		return
@@ -607,13 +612,11 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	if rem <= int64(oc.br.Buffered()) && rem <= h2DataChunk {
 		body, _ := oc.br.Peek(int(rem))
 		c.mu.Lock()
-		if !st.reset && c.hasRoomLocked() && st.sendWindow() >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
+		if !st.reset && c.hasRoomLocked(st) && st.sendWindow() >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
 			if c.appendHeadersLocked(st, blk, false) == nil {
 				st.sendDelta -= rem
 				c.connSendWindow -= rem
-				c.wbuf = appendH2FrameHeader(c.wbuf, int(rem), h2FrameData, h2FlagEndStream, st.id)
-				c.wbuf = append(c.wbuf, body...)
-				c.localEndLocked(st)
+				c.appendDataLocked(st, body, true)
 				_, _ = oc.br.Discard(int(rem))
 				st.releaseOrigin(oc, dt)
 				_ = c.flushSmallLocked()
@@ -631,9 +634,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		_, _ = oc.br.Discard(int(rem))
 		st.releaseOrigin(oc, dt)
 		c.mu.Lock()
-		if c.sendHeadersLocked(st, blk, false) == nil {
-			_ = c.writeDataLocked(st, st.out, true)
-		}
+		_ = c.sendResponseLocked(st, blk, st.out, true)
 		c.mu.Unlock()
 		return
 	}
@@ -769,18 +770,12 @@ func (c *directH2Conn) writeOriginError(st *h2Stream, err error, isHEAD bool) {
 	d := cachedDateHeader()
 	blk = appendHpackField(blk, h2NameDate, d[6:len(d)-2])
 	st.block = blk
-
+	body := st.out[:0]
+	if !isHEAD {
+		body = append(append(body, msg...), '\n')
+		st.out = body
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.sendHeadersLocked(st, blk, isHEAD) != nil {
-		return
-	}
-	if isHEAD {
-		_ = c.flushLocked()
-		return
-	}
-	body := append(st.out[:0], msg...)
-	body = append(body, '\n')
-	st.out = body
-	_ = c.writeDataLocked(st, body, true)
+	_ = c.sendResponseLocked(st, blk, body, true)
 }

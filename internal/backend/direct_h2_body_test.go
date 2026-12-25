@@ -207,12 +207,18 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 	require.NoError(t, sc.sendBodyLocked(st, buf, false))
 	require.EqualValues(t, 1, wc.writes.Load()-before)
 	require.EqualValues(t, 1<<20-h2LargeFrames*h2DataChunk, st.sendDelta)
+	require.GreaterOrEqual(t, st.sent, int64(h2LargeFrames*h2DataChunk))
 
 	before = wc.writes.Load()
 	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
 	require.NoError(t, sc.flushLocked())
 	require.EqualValues(t, 1, wc.writes.Load()-before)
 }
+
+// h2MaxUnread limits the pending output of the tests below. The stream that uses
+// up the normal room, or one kind of extra room, may exceed it by a frame and, at
+// the start of a response, its header block.
+const h2MaxUnread = h2MaxPendingWrite + 2*h2MaxPendingExtra + 3*h2MinMaxFrameSize + 4096
 
 // While the client does not read, streams wait instead of queuing output, and a
 // reset takes effect. Everything resumes once the client reads again.
@@ -264,14 +270,17 @@ func TestDirectH2UnreadBodiesAreBounded(t *testing.T) {
 			})
 			sc.mu.Lock()
 			pending, waiting, connected := len(sc.wbuf), len(sc.roomWait), 0
-			canceled := sc.roomWait[waiting-1].id
+			var canceled uint32
+			if waiting > 0 {
+				canceled = sc.roomWait[waiting-1].id
+			}
 			for _, st := range sc.streams {
 				if st.activeOrigin.Load() != nil {
 					connected++
 				}
 			}
 			sc.mu.Unlock()
-			require.LessOrEqual(t, pending, h2MaxPendingWrite+h2MinMaxFrameSize+4096)
+			require.LessOrEqual(t, pending, h2MaxUnread)
 			require.Greater(t, waiting, streams/3)
 			if test.name == "small" {
 				require.Zero(t, connected, "a response that has arrived must not hold an origin connection")

@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"go.uber.org/zap"
@@ -44,6 +46,10 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 	defaultMTLS := bcfg.MTLSPolicy.Default
 	paths := slices.Clone(bcfg.MTLSPolicy.Paths)
 	queries := slices.Clone(bcfg.MTLSPolicy.Queries)
+	looseQueries := make([]string, len(queries))
+	for i, key := range queries {
+		looseQueries[i] = strings.ReplaceAll(looseQueryKey(key), ".", "_")
+	}
 
 	zap.L().Debug("mTLS enabled with policy",
 		zap.Bool("defaultMTLS", defaultMTLS),
@@ -58,7 +64,7 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 		}
 		// If no path matched, check query params
 		if sure && !matchesException && len(queries) != 0 && u.RawQuery != "" {
-			matchesException, sure = matchQuery(u.RawQuery, queries)
+			matchesException, sure = matchQuery(u.RawQuery, queries, looseQueries)
 		}
 
 		// Fail closed. The origin gets the request as the client wrote it, so
@@ -82,6 +88,11 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 // It is not sure if an origin could take the path for another one, or if the
 // path matches for origins that ignore case or parameters.
 func matchPath(u *url.URL, prefixes []string) (match, sure bool) {
+	ambiguous := func(p string) bool { return !config.CanonicalPath(p) || hasEscape(p) }
+	// Checked before the other readings are built, which take time and memory.
+	if ambiguous(u.Path) {
+		return false, false
+	}
 	readings := []string{u.Path}
 	if strings.Contains(u.Path, ";") {
 		// Java servers ignore "/;v=1" parameters, before or after decoding.
@@ -89,12 +100,12 @@ func matchPath(u *url.URL, prefixes []string) (match, sure bool) {
 		if err != nil {
 			return false, false
 		}
-		readings = append(readings, withoutPathParams(u.Path), decoded)
-	}
-	for _, p := range readings {
-		if !config.CanonicalPath(p) || hasEscape(p) {
+		stripped := withoutPathParams(u.Path)
+		decoded = withoutPathParams(decoded)
+		if ambiguous(stripped) || ambiguous(decoded) {
 			return false, false
 		}
+		readings = append(readings, stripped, decoded)
 	}
 	// Entries contain no ";", so one that matches here matches every reading.
 	for _, prefix := range prefixes {
@@ -105,13 +116,30 @@ func matchPath(u *url.URL, prefixes []string) (match, sure bool) {
 	// Many frameworks ignore case.
 	for _, p := range readings {
 		for _, prefix := range prefixes {
-			if len(p) >= len(prefix) && strings.EqualFold(p[:len(prefix)], prefix) {
+			if hasPrefixFold(p, prefix) {
 				return false, false
 			}
 		}
 	}
 	return false, true
 }
+
+// hasPrefixFold is strings.HasPrefix without regard to case.
+func hasPrefixFold(s, prefix string) bool {
+	for _, want := range prefix {
+		got, size := utf8.DecodeRuneInString(s)
+		if size == 0 || foldRune(got) != foldRune(want) {
+			return false
+		}
+		s = s[size:]
+	}
+	return true
+}
+
+// foldRune returns the same letter for all that some origin could convert into
+// each other. The Kelvin sign is a "k" in lower case, a dotless i an "I" in
+// upper case.
+func foldRune(r rune) rune { return unicode.ToLower(unicode.ToUpper(r)) }
 
 // hasEscape reports whether s, which has been decoded, still contains a
 // percent-encoded byte that another proxy or the origin may decode as well.
@@ -126,17 +154,27 @@ func hasEscape(s string) bool {
 
 // withoutPathParams removes everything from ";" to the end of each segment.
 func withoutPathParams(p string) string {
-	segments := strings.Split(p, "/")
-	for i, segment := range segments {
-		segments[i], _, _ = strings.Cut(segment, ";")
+	var b strings.Builder
+	b.Grow(len(p))
+	for {
+		before, params, _ := strings.Cut(p, ";")
+		b.WriteString(before)
+		end := strings.IndexByte(params, '/')
+		if end < 0 {
+			return b.String()
+		}
+		p = params[end:]
 	}
-	return strings.Join(segments, "/")
 }
 
 // matchQuery reports whether the query has one of the keys. It is not sure if
-// the query is invalid, which many origins tolerate, or if a key differs from
-// one of them only in ways that some origins ignore.
-func matchQuery(rawQuery string, keys []string) (match, sure bool) {
+// the query is invalid, which many origins tolerate, or if a key is one of them
+// for some origins. looseKeys are the keys as sameQueryKey expects them.
+func matchQuery(rawQuery string, keys, looseKeys []string) (match, sure bool) {
+	// Go accepts "#" in a query, but many origins end the query there.
+	if strings.Contains(rawQuery, "#") {
+		return false, false
+	}
 	query, err := url.ParseQuery(rawQuery)
 	if err != nil {
 		return false, false
@@ -150,8 +188,10 @@ func matchQuery(rawQuery string, keys []string) (match, sure bool) {
 		if hasEscape(name) {
 			return false, false
 		}
-		for _, key := range keys {
-			if sameQueryKey(name, key) {
+		loose := looseQueryKey(name)
+		for _, key := range looseKeys {
+			// Leading punctuation is dropped by some origins and kept by others.
+			if sameQueryKey(loose, key) || sameQueryKey(strings.TrimPrefix(loose, "."), key) {
 				return false, false
 			}
 		}
@@ -159,17 +199,38 @@ func matchQuery(rawQuery string, keys []string) (match, sure bool) {
 	return false, true
 }
 
-// sameQueryKey reports whether some origin could read name as key. ASP.NET
-// ignores case. PHP drops leading spaces, turns spaces and dots into "_" and
-// ends the name at a NUL. PHP, Rack and Node's qs read "token[]" as token, and
-// some of them "[token]" as well.
+// sameQueryKey reports whether some origin could read a query key as one of the
+// policy, or as something in it, like "token[x]". Both are results of
+// looseQueryKey, but key has "_" in place of ".", because PHP does not tell
+// them apart.
 func sameQueryKey(name, key string) bool {
-	rest, ok := strings.CutPrefix(looseQueryKey(name), looseQueryKey(key))
-	return ok && (rest == "" || strings.IndexByte("[]\x00", rest[0]) >= 0)
+	return len(name) >= len(key) && strings.ReplaceAll(name[:len(key)], ".", "_") == key &&
+		(len(name) == len(key) || name[len(key)] == '.')
 }
 
-var queryKeySeparators = strings.NewReplacer(" ", "_", ".", "_")
-
+// looseQueryKey removes the differences between spellings of a key that origins
+// ignore. ASP.NET ignores case. PHP drops leading spaces, turns spaces, dots
+// and an unclosed "[" into "_" and ends the name at a NUL. PHP, Rack and Node's
+// qs read "token[x]" as part of token. Some origins read "[token]" or "?token"
+// as token. So a run of such characters becomes a ".", one of only "_" becomes
+// a "_", and neither counts at the end.
 func looseQueryKey(key string) string {
-	return strings.ToLower(queryKeySeparators.Replace(strings.TrimLeft(key, " []")))
+	var b strings.Builder
+	b.Grow(len(key))
+	var separator byte
+	for _, r := range key {
+		switch {
+		case r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r):
+			if separator != 0 {
+				b.WriteByte(separator)
+				separator = 0
+			}
+			b.WriteRune(foldRune(r))
+		case r != '_':
+			separator = '.'
+		case separator == 0:
+			separator = '_'
+		}
+	}
+	return b.String()
 }

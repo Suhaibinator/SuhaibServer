@@ -91,7 +91,7 @@ func clientsOf(t *testing.T, tcp, udp string, roots *x509.CertPool) map[string]h
 
 // eachForwardingPath runs the test over every protocol with a backend that
 // forwards on the standard path, on the direct one, or to a pool.
-func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *testing.T, b *Backend, client http.RoundTripper)) {
+func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *testing.T, b *Backend, client http.RoundTripper), requestHooks ...hooks.ResolvedHook) {
 	for name, cfg := range map[string]config.BackendConfig{
 		"standard": {OriginServer: origin.OriginServer, OriginPort: origin.OriginPort},
 		"direct":   {OriginServer: origin.OriginServer, OriginPort: origin.OriginPort, DirectHTTPMaxIdle: 8},
@@ -108,6 +108,7 @@ func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *t
 		t.Cleanup(tr.CloseIdleConnections)
 		t.Cleanup(b.CloseDirectConnections)
 		require.Equal(t, name == "direct", b.canServeDirectH1())
+		b.hookPlan.Request = requestHooks
 		if b.origins != nil {
 			t.Cleanup(b.StopHealthChecks)
 			warmOrigins(b.origins.fallback)
@@ -137,6 +138,18 @@ func get(t *testing.T, client http.RoundTripper, method, target string, body io.
 	got, err := io.ReadAll(resp.Body)
 	return resp, string(got), err
 }
+
+// replaceBody returns a request hook that puts its own reader around the body, as
+// an application does to count, limit or decompress uploads.
+func replaceBody(replace func(io.ReadCloser) io.ReadCloser) hooks.ResolvedHook {
+	return hooks.ResolvedHook{Registration: hooks.Registration{Name: "body", Kind: hooks.OnRequestReceived,
+		Handler: hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
+			rc.Req.Body = replace(rc.Req.Body)
+			return nil
+		})}}
+}
+
+func wrapBody(body io.ReadCloser) io.ReadCloser { return struct{ io.ReadCloser }{body} }
 
 // The reason for a failure can name internal addresses. It is for the operator.
 func TestOriginFailureIsLoggedNotShown(t *testing.T) {
@@ -173,6 +186,9 @@ func TestOriginFailureIsLoggedNotShown(t *testing.T) {
 				require.Contains(t, fmt.Sprint(fields), addr, "%s: the origin", tc.path)
 			}
 			require.NotEmpty(t, fields["error"], tc.path)
+			if tc.want == responseCut {
+				require.Contains(t, fields["error"], io.ErrUnexpectedEOF.Error(), tc.path)
+			}
 			if tc.want == requestFailed {
 				require.Equal(t, "one.test", fields["host"], tc.path)
 				require.Equal(t, tc.path+"?token=***&=***", fields["url"])
@@ -221,6 +237,14 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 			started <- struct{}{}
 			_, _ = io.Copy(io.Discard, r.Body)
 			ended <- struct{}{}
+		case "/both": // Responds during the upload, as with gRPC.
+			rc := http.NewResponseController(w)
+			_ = rc.EnableFullDuplex()
+			_, _ = io.WriteString(w, "part")
+			_ = rc.Flush()
+			started <- struct{}{}
+			_, _ = io.Copy(io.Discard, r.Body)
+			ended <- struct{}{}
 		case "/busy":
 			started <- struct{}{}
 			for r.Context().Err() == nil {
@@ -238,7 +262,7 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 			ended <- struct{}{}
 		}
 	})
-	eachForwardingPath(t, origin, func(t *testing.T, b *Backend, client http.RoundTripper) {
+	test := func(t *testing.T, b *Backend, client http.RoundTripper) {
 		logs := captureLogs(t, zap.WarnLevel)
 		giveUp := readerFunc(func([]byte) (int, error) {
 			<-started
@@ -263,9 +287,237 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 			<-ended
 		}
 
+		for _, cancels := range []bool{true, false} {
+			body, upload := io.Pipe()
+			ctx, cancel := context.WithCancel(t.Context())
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://one.test/both", body)
+			require.NoError(t, err)
+			go io.WriteString(upload, "part")
+			responses := make(chan *http.Response, 1)
+			go func() {
+				resp, _ := client.RoundTrip(req)
+				responses <- resp
+			}()
+			<-started
+			var resp *http.Response
+			tr, tcp := client.(*http.Transport)
+			// Go's HTTP/1.1 server holds the response back until it has more of the upload.
+			if !tcp || tr.Protocols.HTTP2() {
+				resp = <-responses
+				require.NotNil(t, resp)
+			}
+			if !cancels {
+				upload.CloseWithError(errors.New("the client gives up"))
+			} else if cancel(); tcp && resp != nil {
+				resp.Body.Close() // Go's HTTP/2 client only stops the upload now.
+			}
+			<-ended
+			upload.Close()
+			if resp == nil {
+				resp = <-responses
+			}
+			if resp != nil {
+				resp.Body.Close()
+			}
+			cancel()
+		}
+
 		// By the time of another response, the proxy has dealt with these.
 		_, _, err := get(t, client, http.MethodGet, "/", nil)
 		require.NoError(t, err)
+		require.Empty(t, logs.All())
+	}
+	eachForwardingPath(t, origin, test)
+	t.Run("body replaced", func(t *testing.T) { eachForwardingPath(t, origin, test, replaceBody(wrapBody)) })
+}
+
+// An application can limit uploads in a request hook, as there is no setting for
+// that. Clients that send more say nothing about the origin.
+func TestUploadLimitIsNotAnOriginFailure(t *testing.T) {
+	limit := replaceBody(func(body io.ReadCloser) io.ReadCloser { return http.MaxBytesReader(nil, body, 1000) })
+	origin := localOrigin(t, func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) })
+	eachForwardingPath(t, origin, func(t *testing.T, b *Backend, client http.RoundTripper) {
+		logs := captureLogs(t, zap.WarnLevel)
+		for size, want := range map[int]int{1000: http.StatusOK, 1001: http.StatusBadGateway} {
+			resp, _, err := get(t, client, http.MethodPost, "/", strings.NewReader(strings.Repeat("x", size)))
+			require.NoError(t, err)
+			require.Equal(t, want, resp.StatusCode, size)
+		}
+		require.Empty(t, logs.All())
+		if b.origins != nil {
+			pool := b.origins.fallback
+			pool.mu.Lock()
+			defer pool.mu.Unlock()
+			require.True(t, pool.members[0].healthy)
+		}
+	}, limit)
+
+	b := forwardingBackend(t, func(r *http.Request) (*http.Response, error) {
+		_, err := io.Copy(io.Discard, r.Body)
+		return nil, err
+	})
+	b.metrics = &Metrics{}
+	b.hookPlan.Request = []hooks.ResolvedHook{limit}
+	w := httptest.NewRecorder()
+	b.serveHTTP(w, httptest.NewRequest(http.MethodPost, "https://one.test/", strings.NewReader(strings.Repeat("x", 1001))))
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.Zero(t, b.metrics.httpErrors.Load())
+}
+
+// A transport closes the connection to the origin when an upload breaks off, and
+// the upload when the origin fails. After either, reading the response fails.
+func TestFailureOfTwoWayStream(t *testing.T) {
+	cut := errors.New("use of closed network connection")
+	for name, tc := range map[string]struct {
+		fail     func(fromClient *io.PipeWriter, cancel func(), toOrigin io.Closer)
+		isOrigin bool
+	}{
+		"upload breaks off": {func(fromClient *io.PipeWriter, _ func(), _ io.Closer) { fromClient.CloseWithError(io.ErrUnexpectedEOF) }, false},
+		"client cancels": {func(_ *io.PipeWriter, cancel func(), toOrigin io.Closer) {
+			cancel()
+			toOrigin.Close()
+		}, false},
+		"origin fails": {func(_ *io.PipeWriter, _ func(), toOrigin io.Closer) { toOrigin.Close() }, true},
+	} {
+		for path, cfg := range map[string]config.BackendConfig{
+			"standard": {OriginServer: "localhost", OriginPort: "9000"},
+			"pool":     {TerminateTLS: true, Origins: []config.OriginConfig{{OriginServer: "localhost", OriginPort: "9000"}}},
+		} {
+			for i := range 4 {
+				withHook, replaced := i&1 != 0, i&2 != 0
+				t.Run(fmt.Sprintf("%s/%s/hook=%v/replaced=%v", name, path, withHook, replaced), func(t *testing.T) {
+					var completed []error
+					b := localHTTPBackend(t, cfg)
+					if replaced {
+						b.hookPlan.Request = []hooks.ResolvedHook{replaceBody(wrapBody)}
+					}
+					if withHook {
+						b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Name: "observer", Kind: hooks.OnRequestCompleted,
+							Handler: hooks.CompletionHook(func(_ context.Context, result hooks.ResponseCtx) error {
+								completed = append(completed, result.Err)
+								return nil
+							})}}}
+					}
+					ctx, cancel := context.WithCancel(context.WithValue(t.Context(), http.ServerContextKey, &http.Server{}))
+					defer cancel()
+					body, upload := io.Pipe()
+					b.SetOriginTransport(forwardTransport(func(r *http.Request) (*http.Response, error) {
+						responding := false
+						return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(readerFunc(func(p []byte) (int, error) {
+							if !responding {
+								responding = true
+								return copy(p, "part"), nil
+							}
+							tc.fail(upload, cancel, r.Body)
+							_, err := r.Body.Read(p)
+							require.Error(t, err)
+							return 0, cut
+						}))}, nil
+					}))
+					if b.origins != nil {
+						t.Cleanup(b.StopHealthChecks)
+						warmOrigins(b.origins.fallback)
+					}
+					logs := captureLogs(t, zap.WarnLevel)
+					w := httptest.NewRecorder()
+					require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+						b.serveHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "https://one.test/", body))
+					})
+					require.Equal(t, "part", w.Body.String())
+					finishHooks(t, b)
+					if tc.isOrigin {
+						require.Len(t, logs.All(), 1)
+						require.Equal(t, responseCut, logs.All()[0].Message)
+						require.Contains(t, logs.All()[0].ContextMap()["error"], cut.Error())
+					} else {
+						require.Empty(t, logs.All())
+					}
+					if withHook {
+						require.Len(t, completed, 1)
+						want := context.Canceled
+						if tc.isOrigin {
+							want = cut
+						}
+						require.ErrorIs(t, completed[0], want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// lateCloseConn waits before it closes.
+type lateCloseConn struct {
+	net.Conn
+	wait func()
+}
+
+func (c lateCloseConn) Close() error {
+	c.wait()
+	return c.Conn.Close()
+}
+
+// On the direct path, a dial ends when the client closes its connection or when
+// the server stops, possibly before the request is marked as canceled.
+func TestDialEndedByProxyIsNotAnOriginFailure(t *testing.T) {
+	if !supportsIdleCheck {
+		t.Skip("direct forwarding unavailable")
+	}
+	b := localHTTPBackend(t, config.BackendConfig{Hostname: "one.test", OriginServer: "127.0.0.1", OriginPort: "9", DirectHTTPMaxIdle: 8})
+	dialing := make(chan struct{}, 1)
+	b.SetOriginTransport(&http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dialing <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}})
+	t.Run("h1", func(t *testing.T) {
+		logs := captureLogs(t, zap.WarnLevel)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		client, server := net.Pipe()
+		client.Close()
+		h := &directH1Conn{b: b, tlsConn: tls.Server(server, b.InboundTLSConfig)}
+		require.False(t, h.exchangeAndWrite(ctx, b.direct, http.MethodGet, false, nil))
+		<-dialing
+		require.Empty(t, logs.All())
+	})
+	t.Run("h2", func(t *testing.T) {
+		logs := captureLogs(t, zap.WarnLevel)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+		ended := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				ended <- err
+				return
+			}
+			// It marks its streams after it has closed the connection.
+			ended <- b.HandleContext(ctx, lateCloseConn{conn, func() {
+				for _, c := range h2Conns(b) {
+					busy := func() bool {
+						c.mu.Lock()
+						defer c.mu.Unlock()
+						return c.handlers > 0
+					}
+					for deadline := time.Now().Add(5 * time.Second); busy() && time.Now().Before(deadline); {
+						time.Sleep(time.Millisecond)
+					}
+				}
+			}}, "one.test")
+		}()
+		pem, err := os.ReadFile(b.TLSCertFile)
+		require.NoError(t, err)
+		roots := x509.NewCertPool()
+		require.True(t, roots.AppendCertsFromPEM(pem))
+		client := newRawH2Client(t, ln.Addr().String(), roots)
+		client.get("/")
+		<-dialing
+		cancel()
+		require.NoError(t, <-ended)
 		require.Empty(t, logs.All())
 	})
 }
@@ -273,6 +525,38 @@ func TestClientFailureIsNotAnOriginFailure(t *testing.T) {
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// ReverseProxy refuses this itself. It is no failure of an origin, and must not
+// use up the entries for real ones.
+func TestInvalidUpgradeIsNotAnOriginFailure(t *testing.T) {
+	b := forwardingBackend(t, func(*http.Request) (*http.Response, error) { return nil, errors.New("refused") })
+	b.metrics = &Metrics{}
+	logs := captureLogs(t, zap.WarnLevel)
+	for upgrade, failures := range map[string]int{"\x80": 0, "websocket": 1} {
+		r := httptest.NewRequest(http.MethodGet, "https://one.test/", nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", upgrade)
+		w := httptest.NewRecorder()
+		before := b.metrics.httpErrors.Load()
+		b.serveHTTP(w, r)
+		require.Equal(t, http.StatusBadGateway, w.Code)
+		require.Len(t, logs.TakeAll(), failures, "%q", upgrade)
+		require.EqualValues(t, failures, b.metrics.httpErrors.Load()-before, "%q", upgrade)
+	}
+}
+
+// An error can quote all that an origin has sent.
+func TestLoggedOriginErrorIsLimited(t *testing.T) {
+	logs := captureLogs(t, zap.WarnLevel)
+	long := errors.New("malformed HTTP response " + strings.Repeat("x", 1<<20))
+	b := forwardingBackend(t, func(*http.Request) (*http.Response, error) { return nil, long })
+	b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	(&origin{}).log(long)
+	require.Equal(t, 2, logs.Len())
+	for _, e := range logs.All() {
+		require.Equal(t, long.Error()[:1024], e.ContextMap()["error"], e.Message)
+	}
+}
 
 // Neither an error nor the URL in an entry may give away what a client sent as
 // a value, at any level.
@@ -305,6 +589,9 @@ func TestLogsHideQueryValues(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, logs.FilterMessage("mTLS decision").All())
+	b.UseMTLS = buildMTLSLogic(config.BackendConfig{MTLSEnabled: true}) // for all paths
+	b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/"+query, nil))
+	require.NotEmpty(t, logs.FilterMessage("mTLSLogic => true").All())
 	for _, e := range logs.All() {
 		require.NotContains(t, e.Message+fmt.Sprint(e.ContextMap()), "s3cret")
 	}
@@ -404,11 +691,47 @@ func TestHTTPErrorLog(t *testing.T) {
 	logs := captureLogs(t, zap.InfoLevel)
 	HTTPErrorLog.Printf("http: panic serving %v: %v\n%s", "192.0.2.1:1", "oops", "goroutine 1")
 	HTTPErrorLog.Printf("http: Accept error: %v; retrying in %v", "oops", time.Second)
+	HTTPErrorLog.Printf("http2: server: error reading preface from client %v: %v", "192.0.2.1:1", "connection reset by peer")
 	entries := logs.All()
-	require.Len(t, entries, 2)
+	require.Len(t, entries, 3)
 	require.Equal(t, zap.ErrorLevel, entries[0].Level)
 	require.Contains(t, entries[0].ContextMap()["detail"], "oops")
 	require.Equal(t, zap.WarnLevel, entries[1].Level)
+	require.Equal(t, zap.InfoLevel, entries[2].Level, "clients cause this at will")
+}
+
+// A panic comes from a bug, for example in an application's transport. No server
+// may report it elsewhere. For HTTP/3, see the test in the server package.
+func TestPanicIsLogged(t *testing.T) {
+	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
+		t.Run(name, func(t *testing.T) {
+			b, addr, roots := startTLSBackendMode(t, nil, directIdle, false)
+			if directIdle == 0 {
+				b.SetOriginTransport(forwardTransport(func(*http.Request) (*http.Response, error) { panic("broken transport") }))
+			} else {
+				b.SetOriginTransport(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { panic("broken transport") }})
+			}
+			logs := captureLogs(t, zap.WarnLevel)
+			check := func(proto string) {
+				t.Helper()
+				eventually(t, "a log entry for "+proto, func() bool { return logs.Len() > 0 })
+				entries := logs.TakeAll()
+				require.Len(t, entries, 1)
+				require.Equal(t, zap.ErrorLevel, entries[0].Level)
+				require.Equal(t, "HTTP server panic", entries[0].Message)
+				require.Contains(t, fmt.Sprint(entries[0].ContextMap()), "broken transport")
+			}
+			// The Content-Length makes the direct path pass these to net/http or
+			// to a handler, as it does with uploads.
+			h1 := dialDirectH1TLS(t, addr, roots, "http/1.1")
+			_, err := io.WriteString(h1, "GET / HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\nContent-Length: 0\r\n\r\n")
+			require.NoError(t, err)
+			check("h1")
+			h2 := newRawH2Client(t, addr, roots)
+			require.True(t, h2.wait(h2.send(h2Req("GET", "/", ae, [2]string{"content-length", "0"}), true)).rst)
+			check("h2")
+		})
+	}
 }
 
 // One line says that a pool lost a member and why, and one that it is back.
@@ -435,6 +758,15 @@ func TestOriginStateIsLogged(t *testing.T) {
 		check()
 		p.set(1, func(m *fakeMember) { m.refuses = true })
 		run()
+		check("warn Origin is unavailable: 1:80")
+		p.set(1, func(m *fakeMember) { m.refuses = false })
+		run()
+		check("info Origin is available again: 1:80")
+		// A request can find out before a check does.
+		p.set(1, func(m *fakeMember) { m.refuses = true })
+		for range 4 {
+			_, _ = p.get()
+		}
 		check("warn Origin is unavailable: 1:80")
 		p.set(1, func(m *fakeMember) { m.refuses = false })
 		run()
