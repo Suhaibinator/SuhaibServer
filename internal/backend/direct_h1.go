@@ -36,7 +36,7 @@ type directH1Scratch struct {
 
 var directH1ScratchPool = sync.Pool{New: func() any {
 	return &directH1Scratch{
-		originReqBuf: make([]byte, 0, directH1MaxFastHeader+256),
+		originReqBuf: make([]byte, 0, directH1MaxFastHeader+640), // with room for the proxy's own headers
 		outBuf:       make([]byte, 0, directH1MaxFastHeader),
 	}
 }}
@@ -66,6 +66,7 @@ type directH1Conn struct {
 	outBuf       []byte
 	addedGzip    bool   // the current request asked for gzip on the client's behalf
 	host         []byte // of the current request, in rbuf
+	trusted      bool   // the client is one of the backend's TrustedProxies
 
 	scratch      atomic.Pointer[directH1Scratch]
 	idle         atomic.Bool
@@ -408,6 +409,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 		return nil
 	}
 
+	h.trusted = b.trusts(remoteIP)
 	h.rbuf = make([]byte, directH1MaxFastHeader)
 	sc := directH1ScratchPool.Get().(*directH1Scratch)
 	h.scratch.Store(sc)
@@ -443,7 +445,8 @@ func looksLikePlainHTTP(hdr [5]byte) bool {
 
 func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP string) (handoff []byte) {
 	dt := b.direct
-	fwdSuffix := []byte("X-Forwarded-For: " + remoteIP + "\r\nX-Original-Remote-Ip: " + remoteIP + "\r\nX-Forwarded-Proto: https\r\n\r\n")
+	fwdSuffix := []byte("X-Forwarded-For: " + remoteIP + "\r\nX-Original-Remote-Ip: " + remoteIP +
+		"\r\nX-Real-Ip: " + remoteIP + "\r\nX-Forwarded-Proto: https\r\n\r\n")
 	var altSvcLine []byte
 	if b.AdvertiseHTTP3 {
 		if la := h.tlsConn.LocalAddr(); la != nil {
@@ -572,7 +575,7 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 // parseAndStageOriginReq strictly validates a bodyless HTTP/1.1 GET or HEAD
 // request and serializes the outbound origin request into h.originReqBuf in one
 // pass with zero allocations. Any non-standard syntax, smuggling risk,
-// hop-by-hop header, body framing or prior X-Forwarded-For
+// hop-by-hop header, body framing or forwarding header from a trusted proxy
 // returns eligible=false so the raw bytes are handed off to net/http.
 func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disableCompression bool) (method string, isHEAD bool, eligible bool) {
 	end := len(raw) - 4
@@ -638,6 +641,12 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 		if !validHeaderValueBytes(val) {
 			return "", false, false
 		}
+		if found, exact := forwardingHeader(name); found {
+			if exact && h.trusted {
+				return "", false, false
+			}
+			continue
+		}
 
 		switch len(name) {
 		case 2:
@@ -682,8 +691,6 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 				if len(val) > 0 {
 					hasAcceptEncoding = true
 				}
-			} else if equalFoldLower(name, "x-forwarded-for") {
-				return "", false, false
 			}
 		case 16:
 			if equalFoldLower(name, "proxy-connection") {
@@ -693,9 +700,6 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 			if equalFoldLower(name, "transfer-encoding") {
 				return "", false, false
 			}
-			if equalFoldLower(name, "x-forwarded-proto") {
-				continue
-			}
 		case 18:
 			if equalFoldLower(name, "proxy-authenticate") {
 				return "", false, false
@@ -703,10 +707,6 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 		case 19:
 			if equalFoldLower(name, "proxy-authorization") {
 				return "", false, false
-			}
-		case 20:
-			if equalFoldLower(name, "x-original-remote-ip") {
-				continue
 			}
 		}
 
@@ -732,6 +732,9 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 		}
 	}
 
+	dst = append(dst, "X-Forwarded-Host: "...)
+	dst = append(dst, h.host...)
+	dst = append(dst, '\r', '\n')
 	dst = append(dst, fwdSuffix...)
 	h.originReqBuf = dst
 	return method, isHEAD, true

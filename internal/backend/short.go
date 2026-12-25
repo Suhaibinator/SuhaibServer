@@ -26,17 +26,23 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 		r.Header == nil || ip == "" || r.Context().Done() == nil || httptrace.ContextClientTrace(r.Context()) != nil {
 		return false
 	}
-	// Check implicit gzip negotiation, prior forwarding chains, and hop-by-hop
-	// headers in one pass over r.Header.
-	hasAcceptEncoding := false
+	// Check implicit gzip negotiation, what a trusted proxy says about the
+	// client, and hop-by-hop headers in one pass over r.Header.
+	hasAcceptEncoding, trusted := false, b.trusts(ip)
 	for name, values := range r.Header {
 		switch name {
-		case "X-Forwarded-For", "Connection", "Proxy-Connection", "Keep-Alive",
-			"Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
+		case "Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+			"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
 			return false
 		case "Accept-Encoding":
 			if len(values) > 0 && values[0] != "" {
 				hasAcceptEncoding = true
+			}
+		default:
+			if trusted {
+				if _, exact := forwardingHeader(name); exact {
+					return false
+				}
 			}
 		}
 	}
@@ -89,14 +95,21 @@ func (s *directRequest) prepareOutRequest(r *http.Request, ip string, director f
 	out.Header = s.header
 	clear(out.Header)
 	maps.Copy(out.Header, r.Header) // Request.Write only reads the value slices.
+	for name := range out.Header {
+		if found, _ := forwardingHeader(name); found {
+			delete(out.Header, name)
+		}
+	}
 	s.target = *r.URL
-	s.values = [4]string{ip, "https", ip, ""}
+	s.values = [4]string{ip, "https", r.Host, ""}
 	out.Body, out.Close = nil, false
 	out.URL = &s.target
 	out.Header["X-Original-Remote-Ip"] = s.values[:1:1]
+	out.Header["X-Real-Ip"] = s.values[:1:1]
 	out.Header["X-Forwarded-Proto"] = s.values[1:2:2]
+	out.Header["X-Forwarded-Host"] = s.values[2:3:3]
 	director(out)
-	out.Header["X-Forwarded-For"] = s.values[2:3:3]
+	out.Header["X-Forwarded-For"] = s.values[:1:1]
 	if _, present := out.Header["User-Agent"]; !present {
 		out.Header["User-Agent"] = s.values[3:]
 	}
@@ -209,7 +222,7 @@ func (s *directRequest) Write(p []byte) (int, error) {
 var directRequests = sync.Pool{New: func() any {
 	return &directRequest{
 		header:     make(http.Header),
-		kvs:        make([]headerKV, 0, 32),
+		kvs:        make([]headerKV, 0, 34),
 		respFields: make([]rawHeaderField, 0, 32),
 	}
 }}

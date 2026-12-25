@@ -142,6 +142,9 @@ Pass a YAML or JSON file to `suhaibserver <config-file>`. Use the field names an
 - `SniSniffer` specifies `MaxReadSize` in bytes and a `Timeout` duration such as `5s`.
 - `Backends` lists the hosts. Each entry has a `Hostname`, `TerminateTLS`, `OriginServer` and `OriginPort`.
 - For TLS termination, set `TlsCertFile`, `TlsKeyFile` and the origin protocol (`OriginScheme` of `http` or `https`).
+- `TrustedProxies` lists the addresses of a CDN or another proxy in front. Without it, origins see the address of that proxy as the client.
+
+Origins of terminated connections find the client's address in `X-Real-IP` and `X-Forwarded-For`. By default, clients cannot forge these. See [client address headers](docs/configuration.md#client-address-headers) for the full list and which other headers not to trust.
 
 ### mTLS policies
 
@@ -241,6 +244,8 @@ Backends:
 `host` is a single hostname. Case, a port and a trailing dot in the request make no difference. Omit it to run the hook for all hostnames of a wildcard backend.
 
 `path_prefix` is compared like an entry in [`Paths`](#mtls-policies). The hook also runs for paths that the origin may read differently, such as `//api` or `/API`, so that clients cannot avoid it. Some of these have nothing to do with the prefix, such as `//other`. `RequestCtx.Host` and `RequestCtx.Path` contain what the client sent, with the path decoded. Normalize them before you compare them in a hook.
+
+`RequestCtx.ClientIP` is the address of the connection, which can be a proxy in front. `X-Real-IP` and the other [client address headers](docs/configuration.md#client-address-headers) in `RequestCtx.Req` are already those for the origin, not what the client sent, and a request hook can change them. `X-Forwarded-For` still lacks the address of the connection, which the proxy adds last.
 
 If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
 

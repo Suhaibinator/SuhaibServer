@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -143,6 +144,28 @@ func TestPolicyEntries(t *testing.T) {
 	}
 	for _, h := range []string{"example.com", "WWW.Example.com.", "example.com:8443"} {
 		check(hook(HookMatchConfig{Host: h}), "")
+	}
+}
+
+func TestTrustedProxies(t *testing.T) {
+	const backends = "\nBackends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 443}]"
+	cfg, err := loadFixture(t, `TrustedProxies: [192.0.2.1, 10.0.0.0/8, "2001:db8::1", "2001:db8:1::/48", 0.0.0.0/0]`+backends)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixes, err := cfg.TrustedProxyPrefixes()
+	if want := "[192.0.2.1/32 10.0.0.0/8 2001:db8::1/128 2001:db8:1::/48 0.0.0.0/0]"; err != nil || fmt.Sprint(prefixes) != want {
+		t.Fatalf("got %v, %v, want %s", prefixes, err, want)
+	}
+	for _, entry := range []string{
+		"", " 10.0.0.1", "proxy.example.com", "10.0.0.1:443", "10.0.0", "10.0.0.0/33", "10.0.0.0/", "10.0.0.0-10.0.0.9", "*",
+		"[2001:db8::1]", "fe80::1%eth0", "fe80::%eth0/64",
+		"10.0.0.1/8", "2001:db8::1/64", // probably meant one address
+		"::ffff:10.0.0.1", "::ffff:10.0.0.0/104",
+	} {
+		if _, err := loadFixture(t, fmt.Sprintf("TrustedProxies: [10.0.0.1, %q]", entry)+backends); err == nil || !strings.Contains(err.Error(), "TrustedProxies[1]") {
+			t.Errorf("%q: expected TrustedProxies[1] in error, got %v", entry, err)
+		}
 	}
 }
 

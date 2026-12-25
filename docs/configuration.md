@@ -27,6 +27,7 @@ CLI cannot resolve hook handlers from an embedding application.
 | `SniSniffer.Timeout` | `5s` | A Go duration such as `500ms`. |
 | `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
+| `TrustedProxies` | none | IP addresses and prefixes of [proxies in front](#behind-another-proxy-or-a-cdn). |
 | `LogLevel` | `info` | A zap log level. |
 | `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
@@ -35,6 +36,61 @@ Setting either sniffer field to zero selects its default. Listener port
 `"0"` lets the OS choose an ephemeral port. Other listener ports must differ.
 An origin requires a host and port in the range 1–65535. Omit URL schemes,
 paths and ports from `OriginServer`.
+
+## Client address headers
+
+The proxy tells the origin of a TLS-terminating backend about the client in
+these headers. It replaces whatever the client sent, so an origin can rely on
+them if only SuhaibServer can connect to it.
+
+| Header | Value | From a trusted proxy |
+| --- | --- | --- |
+| `X-Original-Remote-Ip` | Address of the connection to SuhaibServer | The same |
+| `X-Real-IP` | Address of the connection | Kept |
+| `X-Forwarded-For` | Address of the connection | Kept, and the address of the connection is appended |
+| `X-Forwarded-Host` | Host that the client asked for | Kept |
+| `X-Forwarded-Proto` | `https` | Kept |
+| `Forwarded` | Removed | Kept |
+
+PHP and other origins with CGI-style names cannot tell `X_Real_IP` or
+`X.Real.IP` from `X-Real-IP`. Such spellings of these headers are always
+removed.
+
+An origin must not trust any other header about the client. The proxy passes on
+`X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP` and
+the like as the client sent them.
+
+### Behind another proxy or a CDN
+
+All connections then come from that proxy, and only it knows the client. List
+its addresses at the top level to keep what it says in these headers.
+
+```yaml
+TrustedProxies:
+  - 192.0.2.10
+  - 10.20.0.0/16
+  - "2001:db8:1::/48"
+```
+
+Entries are IP addresses or prefixes, not names. Quote IPv6 entries in YAML.
+Headers from all other addresses are still replaced. If a trusted proxy leaves
+out a header, the origin gets the value from the second column, so `X-Real-IP`
+can be the address of the proxy. A [reload](reload.md) applies changes to new
+connections.
+
+- List only proxies that set or remove all of these headers. Many append to
+  `X-Forwarded-For`, but pass on `X-Real-IP` or `Forwarded` as their own client
+  sent it.
+- If the proxy appends to `X-Forwarded-For`, clients choose the first addresses
+  in it. Read it from the end. The last address is the connection to
+  SuhaibServer, and the trusted proxy added the one before.
+- Do not list a load balancer that passes TLS through. It cannot change
+  headers, so every client behind it would be trusted. The same goes for
+  gateways that replace the client's address with their own (source NAT), as
+  Docker's userland proxy and Kubernetes services with
+  `externalTrafficPolicy: Cluster` can do.
+- `0.0.0.0/0` and `::/0` trust everyone. Use them only if nothing but your proxy
+  can connect.
 
 ## Origin connection reuse
 
@@ -95,11 +151,12 @@ A GET without `Accept-Encoding` or `Range` is sent to the origin with
 as on the standard path.
 
 The standard proxy still handles uploads, upgrades and requests with
-hop-by-hop headers or an existing `X-Forwarded-For`. Request or
-completion hooks, metrics, an applicable environment proxy or a custom proxy
-selector also keep forwarding on the standard path. Direct reuse requires TCP
-socket checks available on Linux, macOS, DragonFly BSD, FreeBSD, NetBSD and
-OpenBSD. Other platforms use the standard proxy.
+hop-by-hop headers, or with [client address headers](#client-address-headers)
+from a trusted proxy. Request or completion hooks, metrics, an applicable
+environment proxy or a custom proxy selector also keep forwarding on the
+standard path. Direct reuse requires TCP socket checks available on Linux,
+macOS, DragonFly BSD, FreeBSD, NetBSD and OpenBSD. Other platforms use the
+standard proxy.
 
 Each process can retain up to `DirectHTTPMaxIdle` extra idle sockets for
 each enabled backend, in addition to the shared pool limits. Each socket
@@ -185,6 +242,13 @@ ignored. `Queries` lists names only, such as `token` instead of `token=1`, and
 `list` instead of `list[]` or `list[a]`. A policy needs `Default: true` or at
 least one entry. Omit `MtlsPolicy` to require a certificate for every request.
 See [mTLS policies](../README.md#mtls-policies) for how entries are matched.
+
+Earlier versions passed on `X-Real-IP`, `X-Forwarded-Host` and `Forwarded` from
+every client and appended to its `X-Forwarded-For`, so that clients could forge
+their address. The proxy now replaces these headers. If it runs behind another
+proxy or a CDN and your origins use them, add
+[`TrustedProxies`](#behind-another-proxy-or-a-cdn) when you upgrade. Otherwise,
+origins see the address of that proxy for every client.
 
 ## Embed from Go
 

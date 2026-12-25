@@ -58,6 +58,11 @@ type Config struct {
 	HTTP3       bool   `yaml:"HTTP3" json:"HTTP3"`
 	MetricsAddr string `yaml:"MetricsAddr" json:"MetricsAddr"`
 
+	// TrustedProxies are IP addresses and prefixes such as 10.0.0.0/8. What a
+	// connection from one of them says about its client in X-Forwarded-For and
+	// similar headers reaches the origin. For others, the proxy replaces it.
+	TrustedProxies []string `yaml:"TrustedProxies" json:"TrustedProxies"`
+
 	// Shared HTTP origin pool for this configuration. Zero selects the default.
 	MaxIdleConns        int `yaml:"MaxIdleConns" json:"MaxIdleConns"`
 	MaxIdleConnsPerHost int `yaml:"MaxIdleConnsPerHost" json:"MaxIdleConnsPerHost"`

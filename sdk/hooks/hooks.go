@@ -30,6 +30,10 @@ type ClientCert struct {
 // The proxy only runs hooks for a host that the backend serves, but Host can
 // include a port and a trailing dot and is in the client's case. Path is
 // decoded and can have empty or dot segments, which the origin may resolve.
+//
+// ClientIP is the address of the connection, which can be a proxy in front.
+// Req has X-Real-Ip and similar headers as the origin gets them, not as an
+// untrusted client sent them. X-Forwarded-For is still without ClientIP.
 type RequestCtx struct {
 	Req        *http.Request
 	Host       string

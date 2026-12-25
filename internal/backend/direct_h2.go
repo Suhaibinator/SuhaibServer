@@ -149,6 +149,7 @@ type directH2Conn struct {
 	cancel     context.CancelFunc
 	baseCtx    context.Context // ctx plus the values net/http handlers expect
 	remoteIP   []byte
+	trusted    bool // remoteIP is one of the backend's TrustedProxies
 	remoteAddr string
 	altSvc     []byte
 	handler    http.Handler
@@ -211,6 +212,7 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		ctx:            connCtx,
 		cancel:         cancelConn,
 		remoteIP:       []byte(remoteIP),
+		trusted:        b.trusts(remoteIP),
 		streams:        make(map[uint32]*h2Stream),
 		connSendWindow: h2DefaultWindow,
 		peerInitWindow: h2DefaultWindow,

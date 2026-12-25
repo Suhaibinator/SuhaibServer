@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ type Backend struct {
 	TerminateTLS   bool
 	TCPSplice      bool
 	AdvertiseHTTP3 bool
+	TrustedProxies []netip.Prefix
 	UseMTLS        func(*url.URL) bool
 
 	TLSCertFile string

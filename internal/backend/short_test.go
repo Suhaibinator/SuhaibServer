@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -42,6 +43,7 @@ func TestBodylessDeclinesComplexRequests(t *testing.T) {
 	b := directFlowBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("origin called before fallback")
 	})
+	b.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}
 	for name, prepare := range map[string]func(*http.Request){
 		"automatic gzip": func(r *http.Request) { r.Header.Del("Accept-Encoding") },
 		"method":         func(r *http.Request) { r.Method = http.MethodPost },
@@ -51,7 +53,7 @@ func TestBodylessDeclinesComplexRequests(t *testing.T) {
 		"upgrade":        func(r *http.Request) { r.Header.Set("Upgrade", "websocket") },
 		"hop":            func(r *http.Request) { r.Header.Set("Connection", "X-Strip") },
 		"te":             func(r *http.Request) { r.Header.Set("Te", "trailers") },
-		"prior":          func(r *http.Request) { r.Header["X-Forwarded-For"] = nil },
+		"prior":          func(r *http.Request) { r.Header.Set("X-Forwarded-For", "203.0.113.7") },
 		"form":           func(r *http.Request) { _ = r.ParseForm() },
 	} {
 		t.Run(name, func(t *testing.T) {
