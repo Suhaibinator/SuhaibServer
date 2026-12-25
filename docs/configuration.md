@@ -228,9 +228,9 @@ an exclusively held origin connection. This lets the server reuse temporary
 request and header storage after forwarding finishes. A reused socket that
 fails before any response bytes arrive can be retried once on a new connection.
 Streaming responses and trailers use Go's regular response handling without
-sending a second request. An origin response header of `Connection:
-keep-alive`, which nginx and most HTTP/1.1 servers send, is dropped in place;
-any other `Connection` value takes the regular path.
+sending a second request. `Connection: keep-alive`, which nginx and most
+HTTP/1.1 servers send in responses and many clients in requests, is dropped in
+place; any other `Connection` value takes the regular path.
 
 On an eligible backend, the server also runs HTTP/2 connections itself
 instead of handing them to Go's HTTP/2 server. Each connection allows 250
@@ -257,11 +257,16 @@ A GET without `Accept-Encoding` or `Range` is sent to the origin with
 as on the standard path.
 
 The standard proxy still handles uploads, upgrades and requests with
-hop-by-hop headers, or with [client address headers](#client-address-headers)
-from a trusted proxy. Request or completion hooks, metrics or an embedding
-application's own proxy selector also keep forwarding on the standard path.
-Direct reuse requires TCP socket checks available on Linux, macOS, DragonFly
-BSD, FreeBSD, NetBSD and OpenBSD. Other platforms use the standard proxy.
+hop-by-hop headers other than `Connection: keep-alive` and `Keep-Alive`, or with
+[client address headers](#client-address-headers) from a trusted proxy. An
+HTTP/1.1 connection with such a request is served by Go's server from then on.
+Later GET and HEAD requests on it still use the direct origin connections, but
+take more CPU time than on other connections.
+
+Request or completion hooks, metrics or an embedding application's own proxy
+selector also keep forwarding on the standard path. Direct reuse requires TCP
+socket checks available on Linux, macOS, DragonFly BSD, FreeBSD, NetBSD and
+OpenBSD. Other platforms use the standard proxy.
 
 Each process can retain up to `DirectHTTPMaxIdle` extra idle sockets for
 each enabled backend, in addition to the shared pool limits. Each socket
@@ -378,6 +383,10 @@ Request hooks that ignore their `timeout` and return no error in the end now
 refuse the request as well. [Completion hooks](../README.md#registering-hooks)
 no longer delay the response and can run at the same time as those of other
 requests.
+
+Earlier versions guessed the `Content-Type` of responses without one. Clients
+now get them [as the origin sent them](http-versions.md#origin-connections). If
+they need a type, set it at the origin.
 
 Log messages no longer contain addresses and hostnames, which are now in fields
 such as `remoteAddr`, `sni` and `origin`. Check filters and alerts that match the

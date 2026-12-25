@@ -573,16 +573,9 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	if len(c.altSvc) > 0 {
 		blk = appendHpackField(blk, h2NameAltSvc, c.altSvc)
 	}
-	hasCT, hasCE := false, false
 	lname := st.lname
 	for _, f := range fields {
 		lname = appendLowerASCII(lname[:0], f.name)
-		switch string(lname) {
-		case "content-type":
-			hasCT = true
-		case "content-encoding":
-			hasCE = len(f.val) > 0
-		}
 		blk = appendHpackField(blk, lname, f.val)
 	}
 	st.lname = lname
@@ -595,19 +588,6 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	_, _ = oc.br.Discard(parsed.headerEnd + 4)
 	oc.headerDone()
 	rem := parsed.bodyLen
-
-	if !hasCT && !hasCE && rem > 0 && bodyAllowedForStatus(parsed.statusCode) {
-		// net/http sniffs a Content-Type from the first body bytes.
-		sniff, err := oc.br.Peek(int(min(rem, 512)))
-		if err != nil {
-			st.discardOrigin(oc)
-			st.block = blk
-			st.logCutResponse(err)
-			c.resetStream(st, h2ErrInternal)
-			return
-		}
-		blk = appendHpackFieldS(blk, "content-type", http.DetectContentType(sniff))
-	}
 	st.block = blk
 
 	if rem == 0 {

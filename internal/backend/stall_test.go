@@ -225,7 +225,10 @@ func TestIdleClientH1(t *testing.T) {
 func TestIdleClientH2(t *testing.T) {
 	eachPath(t, func(t *testing.T, directIdle int) {
 		for _, requests := range []int{0, 2} {
-			p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+			p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(3300 * time.Millisecond) // This does not count as idle time.
+				_, _ = io.WriteString(w, "ok")
+			})
 			c := newRawH2ClientOn(t, p.dial(t, "h2"))
 			start := time.Now()
 			for range requests {

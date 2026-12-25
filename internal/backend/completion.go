@@ -92,7 +92,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 	if withHooks {
 		w = &observedWriter{w, &result}
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(originWriter{w}, r)
 	finished = true
 }
 

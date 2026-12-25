@@ -234,7 +234,6 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		peerMaxFrame:   h2MinMaxFrameSize,
 		connRecvAvail:  h2ConnRecvWindow,
 		work:           make(chan *h2Stream),
-		idleSince:      time.Now(),
 	}
 	c.flowCond.L = &c.mu
 	c.wrCond.L = &c.mu

@@ -283,7 +283,7 @@ func (p *directTransport) forwardBodyless(
 
 		_, _ = c.br.Discard(parsed.headerEnd + 4)
 		c.headerDone()
-		s.w.WriteHeader(parsed.statusCode)
+		s.WriteHeader(parsed.statusCode)
 
 		eof, copyErr := streamFixedBody(s, c, parsed.bodyLen)
 		stopped := stop()

@@ -74,6 +74,9 @@ type Backend struct {
 	directH2Conns map[*directH2Conn]struct{}
 	directMonStop chan struct{}
 	directWG      sync.WaitGroup
+
+	directMonQuiet atomic.Bool   // the monitor's last scan found nothing to do
+	directMonWake  chan struct{} // see wakeDirectMonitor
 }
 
 func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan) (*Backend, error) {

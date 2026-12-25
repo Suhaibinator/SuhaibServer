@@ -63,7 +63,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b.setForwardingHeaders(r, remoteIP)
-		b.ReverseProxy.ServeHTTP(w, r)
+		b.ReverseProxy.ServeHTTP(originWriter{w}, r)
 		return
 	}
 	b.serveHTTPFull(w, r)
@@ -140,7 +140,7 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !observe {
-		b.ReverseProxy.ServeHTTP(w, r)
+		b.ReverseProxy.ServeHTTP(originWriter{w}, r)
 		return
 	}
 	b.serveProxy(w, r, reqCtx, start)
