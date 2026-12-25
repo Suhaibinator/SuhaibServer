@@ -56,27 +56,6 @@ func (pc spliceConn) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(pc.Conn, r)
 }
 
-// multiReaderConn wraps a net.Conn so that its Read() method
-// first returns data from an in-memory buffer (the "peeked" bytes)
-// and then transparently continues reading from the original conn.
-type multiReaderConn struct {
-	net.Conn // embed so we inherit all net.Conn methods
-	reader   io.Reader
-}
-
-func (m *multiReaderConn) Read(b []byte) (int, error) {
-	return m.reader.Read(b)
-}
-
-// NewMultiReaderConn creates a net.Conn whose Read() method will
-// first return peekedData, then read from originalConn.
-func NewMultiReaderConn(originalConn net.Conn, peekedData []byte) net.Conn {
-	return &multiReaderConn{
-		Conn:   originalConn,
-		reader: io.MultiReader(bytes.NewReader(peekedData), originalConn),
-	}
-}
-
 // CloseWrite propagates a TCP half-close without losing the ability to read.
 func (pc *PeekedConn) CloseWrite() error {
 	if cw, ok := pc.Conn.(interface{ CloseWrite() error }); ok {
