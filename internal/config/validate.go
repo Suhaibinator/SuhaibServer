@@ -207,8 +207,12 @@ func (p *MTLSPolicy) validate() error {
 		}
 	}
 	for i, key := range p.Queries {
-		if key == "" || strings.TrimSpace(key) != key || strings.ContainsAny(key, "%&=?#;") {
-			return fmt.Errorf("MtlsPolicy.Queries[%d]: %q must be a decoded parameter name without a value, %%, &, =, ?, # or ;", i, key)
+		if key == "" || strings.TrimSpace(key) != key || strings.ContainsAny(key, "%&=?#;*") {
+			return fmt.Errorf("MtlsPolicy.Queries[%d]: %q must be a decoded parameter name without a value, %%, &, =, ?, #, ; or *", i, key)
+		}
+		// Most versions of Node's qs read "list[b]=1&list=a" as list[a] too.
+		if strings.ContainsAny(key, "[]") {
+			return fmt.Errorf("MtlsPolicy.Queries[%d]: %q must not contain brackets, which origins read in different ways. Use the name before them", i, key)
 		}
 	}
 	return nil
