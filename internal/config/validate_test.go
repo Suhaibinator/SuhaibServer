@@ -107,7 +107,7 @@ func TestPolicyEntries(t *testing.T) {
 
 	badPaths := []string{
 		"", "admin", " /admin", "/admin ", "https://example.com/admin", "*", "/my%20admin", "/admin?x", "/admin#x", "/admin;x",
-		"//admin", "/admin//", "/./admin", "/x/../admin", "/x/./", `/x\y`,
+		"//admin", "/admin//", "/./admin", "/x/../admin", "/x/./", "/admin/..", "/..", `/x\y`, "/admin/*",
 	}
 	goodPaths := []string{"/", "/admin", "/admin/", "/my admin", "/caf\u00e9", "/a.b/..c", "/.", "/.git"}
 	for _, byDefault := range []bool{false, true} {
@@ -117,10 +117,10 @@ func TestPolicyEntries(t *testing.T) {
 		for _, p := range goodPaths {
 			check(backend(MTLSPolicy{Default: byDefault, Paths: []string{p}}), "")
 		}
-		for _, q := range []string{"", " token", "token ", "token=1", "?token", "a&b", "my%20token", "#x", "a;b"} {
+		for _, q := range []string{"", " token", "token ", "token=1", "?token", "a&b", "my%20token", "#x", "a;b", "list[a]", "ids[]", "*"} {
 			check(backend(MTLSPolicy{Default: byDefault, Queries: []string{"ok", q}}), "MtlsPolicy.Queries[1]")
 		}
-		for _, q := range []string{"token", "user.name", "list[]", "my token"} {
+		for _, q := range []string{"token", "user.name", "_token", "my token"} {
 			check(backend(MTLSPolicy{Default: byDefault, Queries: []string{q}}), "")
 		}
 	}
