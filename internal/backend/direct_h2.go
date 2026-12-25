@@ -199,7 +199,7 @@ type directH2Conn struct {
 	wspare            []byte
 	flushing          bool
 	flushGen          uint64 // incremented whenever a flusher takes wbuf
-	queuedControl     int    // control frames queued since then
+	queuedControl     int    // control frames and 100 Continue queued since then
 	werr              error  // output is over: failed, closed or lingering
 	workClosed        bool
 	largeBuffers      int       // in use by streams; at most h2MaxLargeBuffers
@@ -1205,10 +1205,25 @@ func (c *directH2Conn) runStream(st *h2Stream) {
 	if st.fastEligible() {
 		c.fastStreams.Add(1)
 		c.serveFast(st)
-		return
+	} else {
+		c.slowStreams.Add(1)
+		c.serveSlow(st)
 	}
-	c.slowStreams.Add(1)
-	c.serveSlow(st)
+	if st.canceled.Load() {
+		c.waitQueued(st)
+	}
+}
+
+// waitQueued waits while too much is pending if st, which was reset, has queued
+// response headers. They stay in wbuf until the client reads. If st did not count
+// as a handler for that time, a client could open and reset streams without
+// reading until their headers fill the memory.
+func (c *directH2Conn) waitQueued(st *h2Stream) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st.sentAny && len(c.wbuf) >= h2MaxPendingWrite {
+		_ = c.flushLocked()
+	}
 }
 
 // handlerDone retires a finished stream and returns the next queued stream to
@@ -1346,6 +1361,7 @@ func (c *directH2Conn) appendHeadersLocked(st *h2Stream, block []byte, endStream
 	if c.closed || c.werr != nil {
 		return errH2ConnClosed
 	}
+	st.sentAny = true
 	var first byte
 	extra := 0
 	if !c.sentTableUpdate {

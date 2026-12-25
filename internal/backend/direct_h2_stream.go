@@ -62,6 +62,7 @@ type h2Stream struct {
 	reset        bool
 	body         *h2Body
 	sentFinal    bool // final response headers queued
+	sentAny      bool // response headers queued, final or informational
 	headerBytes  int  // decoded request header and trailer fields
 	declBodyLen  int64
 	bodyBytes    int64

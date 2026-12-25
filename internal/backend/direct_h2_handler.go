@@ -328,8 +328,8 @@ func (c *directH2Conn) write100Continue(st *h2Stream) {
 	blk := appendHpackStatus(nil, http.StatusContinue)
 	c.mu.Lock()
 	// Like net/http: once the final response has begun, it is too late.
-	if !st.sentFinal {
-		_ = c.appendHeadersLocked(st, blk, false)
+	if !st.sentFinal && c.appendHeadersLocked(st, blk, false) == nil {
+		c.queuedControl++ // Nothing waits until the client has read it.
 	}
 	c.unlockQueued()
 }

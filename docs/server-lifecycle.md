@@ -24,6 +24,8 @@ listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
 On Linux, this includes responses over HTTP/1.1 and HTTP/2 that a slow client
 has yet to receive in full.
+On the [direct path](configuration.md#direct-http-forwarding), an HTTP/2 client
+that keeps sending frames can use up this time without an active request.
 Allow at least this much time before forcing a process exit during deployment.
 
 On other systems, HTTP/2 downloads can end sooner. The server closes a connection
