@@ -138,7 +138,7 @@ func (p *policyProxy) received() string {
 // The policy decision itself is covered by TestMTLSPolicy. This checks that it
 // applies on every protocol to the target that the origin would receive.
 func TestPolicyFailsClosedOnEveryProtocol(t *testing.T) {
-	policy := &MTLSPolicy{Paths: []string{"/admin"}, Queries: []string{"token"}}
+	policy := &MTLSPolicy{Paths: []string{"/admin"}, Queries: []string{"token", "access_token"}}
 	p := startPolicyProxy(t, nil,
 		BackendConfig{Hostname: "standard.test", MTLSPolicy: policy},
 		BackendConfig{Hostname: "direct.test", MTLSPolicy: policy, DirectHTTPMaxIdle: 8},
@@ -152,7 +152,7 @@ func TestPolicyFailsClosedOnEveryProtocol(t *testing.T) {
 				require.Equal(t, "/public", p.received())
 				for _, target := range []string{
 					"/admin", "//admin", "/./admin", "/x/../admin", "/x/%2e%2e/admin", "/x/..%2fadmin", "/x/..;/admin", "/Admin",
-					"/?token=1", "/?token=%", "/?a=1;token=1", "/?token[]=1", "/?token=1" + strings.Repeat("&", 10000),
+					"/?token=1", "/?token=%", "/?a=1;token=1", "/?token[]=1", "/?access[token=1", "/?token#x=1", "/?token=1" + strings.Repeat("&", 10000),
 				} {
 					require.Equal(t, http.StatusUnauthorized, p.send(t, anonymous, host, "GET", target), "%.60s", target)
 					require.Empty(t, p.received())
@@ -195,6 +195,8 @@ func TestInvalidRequestTargets(t *testing.T) {
 			}
 			for _, proto := range []string{"h2", "h3"} {
 				require.Equal(t, http.StatusBadRequest, p.send(t, p.transport(t, host, proto), host, "CONNECT", ""), proto)
+				require.Empty(t, p.received(), proto)
+				require.Equal(t, http.StatusBadRequest, p.send(t, p.transport(t, host, proto), host, "GET", "/?a b"), proto)
 				require.Empty(t, p.received(), proto)
 			}
 			require.Zero(t, hooked.Load())
