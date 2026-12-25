@@ -83,6 +83,10 @@ type stallConn struct {
 	unsent   bool          // Close has left the socket to finish
 	finished bool          // finish has been called
 
+	// Only for Write, which crypto/tls does not call concurrently.
+	movedAt time.Time // when the client last took data, if a write had to wait
+	seen    int64     // what it had taken then
+
 	closed atomic.Bool // set under mu
 }
 
@@ -213,6 +217,15 @@ func (c *stallConn) Write(p []byte) (int, error) {
 	check, now := interval, time.Now()
 	sent, moved := 0, now
 	taken := int64(math.MaxInt64) // The first check has nothing to compare with.
+	if !c.movedAt.IsZero() {
+		// The kernel can accept data without the client taking any, for example
+		// when it enlarges the send buffer. The time then goes on.
+		if n := c.taken(); n > c.seen {
+			c.movedAt, taken = time.Time{}, n
+		} else {
+			moved, taken = c.movedAt, c.seen
+		}
+	}
 	for {
 		c.mu.Lock()
 		c.check = check
@@ -249,6 +262,7 @@ func (c *stallConn) Write(p []byte) (int, error) {
 			c.drop()
 			return sent, err
 		}
+		c.movedAt, c.seen = moved, taken
 		check = min(interval, left)
 	}
 }
