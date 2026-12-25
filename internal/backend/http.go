@@ -50,6 +50,9 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		refuseMisdirected(w, r)
 		return
 	}
+	if r.ContentLength != 0 {
+		r.Body = clientBody{r.Body} // tells a broken upload from a failed origin
+	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
 	if b.direct != nil && b.hasNoMTLS() && b.metrics == nil &&

@@ -213,6 +213,27 @@ func TestStopHealthChecks(t *testing.T) {
 	(&Backend{}).StopHealthChecks() // without a pool
 }
 
+// The transport of an application can panic. The checks run outside of requests,
+// where nothing else recovers from that.
+func TestPanickingHealthCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newFakePool(t, &fakeMember{}, &fakeMember{})
+		transport := p.origins.transport
+		p.origins.transport = forwardTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/ready" && r.URL.Hostname() == "0" {
+				panic("broken transport")
+			}
+			return transport.RoundTrip(r)
+		})
+		for range 4 {
+			_, err := p.get()
+			require.NoError(t, err)
+		}
+		require.Zero(t, p.state(0).requests)
+		require.Equal(t, 4, p.state(1).requests)
+	})
+}
+
 // A client that leaves while it waits for a check neither ends the check nor
 // changes its result.
 func TestCanceledRequestKeepsHealthCheck(t *testing.T) {

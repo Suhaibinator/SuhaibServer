@@ -85,8 +85,9 @@ OriginResponseTimeout: 60s
 ```
 
 This top-level setting applies to all TLS-terminating backends. The time starts
-once the whole request has been sent, so slow uploads do not count. It ends with
-the response header, so downloads and event streams can take any time after it.
+once the whole request has been sent, so slow uploads do not count. An upload
+that the origin stops reading is not ended either. The time ends with the
+response header, so downloads and event streams can take any time after it.
 When it runs out, the client gets status 504, and the request is not sent again.
 In a [pool](origins.md#health-and-failure), the member is also set aside.
 

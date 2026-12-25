@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"go.uber.org/zap"
 )
 
 const (
@@ -184,27 +185,23 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, err
 	}
 	// ReverseProxy already cloned the client request. Only copy the
-	// request and URL if this member changes the destination or there is
-	// a body to watch. Headers, trailers and form data are read-only
-	// under the RoundTripper contract.
+	// request and URL if this member changes the destination. Headers,
+	// trailers and form data are read-only under the RoundTripper contract.
 	out := req
-	hasBody := req.Body != nil && req.Body != http.NoBody
-	if hasBody || req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
+	if req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
 		out = req.WithContext(ctx)
 		target := *req.URL
 		target.Scheme, target.Host = o.target.Scheme, o.target.Host
 		out.URL = &target
-		if hasBody {
-			out.Body = clientBody{req.Body}
-		}
 	}
 	resp, err := router.transport.RoundTrip(out)
 	if err != nil {
 		var upload clientBodyError
 		var op *net.OpError
 		if errors.As(err, &upload) {
-			err = upload.error // Says nothing about the origin.
-		} else if ctx.Err() == nil {
+			return nil, err // Says nothing about the origin.
+		}
+		if ctx.Err() == nil {
 			pool.markFailed(o, errors.As(err, &op) && op.Op == "dial")
 		}
 	}
@@ -347,9 +344,16 @@ func (pool *originPool) checkLocked(o *origin) {
 	}()
 }
 
-func (o *origin) probe(parent context.Context, transport http.RoundTripper) bool {
+func (o *origin) probe(parent context.Context, transport http.RoundTripper) (healthy bool) {
 	ctx, cancel := context.WithTimeout(parent, healthTimeout)
 	defer cancel()
+	// An embedding application's transport can panic. During a request, net/http
+	// recovers from this. Here it would end the process.
+	defer func() {
+		if e := recover(); e != nil {
+			zap.L().Error("Health check panicked", zap.String("origin", o.target.Host), zap.Any("panic", e), zap.Stack("stack"))
+		}
+	}()
 	if o.healthPath == "" {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", o.target.Host)
 		if err != nil {

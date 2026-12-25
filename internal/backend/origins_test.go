@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
@@ -492,10 +493,9 @@ func (b *uploadBody) Close() error { b.closed = true; return nil }
 
 // Transports decide by the body's type and length how to frame and retry a
 // request, so watching the body for errors must not hide either.
-func TestPooledOriginPreservesBody(t *testing.T) {
-	router := warmedOriginRouter(config.OriginConfig{OriginServer: "origin-b", OriginPort: "80"})
+func TestForwardedBody(t *testing.T) {
 	var got *http.Request
-	router.transport = forwardTransport(func(r *http.Request) (*http.Response, error) {
+	b := forwardingBackend(t, func(r *http.Request) (*http.Response, error) {
 		got = r
 		if r.Body != nil {
 			defer r.Body.Close()
@@ -505,26 +505,48 @@ func TestPooledOriginPreservesBody(t *testing.T) {
 		}
 		return &http.Response{Request: r, Body: http.NoBody, StatusCode: http.StatusOK}, nil
 	})
-	for _, body := range []io.ReadCloser{nil, http.NoBody} {
-		for range router.fallback.members {
-			req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
-			req.Body = body
-			_, err := router.RoundTrip(req)
-			require.NoError(t, err)
-			require.Equal(t, body, got.Body)
-		}
-	}
+	w := httptest.NewRecorder()
+	b.serveHTTP(w, httptest.NewRequest(http.MethodPost, "/", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Nil(t, got.Body)
 	for _, length := range []int64{-1, 5} {
 		body := &uploadBody{Reader: io.MultiReader(strings.NewReader("part"), iotest.ErrReader(io.ErrClosedPipe))}
-		req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
 		req.Body, req.ContentLength = body, length
-		_, err := router.RoundTrip(req)
-		require.Equal(t, io.ErrClosedPipe, err, "clients and hooks see the original error")
+		w := httptest.NewRecorder()
+		b.serveHTTP(w, req)
+		require.Equal(t, http.StatusBadGateway, w.Code)
 		require.Equal(t, length, got.ContentLength)
-		require.True(t, body.closed)
-		require.Same(t, body, req.Body)
-		// HTTP/2 transports can also return it later, from the response body.
-		_, err = got.Body.Read(make([]byte, 1))
+		// HTTP/2 transports can also return the error later, from the response body.
+		_, err := req.Body.Read(make([]byte, 1))
+		require.ErrorAs(t, err, new(clientBodyError))
 		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.NoError(t, req.Body.Close())
+		require.True(t, body.closed)
+	}
+}
+
+// A client's connection can time out during its upload. The origin was not slow
+// then, so completion hooks must not see a 504.
+func TestUploadTimeoutIsNotSlowOrigin(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) }))
+	defer origin.Close()
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pooled=%t", pooled), func(t *testing.T) {
+			b, results := completionBackend(t, origin)
+			if pooled {
+				b.origins = newOriginRouter(config.BackendConfig{
+					TerminateTLS: true, Origins: []config.OriginConfig{originAt(t, origin.Listener.Addr().String())},
+				})
+				defer b.StopHealthChecks()
+				b.ReverseProxy.Transport = b.origins
+			}
+			w := httptest.NewRecorder()
+			b.serveHTTP(w, httptest.NewRequest(http.MethodPost, "https://one.test/", iotest.ErrReader(&quic.IdleTimeoutError{})))
+			require.Equal(t, http.StatusBadGateway, w.Code)
+			result := <-results
+			require.Equal(t, http.StatusBadGateway, result.Status)
+			require.ErrorAs(t, result.Err, new(*quic.IdleTimeoutError))
+		})
 	}
 }

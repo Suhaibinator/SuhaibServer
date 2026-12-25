@@ -54,7 +54,10 @@ unavailable members. A route with no healthy members returns HTTP 502. It
 never sends that request to the fallback pool.
 
 `OriginServer` can contain underscores, as in the service names of Docker
-Compose. Public hostnames in `Hostname` cannot.
+Compose. Public hostnames in `Hostname` cannot. Checks with a `HealthCheckPath`
+send this name as `Host`, and some frameworks, such as Django, answer 400 to one
+with an underscore. The member then counts as down. Give such a service a network
+alias without underscores and use that.
 
 ## Health and failure
 
@@ -101,5 +104,6 @@ checks availability with a two-second timeout per candidate. A failed dial
 skips that candidate for five seconds and immediately tries the next. After
 that, the proxy opens a connection in the background to see whether the
 candidate is back, so that clients do not wait for it again. If every dial
-fails, the proxy closes the client connection. Established tunnels stay on one origin until close. TCP pass-through does not inspect
-HTTP requests, so `Routes` and `HealthCheckPath` require TLS termination.
+fails, the proxy closes the client connection. Established tunnels stay on one
+origin until close. TCP pass-through does not inspect HTTP requests, so `Routes`
+and `HealthCheckPath` require TLS termination.

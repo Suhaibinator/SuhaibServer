@@ -14,10 +14,12 @@ func writeProxyError(w http.ResponseWriter, _ *http.Request, err error) {
 	http.Error(w, err.Error(), proxyErrorStatus(err))
 }
 
-// proxyErrorStatus tells an origin that took too long from one that failed.
+// proxyErrorStatus tells an origin that took too long from one that failed. If
+// the client's connection timed out during an upload, the origin was not slow.
 func proxyErrorStatus(err error) int {
+	var upload clientBodyError
 	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if !errors.As(err, &upload) && errors.As(err, &ne) && ne.Timeout() {
 		return http.StatusGatewayTimeout
 	}
 	return http.StatusBadGateway
