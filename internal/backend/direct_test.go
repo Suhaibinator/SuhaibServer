@@ -302,6 +302,10 @@ func TestDirectDropsConnectionInUnknownState(t *testing.T) {
 		{"data after chunked body", chunked + "0\r\n\r\nx", "ok", false},
 		{"data after empty response", "HTTP/1.1 204 No Content\r\n\r\nx", "", false},
 		{"response after response", okReply + okReply, "ok", false},
+		{"origin closes", "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok", "ok", false},
+		{"origin closes after chunks", strings.Replace(chunked, "\r\n", "\r\nConnection: close\r\n", 1) + "0\r\n\r\n", "ok", false},
+		{"origin closes after empty response", "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", "", false},
+		{"HTTP/1.0", "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", "ok", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eachDirectClient(t, backendOptions{}, func(t *testing.T, d *directTest, dial func() directClient) {
@@ -316,6 +320,39 @@ func TestDirectDropsConnectionInUnknownState(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, tc.body, body)
 				}
+				origin.requireClosed()
+				require.Empty(t, d.idle())
+			})
+		})
+	}
+}
+
+// The proxy gives up on an origin that sends no response header in time or one
+// that is too long, and closes the connection.
+func TestDirectClosesFailedConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, body string
+		tr                 *http.Transport
+	}{
+		{"no header", "", "Gateway Timeout\n", &http.Transport{DialContext: dialLoopback, ResponseHeaderTimeout: 200 * time.Millisecond}},
+		{"long header", "HTTP/1.1 200 OK\r\n" + strings.Repeat("X-A: a\r\n", 5000), "Bad Gateway\n", &http.Transport{DialContext: dialLoopback, MaxResponseHeaderBytes: 20000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachDirectClient(t, backendOptions{transport: tc.tr}, func(t *testing.T, d *directTest, dial func() directClient) {
+				client := dial()
+				client.get("/warm")
+				origin := d.accept()
+				origin.serve("/warm", okReply)
+				_, err := client.finish()
+				require.NoError(t, err)
+				d.waitIdle()
+
+				client.get("/x")
+				origin.serve("/x", "")
+				_, _ = io.WriteString(origin, tc.header) // The proxy may close before it ends.
+				body, err := client.finish()
+				require.NoError(t, err)
+				require.Equal(t, tc.body, body)
 				origin.requireClosed()
 				require.Empty(t, d.idle())
 			})
