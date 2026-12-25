@@ -42,8 +42,8 @@ RUN install -d -m 0700 -o 65532 -g 65532 /var/lib/suhaibserver/acme \
     && chmod go-w /tmp /var/tmp
 USER 65532:65532
 
-# If the app listens on 443 (typical for TLS), expose it
-EXPOSE 443
+# The default ports: redirects to HTTPS, and TLS
+EXPOSE 80 443
 
 # By default, run SuhaibServer with the config file assumed to be at
 # /etc/suhaibserver/config.yaml.
