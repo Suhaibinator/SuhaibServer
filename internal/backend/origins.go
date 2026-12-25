@@ -130,9 +130,11 @@ func sameFunc(a, b func(*http.Request) (*url.URL, error)) bool {
 }
 
 // A custom proxy selector can inspect the request or change its decision.
-// Leave it entirely to Transport, including any error it returns.
+// Leave it entirely to Transport, including any error it returns. The direct
+// path also never adds Accept-Encoding, as Transport does without
+// DisableCompression.
 func canConnectDirectly(t *http.Transport) bool {
-	return t.DialContext != nil && !t.DisableKeepAlives && t.MaxConnsPerHost == 0 && t.Protocols == nil &&
+	return t.DialContext != nil && !t.DisableKeepAlives && t.DisableCompression && t.MaxConnsPerHost == 0 && t.Protocols == nil &&
 		(t.Proxy == nil || sameFunc(t.Proxy, httpsProxyFromEnvironment))
 }
 

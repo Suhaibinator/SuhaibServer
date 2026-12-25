@@ -32,7 +32,7 @@ func BenchmarkBodylessTransport(b *testing.B) {
 				}
 				be.directMaxIdle = 1
 			}
-			tr := &http.Transport{DialContext: (&net.Dialer{}).DialContext}
+			tr := &http.Transport{DialContext: (&net.Dialer{}).DialContext, DisableCompression: true}
 			be.SetOriginTransport(tr)
 			defer tr.CloseIdleConnections()
 			defer be.CloseDirectConnections()

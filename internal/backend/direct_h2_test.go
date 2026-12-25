@@ -415,7 +415,7 @@ func TestDirectH2DifferentialAgainstNetHTTP(t *testing.T) {
 			{fields: h2Req("GET", "/one-cookie", ae, [2]string{"cookie", "solo=1"}), wantFast: true},
 			{fields: h2Req("GET", "/xff", ae, [2]string{"x-forwarded-for", "198.51.100.1"}), wantFast: true},
 			{fields: h2Req("GET", "/no-ae"), wantFast: true},
-			{fields: h2Req("GET", "/empty-ae", [2]string{"accept-encoding", ""}), wantSlow: true},
+			{fields: h2Req("GET", "/empty-ae", [2]string{"accept-encoding", ""}), wantFast: true},
 			{fields: h2Req("GET", "/te", ae, [2]string{"te", "trailers"}), wantSlow: true},
 			{fields: h2Req("GET", "/host-hdr", ae, [2]string{"host", "one.test"}), wantSlow: true},
 		}},
@@ -747,7 +747,7 @@ func TestDirectH2HTTP2TransportEndToEnd(t *testing.T) {
 		require.NoError(t, err)
 	}
 	fast, slow := h2PathCounts(b, conn)
-	require.Equal(t, uint64(200), fast, "Go's client sends accept-encoding: gzip, so every GET qualifies")
+	require.Equal(t, uint64(200), fast)
 	require.Zero(t, slow)
 	// The direct origin pool is reused across streams.
 	b.direct.mu.Lock()

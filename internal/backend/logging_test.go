@@ -103,7 +103,7 @@ func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *t
 		cfg.Hostname = "one.test"
 		b := localHTTPBackend(t, cfg)
 		routeOneTest(b)
-		tr := &http.Transport{DialContext: dialLoopback}
+		tr := &http.Transport{DialContext: dialLoopback, DisableCompression: true}
 		b.SetOriginTransport(tr)
 		t.Cleanup(tr.CloseIdleConnections)
 		t.Cleanup(b.CloseDirectConnections)

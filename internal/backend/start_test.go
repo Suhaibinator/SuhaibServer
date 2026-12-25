@@ -61,6 +61,7 @@ func startBackend(t *testing.T, host, port string, o backendOptions) (*Backend, 
 	if tr == nil {
 		tr = &http.Transport{DialContext: dialLoopback}
 	}
+	tr.DisableCompression = true // like the server's, or nothing is served directly
 	b.SetOriginTransport(tr)
 	if policy.metrics {
 		b.metrics = &Metrics{}

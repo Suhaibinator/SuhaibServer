@@ -393,6 +393,7 @@ func TestDirectEligibility(t *testing.T) {
 		{"custom proxy", func(tr *http.Transport) { tr.Proxy = OriginProxy(custom) }, false},
 		{"unlimited environment proxy", func(tr *http.Transport) { tr.Proxy = http.ProxyFromEnvironment }, false},
 		{"no reuse", func(tr *http.Transport) { tr.Proxy, tr.DisableKeepAlives = nil, true }, false},
+		{"added gzip", func(tr *http.Transport) { tr.Proxy, tr.DisableCompression = nil, false }, false},
 		{"limited connections", func(tr *http.Transport) { tr.Proxy, tr.MaxConnsPerHost = nil, 1 }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -400,6 +401,7 @@ func TestDirectEligibility(t *testing.T) {
 			require.NoError(t, err)
 			b.directMaxIdle = 8
 			tr := base.Clone()
+			tr.DisableCompression = true
 			tc.set(tr)
 			b.SetOriginTransport(tr)
 			require.Equal(t, tc.want, b.direct != nil)

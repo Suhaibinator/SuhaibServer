@@ -45,10 +45,6 @@ type h2Stream struct {
 	malformed  bool
 	sawRegular bool
 	slow       bool // needs net/http handler semantics
-	sawAE      bool
-	hasAE      bool
-	sawRange   bool
-	addGzip    bool // the proxy, not the client, asks the origin for gzip
 	numFields  int
 	numTrailer int
 	noPool     bool // referenced by an http.Request; leave it to the GC
@@ -222,13 +218,6 @@ func (st *h2Stream) hpackField(name, value []byte) error {
 		}
 	case "cookie":
 		st.cookies++
-	case "range":
-		st.sawRange = true
-	case "accept-encoding":
-		if !st.sawAE {
-			st.sawAE = true
-			st.hasAE = len(value) > 0
-		}
 	}
 	st.fields = append(st.fields, h2Field{st.addSpan(name), st.addSpan(value)})
 	return nil
@@ -307,8 +296,7 @@ func (st *h2Stream) fastEligible() bool {
 		return false
 	}
 	method := st.pseudoBytes(h2PseudoMethod)
-	isGET := string(method) == http.MethodGet
-	if !isGET && string(method) != http.MethodHead {
+	if string(method) != http.MethodGet && string(method) != http.MethodHead {
 		return false
 	}
 	if string(st.pseudoBytes(h2PseudoScheme)) != "https" ||
@@ -317,19 +305,7 @@ func (st *h2Stream) fastEligible() bool {
 		!validFastRequestURI(st.pseudoBytes(h2PseudoPath)) {
 		return false
 	}
-	dt := st.c.b.direct
-	if dt == nil {
-		return false
-	}
-	if isGET && !st.hasAE && !dt.base.DisableCompression {
-		if st.sawAE {
-			return false // empty value: leave the odd case to http.Transport
-		}
-		// Like http.Transport, ask for gzip on the client's behalf and
-		// decompress the reply, except for range requests.
-		st.addGzip = !st.sawRange
-	}
-	return true
+	return st.c.b.direct != nil
 }
 
 var (
@@ -465,9 +441,6 @@ func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
 		out = append(out, trimOWSBytes(kv.val)...)
 		out = append(out, '\r', '\n')
 	}
-	if st.addGzip {
-		out = append(out, implicitGzipLine...)
-	}
 	out = append(out, '\r', '\n')
 	st.originReq = out
 	return out
@@ -530,7 +503,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	limit := dt.headerLimit()
 	buffered, _ := oc.br.Peek(oc.br.Buffered())
 	parsed, fields, ok := parseOriginResponseHeader(buffered, isHEAD, st.respFields[:0])
-	if !ok || int64(parsed.headerEnd+4) > limit || (st.addGzip && parsed.gzip) {
+	if !ok || int64(parsed.headerEnd+4) > limit {
 		c.serveReceived(st, oc, limit)
 		return
 	}

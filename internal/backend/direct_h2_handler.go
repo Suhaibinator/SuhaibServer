@@ -279,9 +279,6 @@ func (c *directH2Conn) serveReceived(st *h2Stream, oc *directConn, limit int64) 
 		stop:       func() bool { return st.activeOrigin.CompareAndSwap(oc, nil) },
 		keep:       !resp.Close,
 	}
-	if st.addGzip {
-		decodeImplicitGzip(resp)
-	}
 	proxy := *c.b.ReverseProxy
 	proxy.Director = func(*http.Request) {}
 	proxy.Transport = receivedResponse{resp}

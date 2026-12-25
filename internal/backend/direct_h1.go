@@ -68,7 +68,6 @@ type directH1Conn struct {
 	rbuf         []byte
 	originReqBuf []byte
 	outBuf       []byte
-	addedGzip    bool   // the current request asked for gzip on the client's behalf
 	host, uri    []byte // of the current request, in rbuf
 	trusted      bool   // the client is one of the backend's TrustedProxies
 
@@ -586,7 +585,7 @@ func (h *directH1Conn) serveLoop(b *Backend, remoteIP string) (handoff []byte) {
 		h.originReqBuf = sc.originReqBuf[:0]
 		h.outBuf = sc.outBuf[:0]
 
-		method, isHEAD, eligible := h.parseAndStageOriginReq(h.rbuf[:hdrEnd+4], fwdSuffix, dt.base.DisableCompression)
+		method, isHEAD, eligible := h.parseAndStageOriginReq(h.rbuf[:hdrEnd+4], fwdSuffix)
 		if !eligible || !b.servesHost(h.host) {
 			sc.originReqBuf = h.originReqBuf[:0]
 			sc.outBuf = h.outBuf[:0]
@@ -633,7 +632,7 @@ func (h *directH1Conn) serveLoop(b *Backend, remoteIP string) (handoff []byte) {
 // hop-by-hop header other than keep-alive, body framing or forwarding header from
 // a trusted proxy returns eligible=false so the raw bytes are handed off to
 // net/http.
-func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disableCompression bool) (method string, isHEAD bool, eligible bool) {
+func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte) (method string, isHEAD bool, eligible bool) {
 	end := len(raw) - 4
 	lineEnd := findCRLF(raw[:end+2])
 	if lineEnd < 0 {
@@ -648,8 +647,6 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 
 	dst := append(h.originReqBuf[:0], raw[:lineEnd+2]...)
 	hostCount := 0
-	hasAcceptEncoding := false
-	sawAcceptEncoding, sawRange := false, false
 	headersLimit := end + 2
 	numFields := 0
 
@@ -690,10 +687,6 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 				dst = append(dst, '\r', '\n')
 				continue
 			}
-		case 5:
-			if equalFoldLower(name, "range") {
-				sawRange = true
-			}
 		case 6:
 			if equalFoldLower(name, "expect") {
 				return "", false, false
@@ -718,13 +711,6 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 		case 14:
 			if equalFoldLower(name, "content-length") {
 				return "", false, false
-			}
-		case 15:
-			if equalFoldLower(name, "accept-encoding") {
-				sawAcceptEncoding = true
-				if len(val) > 0 {
-					hasAcceptEncoding = true
-				}
 			}
 		case 16:
 			if equalFoldLower(name, "proxy-connection") {
@@ -752,18 +738,6 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 
 	if hostCount != 1 {
 		return "", false, false
-	}
-	h.addedGzip = false
-	if !isHEAD && !hasAcceptEncoding && !disableCompression {
-		if sawAcceptEncoding {
-			return "", false, false // empty value: leave it to http.Transport
-		}
-		// Like http.Transport, ask for gzip on the client's behalf and
-		// decompress the reply, except for range requests.
-		if !sawRange {
-			h.addedGzip = true
-			dst = append(dst, implicitGzipLine...)
-		}
 	}
 
 	dst = append(dst, "X-Forwarded-Host: "...)
@@ -896,7 +870,7 @@ func (h *directH1Conn) exchangeAndWrite(dt *directTransport, method string, isHE
 	limit := dt.headerLimit()
 	buffered, _ := c.br.Peek(c.br.Buffered())
 	parsed, _, ok := parseOriginResponseHeader(buffered, isHEAD, nil)
-	if !ok || int64(parsed.headerEnd+4) > limit || (h.addedGzip && parsed.gzip) {
+	if !ok || int64(parsed.headerEnd+4) > limit {
 		return h.forwardSlowOriginResponse(dt, c, method, isHEAD, limit, altSvcLine)
 	}
 
@@ -1094,9 +1068,6 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 		}
 		_ = resp.Body.Close()
 		c.in.N = limit
-	}
-	if h.addedGzip {
-		decodeImplicitGzip(resp)
 	}
 	defer resp.Body.Close()
 

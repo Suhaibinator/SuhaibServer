@@ -254,10 +254,6 @@ immediately are limited, and a connection that keeps opening streams beyond
 the limit is closed with `ENHANCE_YOUR_CALM`. A client that sends control
 frames without reading the replies is disconnected once 10,000 are waiting.
 
-A GET without `Accept-Encoding` or `Range` is sent to the origin with
-`Accept-Encoding: gzip`, and a gzip response is decompressed for the client,
-as on the standard path.
-
 The standard proxy still handles uploads, upgrades and requests with
 hop-by-hop headers other than `Connection: keep-alive` and `Keep-Alive`, or with
 [client address headers](#client-address-headers) from a trusted proxy. An
@@ -396,6 +392,13 @@ Earlier versions guessed the `Content-Type` of responses without one. Clients
 now get them [as the origin sent them](http-versions.md#origin-connections). If
 they need a type, set it at the origin.
 
+Earlier versions asked origins for gzip if the client had not, and unpacked the
+response. Clients now get [the encoding that the origin
+chooses](http-versions.md#origin-connections) for their own request. This saves
+CPU time, but uncompressed responses take more bandwidth between the origin and
+the proxy. Check origins that send gzip without being asked, because clients that
+cannot unpack it no longer get help from the proxy.
+
 Log messages no longer contain addresses and hostnames, which are now in fields
 such as `remoteAddr`, `sni` and `origin`. Check filters and alerts that match the
 text. Connections that end before a ClientHello, such as port checks, are only
@@ -421,10 +424,12 @@ sets one and removes it when it stops. Several servers in one process share it, 
 the most detailed `LogLevel` among them.
 
 The server clones Go's default HTTP transport for each pool, preserving
-dial and HTTP/2 settings. If your application replaces `http.DefaultTransport`
-with a different implementation of `http.RoundTripper`, it retains control
-of pooling, proxies and timeouts. The two idle connection settings and
-`OriginResponseTimeout` then have no effect.
+dial and HTTP/2 settings. It turns off automatic gzip compression, which is
+[left to clients and origins](http-versions.md#origin-connections). If your
+application replaces `http.DefaultTransport` with a different implementation of
+`http.RoundTripper`, it retains control of pooling, proxies, compression and
+timeouts. The two idle connection settings and `OriginResponseTimeout` then have
+no effect.
 
 A `Proxy` function that your application sets on the default transport is kept
 and used for all origins. Do not return an HTTP proxy for plain HTTP origins, or

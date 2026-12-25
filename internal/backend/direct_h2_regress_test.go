@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strconv"
 	"strings"
@@ -981,23 +982,21 @@ func TestDirectH2IdleConnectionShrinks(t *testing.T) {
 	require.LessOrEqual(t, cap(d.nameBuf.b)+cap(d.valBuf.b), 32<<10)
 }
 
-// gzipOrigin compresses like a typical origin: only when asked to.
-func gzipOrigin(w http.ResponseWriter, r *http.Request) {
-	plain := bytes.Repeat([]byte("hello gzip "), 3000)
-	w.Header().Set("X-Saw-Encoding", fmt.Sprintf("%q", r.Header["Accept-Encoding"]))
-	w.Header().Set("Content-Type", "text/plain")
+// encodingOrigin sends the body and Content-Encoding that the path asks for, and
+// reports the Accept-Encoding it got.
+func encodingOrigin(w http.ResponseWriter, r *http.Request) {
 	var z bytes.Buffer
 	zw := gzip.NewWriter(&z)
-	_, _ = zw.Write(plain)
+	_, _ = zw.Write(bytes.Repeat([]byte("hello gzip "), 3000))
 	_ = zw.Close()
 	out := z.Bytes()
+	w.Header().Set("X-Saw-Encoding", fmt.Sprintf("%q", r.Header["Accept-Encoding"]))
+	w.Header().Set("Content-Type", "text/plain")
 	switch r.URL.Path {
 	case "/plain":
 		out = []byte("plain")
 	case "/gzip", "/gzip-chunked":
 		w.Header().Set("Content-Encoding", "gzip")
-	case "/gzip-upper":
-		w.Header().Set("Content-Encoding", "GZIP")
 	case "/gzip-empty":
 		w.Header().Set("Content-Encoding", "gzip")
 		out = nil
@@ -1009,7 +1008,9 @@ func gzipOrigin(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Encoding", "br")
 		out = []byte("not really br")
 	}
-	if r.URL.Path != "/gzip-chunked" {
+	if r.URL.Path == "/gzip-chunked" {
+		w.(http.Flusher).Flush()
+	} else {
 		w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 	}
 	if r.Method != http.MethodHead {
@@ -1017,24 +1018,44 @@ func gzipOrigin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Without Accept-Encoding, http.Transport asks for gzip and decompresses. The
-// direct paths must give the client and the origin the same exchange.
-func TestDirectImplicitGzip(t *testing.T) {
-	_, stdAddr, stdRoots := startBackendFor(t, gzipOrigin, backendOptions{standard: true})
-	dirB, dirAddr, dirRoots := startBackendFor(t, gzipOrigin, backendOptions{})
-	paths := []string{"/plain", "/gzip", "/gzip-chunked", "/gzip-upper", "/gzip-empty", "/gzip-304", "/br"}
+// Compression is between the client and the origin. The proxy does not ask for
+// it if the client did not, and passes on what the origin sends.
+func TestAcceptEncodingIsTheClients(t *testing.T) {
+	_, stdAddr, stdRoots := startBackendFor(t, encodingOrigin, backendOptions{standard: true})
+	dirB, dirAddr, dirRoots := startBackendFor(t, encodingOrigin, backendOptions{})
+	paths := []string{"/plain", "/gzip", "/gzip-chunked", "/gzip-empty", "/gzip-304", "/br"}
+	accepted := []struct {
+		header [][2]string
+		saw    string
+	}{
+		{nil, `[]`},
+		{[][2]string{{"range", "bytes=0-9"}}, `[]`},
+		{[][2]string{{"accept-encoding", ""}}, `[""]`},
+		{[][2]string{{"accept-encoding", "identity"}}, `["identity"]`},
+		{[][2]string{{"accept-encoding", "br, gzip"}}, `["br, gzip"]`},
+	}
+	// check compares a response with what the origin sends without a proxy.
+	check := func(t *testing.T, method, path, saw string, status int, header http.Header, body []byte) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		encodingOrigin(w, httptest.NewRequest(method, path, nil))
+		name := fmt.Sprintf("%s %s %s", method, path, saw)
+		require.Equal(t, w.Code, status, name)
+		require.Equal(t, saw, header.Get("X-Saw-Encoding"), name)
+		require.Equal(t, w.Header().Values("Content-Encoding"), header.Values("Content-Encoding"), name)
+		require.Equal(t, w.Header().Values("Content-Length"), header.Values("Content-Length"), name)
+		require.True(t, bytes.Equal(w.Body.Bytes(), body), name)
+	}
 
 	t.Run("h2", func(t *testing.T) {
 		stdC, dirC := newRawH2Client(t, stdAddr, stdRoots), newRawH2Client(t, dirAddr, dirRoots)
-		for _, extra := range [][][2]string{nil, {{"range", "bytes=0-9"}}, {ae}, {{"accept-encoding", "gzip"}}} {
+		for _, a := range accepted {
 			for _, method := range []string{"GET", "HEAD"} {
-				for _, p := range paths {
-					req := h2Req(method, p, extra...)
-					want, got := stdC.wait(stdC.send(req, true)), dirC.wait(dirC.send(req, true))
-					name := fmt.Sprintf("%s %s %v", method, p, extra)
-					require.Equal(t, want.status, got.status, name)
-					require.Equal(t, normalizeH2Header(t, want.header, false), normalizeH2Header(t, got.header, false), name)
-					require.True(t, bytes.Equal(want.body, got.body), name)
+				for _, path := range paths {
+					for _, c := range []*rawH2Client{stdC, dirC} {
+						r := c.wait(c.send(h2Req(method, path, a.header...), true))
+						check(t, method, path, a.saw, r.status, r.header, r.body)
+					}
 				}
 			}
 		}
@@ -1042,40 +1063,26 @@ func TestDirectImplicitGzip(t *testing.T) {
 		require.Zero(t, slow, "none of these may need the handler path")
 	})
 	t.Run("h1", func(t *testing.T) {
-		do := func(addr string, roots *x509.CertPool, method, path, extra string) (*http.Response, []byte) {
+		for addr, roots := range map[string]*x509.CertPool{stdAddr: stdRoots, dirAddr: dirRoots} {
 			conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
-			defer conn.Close()
-			_, err := io.WriteString(conn, method+" "+path+" HTTP/1.1\r\nHost: one.test\r\n"+extra+"\r\n")
-			require.NoError(t, err)
-			req, _ := http.NewRequest(method, "/", nil)
-			res, err := http.ReadResponse(bufio.NewReader(conn), req)
-			require.NoError(t, err)
-			body, err := io.ReadAll(res.Body)
-			require.NoError(t, err)
-			return res, body
-		}
-		for _, extra := range []string{"", "Range: bytes=0-9\r\n", "Accept-Encoding: gzip\r\n", "Accept-Encoding:\r\n"} {
-			for _, p := range paths {
-				want, wantBody := do(stdAddr, stdRoots, "GET", p, extra)
-				got, gotBody := do(dirAddr, dirRoots, "GET", p, extra)
-				name := p + " " + extra
-				require.Equal(t, want.StatusCode, got.StatusCode, name)
-				require.True(t, bytes.Equal(wantBody, gotBody), name)
-				for _, h := range []string{"X-Saw-Encoding", "Content-Encoding", "Content-Type"} {
-					require.Equal(t, want.Header.Values(h), got.Header.Values(h), name+h)
+			br := bufio.NewReader(conn)
+			for _, a := range accepted {
+				for _, method := range []string{"GET", "HEAD"} {
+					for _, path := range paths {
+						raw := method + " " + path + " HTTP/1.1\r\nHost: one.test\r\n"
+						for _, h := range a.header {
+							raw += h[0] + ": " + h[1] + "\r\n"
+						}
+						_, err := io.WriteString(conn, raw+"\r\n")
+						require.NoError(t, err)
+						res, err := http.ReadResponse(br, &http.Request{Method: method})
+						require.NoError(t, err)
+						body, err := io.ReadAll(res.Body)
+						require.NoError(t, err)
+						check(t, method, path, a.saw, res.StatusCode, res.Header, body)
+					}
 				}
 			}
-		}
-	})
-	t.Run("corrupt", func(t *testing.T) {
-		_, host, port := startRawOrigin(t, func(string) string {
-			return "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 10\r\n\r\nnot gzip!!"
-		})
-		for _, idle := range []int{0, 8} {
-			_, addr, roots := startBackend(t, host, port, backendOptions{standard: idle == 0})
-			c := newRawH2Client(t, addr, roots)
-			r := c.wait(c.send(h2Req("GET", "/"), true))
-			require.Truef(t, r.rst, "idle=%d: a corrupt body must not look complete", idle)
 		}
 	})
 }
