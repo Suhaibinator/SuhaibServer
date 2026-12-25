@@ -108,7 +108,9 @@ Adding the capability `NET_BIND_SERVICE` has no effect, because Docker does not 
 it on to unprivileged users. The program could have it as a file capability, but
 would then not start at all with `--cap-drop=ALL`. The server needs no capabilities,
 so this option is a good idea, and so are `--read-only` and
-`--security-opt=no-new-privileges`.
+`--security-opt=no-new-privileges`. With `--read-only`, automatic certificates need a
+[volume](acme.md#storage-in-a-container). Without one, the server starts and logs a
+warning, but gets no certificate.
 
 ## Configuration directory
 

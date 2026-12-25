@@ -101,12 +101,12 @@ The image starts SuhaibServer with `/etc/suhaibserver/config.yaml` by default. P
 
 #### Access to private keys
 
-The image does not run as root. Its user has the UID and GID 65532 and must be able to read your private keys. Give access to that group on the host, and do not make the keys readable by everyone.
+The image does not run as root. Its user has the UID and GID 65532 and must be able to read your private keys. Give access to that group on the host, for each key that your configuration names, and do not make the keys readable by everyone.
 
 ```bash
 CERTS_DIR=/etc/nginx/ssl
-sudo chgrp 65532 "$CERTS_DIR"/*.key
-sudo chmod 640 "$CERTS_DIR"/*.key
+sudo chgrp 65532 "$CERTS_DIR/example.com.key"
+sudo chmod 640 "$CERTS_DIR/example.com.key"
 ```
 
 If another program needs the group that the keys have now, or if the directory itself is closed to other users, see [file permissions](docs/docker.md#file-permissions). A renewed key needs the same access [again](docs/reload.md#replace-certificates). Storage for [automatic certificates](docs/acme.md#storage-in-a-container) must belong to UID 65532.

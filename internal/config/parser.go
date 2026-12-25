@@ -183,7 +183,7 @@ func LoadConfig(path string) (*Config, error) {
 
 // jsonToYAML rewrites what the YAML decoder rejects in valid JSON: "\/" and
 // surrogate pairs in strings, a tab before the document and a line break before
-// a colon. Other lines keep their numbers for error messages.
+// a colon. Only the last of these changes the line numbers in error messages.
 func jsonToYAML(data []byte) []byte {
 	out := make([]byte, 0, len(data))
 	for len(data) > 0 {

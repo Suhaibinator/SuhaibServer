@@ -35,7 +35,9 @@ Allow at least this much time before forcing a process exit during deployment.
 Docker and Compose kill a container after 10 seconds by default. Use
 `docker run --stop-timeout 35` or `stop_grace_period: 35s`, as in
 [docker-compose.yaml](../docker-compose.yaml). To stop the CLI without waiting any
-longer, send SIGINT or SIGTERM again.
+longer, send SIGINT or SIGTERM again. For the same reason, make sure that your setup
+sends the signal only once. For example, if systemd runs a script that passes SIGTERM
+on to the server, set `KillMode=mixed`.
 
 Completion hooks have the rest of the 30 seconds before their context is
 cancelled. This includes the hooks of WebSockets that end during this time.
