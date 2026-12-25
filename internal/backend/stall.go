@@ -53,6 +53,7 @@ type stallConn struct {
 	mu       sync.Mutex
 	deadline time.Time // set through SetWriteDeadline; zero if none
 	unsent   bool      // Close has left the socket to finish
+	finished bool      // finish has been called
 
 	closed atomic.Bool // set under mu
 }
@@ -76,11 +77,10 @@ func (c *stallConn) Close() error {
 		return net.ErrClosed
 	}
 	tcp, ok := c.Conn.(*net.TCPConn)
-	if !ok || unsentBytes(tcp) <= closingBytes || tcp.CloseWrite() != nil {
+	if !ok || c.finished || unsentBytes(tcp) <= closingBytes || tcp.CloseWrite() != nil {
 		return c.Conn.Close()
 	}
 	c.unsent = true
-	c.deadline = aLongTimeAgo
 	return tcp.SetDeadline(aLongTimeAgo) // ends reads and writes in progress
 }
 
@@ -88,6 +88,7 @@ func (c *stallConn) Close() error {
 // when ctx ends or when the client takes no data for limit.
 func (c *stallConn) finish(ctx context.Context) {
 	c.mu.Lock()
+	c.finished = true // A later Close closes the socket itself.
 	unsent := c.unsent
 	c.mu.Unlock()
 	if !unsent {

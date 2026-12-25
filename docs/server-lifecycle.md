@@ -23,8 +23,10 @@ Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
 On Linux, this includes responses over HTTP/1.1 and HTTP/2 that a slow client
-has yet to receive in full.
-Allow at least this much time before forcing a process exit during deployment.
+has yet to receive in full. A single client that has stopped reading is enough to
+take up all of this time. Allow at least this much time before forcing a process
+exit during deployment. `docker stop`, for example, waits only 10 seconds unless
+you set `--stop-timeout`, or `stop_grace_period` in Docker Compose.
 
 On cancellation the library returns `ctx.Err()` after shutdown. The CLI treats
 signal-driven cancellation as a successful exit. Startup and serving errors

@@ -194,6 +194,21 @@ func TestFinishGivesUp(t *testing.T) {
 	c.finish(ctx)
 }
 
+// A shutdown can close the connection when the one that serves it is done.
+func TestCloseAfterFinishClosesSocket(t *testing.T) {
+	client, server := tcpPair(t)
+	require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(512<<10))
+	c := &stallConn{Conn: server, limit: time.Hour}
+	_, err := c.Write(make([]byte, 256<<10))
+	require.NoError(t, err)
+	require.Greater(t, unsentBytes(server), closingBytes)
+	c.finish(t.Context())
+	require.NoError(t, c.Close())
+	require.ErrorIs(t, server.SetDeadline(time.Time{}), net.ErrClosed)
+	_, err = io.CopyN(io.Discard, client, 256<<10) // The system still sends it.
+	require.NoError(t, err)
+}
+
 // A client that is gone never acknowledges the end of an idle connection, which
 // should not keep the socket open for the whole time limit.
 func TestCloseDoesNotWaitForItself(t *testing.T) {
