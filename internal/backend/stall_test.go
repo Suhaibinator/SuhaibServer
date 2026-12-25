@@ -14,8 +14,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -255,6 +257,44 @@ func TestIdleClientH2(t *testing.T) {
 			}
 			within(t, testIdleTimeout, 10*time.Second, start)
 		}
+	})
+}
+
+// An idle connection can close just as a request arrives. GOAWAY tells the client
+// whether it can send the request again. An upload that GOAWAY covered waited for
+// its body forever: nobody read from the connection any more, not even to find out
+// that the client had left.
+func TestDirectH2IdleTimeoutDuringHeader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(func() { time.Sleep(time.Second) }) // The origin's server lingers, too.
+		var uploads atomic.Int32
+		p := startBubbleProxy(t, 8, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "POST" {
+				uploads.Add(1)
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+		})
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"))
+		h2.wait(h2.get("/"))
+		synctest.Wait()
+
+		// The server takes a stream from the pool just before it decodes a header.
+		sc, newStream := onlyH2Conn(t, p.b), h2StreamPool.New
+		defer func() { h2StreamPool.New = newStream }()
+		h2StreamPool.New = func() any {
+			sc.startGracefulShutdown() // as after ClientIdleTimeout
+			return newStream()
+		}
+		runtime.GC()
+		runtime.GC() // The pool is empty now.
+
+		id := h2.send(h2Req("POST", "/", ae), false)
+		_, ok := h2.waitGoAway()
+		require.True(t, ok)
+		_ = h2.conn.Close()
+		eventually(t, "the connection to end", func() bool { return len(h2Conns(p.b)) == 0 })
+		require.Less(t, h2.goAwayLast, id)
+		require.Zero(t, uploads.Load(), "the client can send it again")
 	})
 }
 
@@ -629,8 +669,9 @@ func TestClientReportsReadDataInSteps(t *testing.T) {
 	}
 }
 
-// Such a client can also have read megabytes from its socket into memory. It does
-// not read from the socket again before it has used them.
+// Such a client can also have read megabytes from its socket into memory, or into
+// a file like a proxy that buffers responses. It does not read from the socket
+// again before it has used them.
 func TestClientReadsAheadIntoMemory(t *testing.T) {
 	const limit, ahead = 30 * time.Second, 4 << 20
 	eachPath(t, func(t *testing.T, directIdle int) {
@@ -645,7 +686,28 @@ func TestClientReadsAheadIntoMemory(t *testing.T) {
 			_, _ = w.Write(body)
 		})
 		p.b.ClientStallTimeout = limit
-		client := func(path string) (*rawH2Client, *rawH2Resp) {
+		clientH1 := func(path string) *bufio.Reader {
+			conn := p.dial(t, "http/1.1")
+			fmt.Fprintf(conn, rawGet, path)
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			_, err = io.CopyN(io.Discard, br, ahead)
+			require.NoError(t, err)
+			return br
+		}
+		h1 := clientH1("/")
+		time.Sleep(5 * limit)
+		_, err := io.CopyN(io.Discard, h1, int64(len(body)-ahead))
+		require.NoError(t, err)
+
+		_ = clientH1("/endless")
+		start := time.Now()
+		<-ended
+		within(t, 7*limit, limit/stallChecks+time.Second, start)
+
+		clientH2 := func(path string) (*rawH2Client, *rawH2Resp) {
 			h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
 			h2.autoWindow = false
 			require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
@@ -655,25 +717,16 @@ func TestClientReadsAheadIntoMemory(t *testing.T) {
 			}
 			return h2, r
 		}
-		h2, r := client("/")
+		h2, r := clientH2("/")
 		time.Sleep(5 * limit)
 		for !r.done && h2.readFrame() {
 		}
 		require.True(t, bytes.Equal(body, r.body), "received %d bytes", len(r.body))
 
-		_, _ = client("/endless")
-		start := time.Now()
-		<-ended
-		within(t, 7*limit, limit/stallChecks+time.Second, start)
-
-		// Over HTTP/1.1, the client's system reports what has been read.
-		h1 := p.dial(t, "http/1.1")
-		fmt.Fprintf(h1, rawGet, "/endless")
-		_, err := io.CopyN(io.Discard, h1, ahead)
-		require.NoError(t, err)
+		_, _ = clientH2("/endless")
 		start = time.Now()
 		<-ended
-		within(t, limit, limit/stallChecks+time.Second, start)
+		within(t, 7*limit, limit/stallChecks+time.Second, start)
 	})
 }
 
@@ -685,6 +738,24 @@ func TestStallLimit(t *testing.T) {
 	require.Equal(t, 7*limit, stallLimit(limit, 16<<20))
 	require.Equal(t, 7*limit, stallLimit(limit, math.MaxInt64))
 	require.Equal(t, time.Duration(math.MaxInt64), stallLimit(math.MaxInt64, 16<<20))
+}
+
+// The data that uses up the first credit of a connection counts as well.
+func TestDefaultConnectionWindowExtendsStallTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := startBubbleProxy(t, 8, endlessOrigin(make(chan struct{}, 1)))
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+		h2.autoWindow = false
+		r := h2.resp(h2.get("/endless"))
+		for len(r.body) < h2DefaultWindow {
+			require.True(t, h2.readFrame())
+		}
+		start := time.Now()
+		for !r.done {
+			require.True(t, h2.readFrame())
+		}
+		within(t, testStallTimeout+7*time.Second, time.Second, start)
+	})
 }
 
 // Only the data that a client may have yet to read gives it more time, and not
@@ -752,7 +823,6 @@ func TestStallConnEndsOnTime(t *testing.T) {
 		client, server := net.Pipe()
 		defer client.Close()
 		c := &stallConn{Conn: server, limit: testStallTimeout}
-		c.activity.http2.Store(true)
 		c.sent.Store(5 * minReadRate)
 		start := time.Now()
 		_, err := c.Write([]byte("data"))

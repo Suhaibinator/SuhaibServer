@@ -43,38 +43,50 @@ func TestStalledConnDropsSendBuffer(t *testing.T) {
 }
 
 // The kernel reports space for more data only once a good part of the send
-// buffer is free. A slow client takes longer than the limit for that.
+// buffer is free. A slow client takes longer than the limit for that. If memory
+// for TCP is short, the kernel does not even accept more until then.
 func TestSlowClientWithLargeSendBuffer(t *testing.T) {
-	t.Parallel()
-	client, server := tcpPair(t)
-
 	const (
-		limit = 3 * time.Second // The client may have to wait for a busy CPU.
+		limit = 600 * time.Millisecond // with the time for unread data 4.2 s
 		size  = 16 << 20
 	)
-	c := &stallConn{Conn: server, limit: limit}
-	written := make(chan error, 1)
-	go func() {
-		_, err := c.Write(make([]byte, size))
-		written <- err
-	}()
-	buf := make([]byte, 32<<10)
-	stop := time.Now().Add(2 * limit)
-	n := 0
-	for time.Now().Before(stop) {
-		m, err := io.ReadFull(client, buf)
-		n += m
-		require.NoError(t, err)
-		time.Sleep(limit / 10)
+	for name, short := range map[string]bool{"space": false, "no space": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client, server := tcpPair(t)
+			c := &stallConn{Conn: server, limit: limit}
+			written := make(chan error, 1)
+			go func() {
+				_, err := c.Write(make([]byte, size))
+				written <- err
+			}()
+			if short {
+				eventually(t, "the send buffer to fill up", func() bool { return unsentBytes(server) > 1<<20 })
+				require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(1)) // as the kernel does
+			}
+			buf := make([]byte, 32<<10)
+			stop := time.Now().Add(10 * limit)
+			n := 0
+			for time.Now().Before(stop) {
+				m, err := io.ReadFull(client, buf)
+				n += m
+				require.NoError(t, err)
+				time.Sleep(limit / 2)
+			}
+			select {
+			case err := <-written:
+				t.Fatalf("write ended early: %v", err)
+			default:
+			}
+			if short {
+				require.NotZero(t, unsentBytes(server), "the kernel can have accepted more")
+				require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(1<<20))
+			}
+			_, err := io.CopyN(io.Discard, client, int64(size-n))
+			require.NoError(t, err)
+			require.NoError(t, <-written)
+		})
 	}
-	select {
-	case err := <-written:
-		t.Fatalf("write ended early: %v", err)
-	default:
-	}
-	_, err := io.CopyN(io.Discard, client, int64(size-n))
-	require.NoError(t, err)
-	require.NoError(t, <-written)
 }
 
 // The server has written a response long before a slow client has received it.
@@ -158,23 +170,23 @@ func closeUnsent(t *testing.T, limit time.Duration, n int) (client net.Conn, c *
 
 func TestFinishWaitsWhileClientReceives(t *testing.T) {
 	t.Parallel()
-	const size, limit = 256 << 10, 4 * time.Second
+	const size, limit = 320 << 10, 600 * time.Millisecond // with the time for unread data 4.2 s
 	client, c := closeUnsent(t, limit, size)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
 		c.finish(t.Context())
 	}()
-	require.NoError(t, client.SetDeadline(time.Now().Add(10*limit)))
+	require.NoError(t, client.SetDeadline(time.Now().Add(time.Minute)))
 	require.NoError(t, client.(*net.TCPConn).SetWriteBuffer(32<<10))
-	buf := make([]byte, size/16)
-	for range 16 { // in all longer than the limit
+	buf := make([]byte, size/20)
+	for range 20 { // in all 7 s
 		// A closed socket would answer with a reset, and one that nobody reads
 		// from would block the client.
 		_, _ = client.Write(make([]byte, 64<<10))
 		_, err := io.ReadFull(client, buf)
 		require.NoError(t, err)
-		time.Sleep(limit / 12)
+		time.Sleep(350 * time.Millisecond)
 	}
 	<-finished // although the client has not closed its side
 }
@@ -194,12 +206,11 @@ func TestFinishGivesUp(t *testing.T) {
 	c.finish(ctx)
 }
 
-// An HTTP/2 client can have data in memory that it reads before the rest.
+// A client can have data in memory that it reads before the rest.
 func TestFinishAllowsForUnreadData(t *testing.T) {
 	t.Parallel()
 	const size, limit = 256 << 10, 300 * time.Millisecond
 	client, c := closeUnsent(t, limit, size)
-	c.activity.http2.Store(true)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
@@ -218,10 +229,9 @@ func TestPatienceIgnoresSendBuffer(t *testing.T) {
 	_, server := tcpPair(t)
 	require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(2*size))
 	c := &stallConn{Conn: server, limit: time.Hour}
-	c.activity.http2.Store(true)
 	_, err := c.Write(make([]byte, size))
 	require.NoError(t, err)
-	require.Less(t, c.patience(), stallLimit(time.Hour, size/2))
+	require.Less(t, c.taken(), int64(size/2))
 }
 
 // A shutdown can close the connection when the one that serves it is done.

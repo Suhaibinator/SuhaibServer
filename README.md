@@ -140,7 +140,7 @@ docker compose up -d
 Pass a YAML or JSON file to `suhaibserver <config-file>`. Use the field names and capitalization in [config.example.yaml](config.example.yaml).
 
 - `SniSniffer` specifies `MaxReadSize` in bytes and a `Timeout` duration such as `5s`.
-- `ClientIdleTimeout` and `ClientStallTimeout` end connections that clients keep open without using them. Check them if a load balancer connects to SuhaibServer. See [client timeouts](docs/configuration.md#client-timeouts).
+- `ClientIdleTimeout` and `ClientStallTimeout` end connections that clients keep open without using them. Check them if a load balancer or another proxy connects to SuhaibServer. See [client timeouts](docs/configuration.md#client-timeouts).
 - `OriginResponseTimeout` limits how long an origin may take to start its response. It is off by default. See [origin response timeout](docs/configuration.md#origin-response-timeout).
 - `Backends` lists the hosts. Each entry has a `Hostname`, `TerminateTLS`, `OriginServer` and `OriginPort`.
 - For TLS termination, set `TlsCertFile`, `TlsKeyFile` and the origin protocol (`OriginScheme` of `http` or `https`).
