@@ -35,7 +35,8 @@ import (
 // this coalesces frames from many streams into large writes. When the buffer is
 // full, streams wait for their turn before they add to it. There is extra room
 // for those that have little to send, so that small responses and messages need
-// not wait for large responses. A stream with a large body that finds no write in
+// not wait for large responses. Streams share the client's connection-level credit
+// in the same way. A stream with a large body that finds no write in
 // progress becomes the flusher and sends its DATA frames from its own buffer,
 // after the pending ones. Either way, the TLS records of one pass share a socket
 // write (see corkConn). The reader never writes to or waits for the socket
@@ -73,7 +74,8 @@ const (
 	// Longer pieces that do not fill a frame have as much room of their own. If
 	// they waited for a turn each, their streams would get less than their share.
 	// They can also belong to a large response that arrives in chunks, and must
-	// not take the room of small ones.
+	// not take the room of small ones. Small ones get as much of the connection's
+	// flow-control credit ahead of the others as well.
 	h2StartBytes      = 64 << 10
 	h2ShortPiece      = 4 << 10
 	h2MaxPendingExtra = 16 << 10
@@ -200,9 +202,10 @@ type directH2Conn struct {
 	pending           []*h2Stream
 	headerBytes       int // sum over handlers and pending
 	connSendWindow    int64
-	maxSendWindow     int64       // highest connSendWindow so far
-	creditWait        h2WaitQueue // for connSendWindow
-	windowWait        []*h2Stream // for their own window, which has not grown since
+	maxSendWindow     int64          // highest connSendWindow so far
+	creditWait        [2]h2WaitQueue // for connSendWindow: h2RoomShort, and all others
+	creditAhead       int            // how much more of it short pieces have had, up to h2MaxPendingExtra
+	windowWait        h2WaitQueue    // for their own window, which has not grown since
 	peerInitWindow    int64
 	maxSendDelta      int64 // at least the highest sendDelta of any stream
 	peerMaxFrame      int
@@ -222,7 +225,7 @@ type directH2Conn struct {
 	workClosed        bool
 	largeBuffers      int       // in use by streams; at most h2MaxLargeBuffers
 	nextStall         time.Time // when to look for stalled streams, or zero
-	connCreditAt      time.Time // last connection credit while streams waited for any
+	connCreditAt      time.Time // last use of connection credit while streams waited for any
 
 	// Streams served by each path; read by tests and diagnostics.
 	fastStreams atomic.Uint64
@@ -646,10 +649,7 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
 		}
 		c.maxSendWindow = max(c.maxSendWindow, c.connSendWindow)
-		if !c.nextStall.IsZero() {
-			c.connCreditAt = time.Now()
-		}
-		c.creditWait.wakeFirst()
+		c.wakeCreditLocked()
 		return nil
 	}
 	st := c.streams[sid]
@@ -1283,8 +1283,8 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 }
 
 // h2WaitQueue holds the streams that wait for something they share, in the
-// order in which they came. Only the first one is woken, and wakes the next when
-// it leaves. Waking all of them each time would cost more than sending the data.
+// order in which they came. Only the first one is woken, and wakes the next once
+// it is gone. Waking all of them each time would cost more than sending the data.
 type h2WaitQueue []*h2Stream
 
 func (q h2WaitQueue) wakeFirst() {
@@ -1293,10 +1293,10 @@ func (q h2WaitQueue) wakeFirst() {
 	}
 }
 
-func (q *h2WaitQueue) leave(st *h2Stream) {
-	i := slices.Index(*q, st)
-	*q = slices.Delete(*q, i, i+1)
-	q.wakeFirst()
+func (q *h2WaitQueue) remove(st *h2Stream) {
+	if i := slices.Index(*q, st); i >= 0 {
+		*q = slices.Delete(*q, i, i+1)
+	}
 }
 
 // wakeStreamsLocked makes all streams check again what they wait for.
@@ -1358,7 +1358,8 @@ func (c *directH2Conn) waitRoomLocked(st *h2Stream) error {
 	}
 	c.roomWait = append(c.roomWait, st)
 	defer func() {
-		c.roomWait.leave(st)
+		c.roomWait.remove(st)
+		c.roomWait.wakeFirst()
 		if kind, ok := st.extraRoom(); ok {
 			c.wakeExtraLocked(kind)
 		}
@@ -1378,22 +1379,79 @@ func (c *directH2Conn) waitRoomLocked(st *h2Stream) error {
 	}
 }
 
+// spareCreditLocked returns how much of the connection's credit is left if each
+// stream that waits for it takes as much as one can send at a time.
+func (c *directH2Conn) spareCreditLocked() int64 {
+	waiting := len(c.creditWait[0]) + len(c.creditWait[1])
+	return c.connSendWindow - int64(waiting*h2LargeFrames*h2DataChunk)
+}
+
+// hasCreditLocked reports whether st, which wants to send up to want bytes, may
+// take credit of the connection now. Many clients grant little of it, 64 KiB for
+// all streams together. If there is not enough for all, streams take turns. Short
+// pieces go first, but only up to h2MaxPendingExtra ahead of the others.
+func (c *directH2Conn) hasCreditLocked(st *h2Stream, want int) bool {
+	if c.spareCreditLocked() >= int64(want) {
+		return true
+	}
+	kind, _ := st.extraRoom()
+	same, other := c.creditWait[kind], c.creditWait[1-kind]
+	return c.connSendWindow > 0 && (len(same) == 0 || same[0] == st) &&
+		(len(other) == 0 || (kind == h2RoomShort) == (c.creditAhead < h2MaxPendingExtra))
+}
+
+// wakeCreditLocked wakes the streams of which one may take credit now.
+func (c *directH2Conn) wakeCreditLocked() {
+	if c.connSendWindow > 0 {
+		c.creditWait[0].wakeFirst()
+		c.creditWait[1].wakeFirst()
+	}
+}
+
 // takeCreditLocked takes the flow-control credit there is for up to want bytes
 // in one DATA frame.
 func (c *directH2Conn) takeCreditLocked(st *h2Stream, want int) int {
-	n := min(int64(want), int64(c.peerMaxFrame), st.sendWindow(), c.connSendWindow)
-	if n <= 0 {
+	n := int(min(int64(want), int64(c.peerMaxFrame), st.sendWindow(), c.connSendWindow))
+	if n <= 0 || !c.hasCreditLocked(st, want) {
 		return 0
 	}
-	st.sendDelta -= n
-	c.connSendWindow -= n
+	if kind, _ := st.extraRoom(); kind == h2RoomShort {
+		c.creditAhead = min(c.creditAhead+n, h2MaxPendingExtra)
+	} else {
+		c.creditAhead = max(c.creditAhead-n, 0)
+	}
+	c.useCreditLocked(st, n)
+	return n
+}
+
+// useCreditLocked records that st sends n bytes.
+func (c *directH2Conn) useCreditLocked(st *h2Stream, n int) {
+	st.sendDelta -= int64(n)
+	c.connSendWindow -= int64(n)
+	if st.turn += n; st.turn >= h2DataChunk {
+		st.turn = 0
+	}
 	st.blockedSince = time.Time{}
-	return int(n)
+	if !c.nextStall.IsZero() {
+		c.connCreditAt = time.Now()
+	}
 }
 
 // acquireSendLocked waits for room in the pending output and flow-control
-// credit for up to want bytes.
+// credit for up to want bytes. A stream that waits for the connection's credit
+// keeps its place until it takes some. It then comes first until it has sent a
+// frame's worth: a client can grant two frames and a few bytes each time, and one
+// of three streams would otherwise get only those.
 func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
+	var queue *h2WaitQueue // in creditWait, if st is there
+	leave := func() {
+		if queue != nil {
+			queue.remove(st)
+			queue = nil
+			c.wakeCreditLocked()
+		}
+	}
+	defer leave()
 	for {
 		if err := c.waitRoomLocked(st); err != nil {
 			return 0, err
@@ -1411,17 +1469,23 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 		}
 		c.blockedLocked(st)
 		if st.sendWindow() <= 0 {
+			leave()
 			c.windowWait = append(c.windowWait, st)
 			st.cond.Wait()
-			if i := slices.Index(c.windowWait, st); i >= 0 {
-				c.windowWait = slices.Delete(c.windowWait, i, i+1)
-			}
+			c.windowWait.remove(st)
 		} else {
-			c.creditWait = append(c.creditWait, st)
-			for c.connSendWindow <= 0 && st.sendWindow() > 0 && c.sendErrLocked(st) == nil {
+			if queue == nil {
+				kind, _ := st.extraRoom()
+				queue = &c.creditWait[kind]
+				if st.turn > 0 {
+					*queue = slices.Insert(*queue, 0, st)
+				} else {
+					*queue = append(*queue, st)
+				}
+			}
+			for !c.hasCreditLocked(st, want) && c.sendErrLocked(st) == nil {
 				st.cond.Wait()
 			}
-			c.creditWait.leave(st)
 		}
 		if st.sendWindow() > 0 && c.connSendWindow > 0 {
 			st.blockedSince = time.Time{} // even if it has to wait for room now
@@ -1693,7 +1757,7 @@ func (c *directH2Conn) writeBody(b []byte, sid uint32, endStream bool) error {
 func (c *directH2Conn) sendBodyLocked(st *h2Stream, b []byte, endStream bool) error {
 	for len(b) > h2FrameHeaderLen {
 		rest := len(b) - h2FrameHeaderLen
-		n := int(min(int64(rest), st.sendWindow(), c.connSendWindow))
+		n := int(min(int64(rest), st.sendWindow(), c.spareCreditLocked()))
 		if c.flushing || n <= 0 || st.reset || c.closed || c.werr != nil {
 			// Queue one frame, or wait, or fail.
 			n = min(rest, h2DataChunk)
@@ -1703,8 +1767,7 @@ func (c *directH2Conn) sendBodyLocked(st *h2Stream, b []byte, endStream bool) er
 			b = b[n:]
 			continue
 		}
-		st.sendDelta -= int64(n)
-		c.connSendWindow -= int64(n)
+		c.useCreditLocked(st, n)
 		st.sent += int64(n)
 		fin := endStream && n == rest
 		if fin {

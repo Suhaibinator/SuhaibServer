@@ -202,6 +202,9 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	sc.connSendWindow = 1 << 20
+	// Another stream waits for credit, but there is enough for both.
+	sc.creditWait[h2RoomPart] = h2WaitQueue{{c: sc}}
+	defer func() { sc.creditWait[h2RoomPart] = nil }()
 	before := wc.writes.Load()
 	require.NoError(t, sc.appendHeadersLocked(st, []byte{0x88}, false))
 	require.NoError(t, sc.sendBodyLocked(st, buf, false))
