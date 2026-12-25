@@ -262,6 +262,18 @@ func TestReloadPermissionError(t *testing.T) {
 	if line := p.waitFor(t, "Configuration reloaded"); !strings.Contains(line, `"settingsChanged":false`) {
 		t.Errorf("got %q", line)
 	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`  - {Hostname: new.test, OriginServer: 127.0.0.1, OriginPort: "9"}`); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	p.signal(t, syscall.SIGHUP)
+	if line := p.waitFor(t, "Configuration reloaded"); !strings.Contains(line, `"settingsChanged":true`) {
+		t.Errorf("got %q", line)
+	}
 	p.signal(t, syscall.SIGTERM)
 	for p.lines.Scan() {
 	}
