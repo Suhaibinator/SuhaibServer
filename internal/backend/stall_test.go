@@ -201,7 +201,13 @@ func TestIdleClientH2(t *testing.T) {
 				start = time.Now()
 			}
 			for c.goAway == nil {
-				require.NoError(t, c.fr.WritePing(false, [8]byte{}))
+				if c.fr.WritePing(false, [8]byte{}) != nil {
+					// This client reads a frame per second. The server can have
+					// closed the connection by the time that it gets to GOAWAY.
+					for c.goAway == nil && c.readFrame() {
+					}
+					break
+				}
 				if !c.readFrame() {
 					break
 				}
