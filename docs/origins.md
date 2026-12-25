@@ -62,11 +62,21 @@ request headers. The proxy does not follow redirects for checks. Checks run
 on demand, time out after two seconds per member and cache results for five
 seconds. Concurrent HTTP requests share a pending check.
 
-An HTTP transport error marks the member unavailable for five seconds.
+If a connection to a member cannot be opened or its check fails, the member
+stays unavailable for five seconds. The next selection after that checks it
+again.
+
+If a member accepts the connection but the request then fails without a
+response, the proxy also sets the member aside for five seconds and prefers
+the others. This does not prove that the origin is down. One broken URL can
+cause it, or an idle connection that the origin closed just as it was reused.
+So if no other member is available, the next request checks this one again at
+once and uses it if the check passes. An upload that fails because of the
+client, such as one with a malformed chunk, does not count against the origin.
+
 The affected request can still receive a 502. Once dispatched, the proxy
 never replays the request against another member. Ordinary origin HTTP
-status codes pass through unchanged. The next selection after the cache
-interval checks the member again.
+status codes pass through unchanged.
 
 TCP pass-through selects a pool member per connection. The dial itself
 checks availability with a two-second timeout per candidate. A failed dial

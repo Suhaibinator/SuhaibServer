@@ -151,12 +151,25 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 		stopped <- fmt.Errorf("serve HTTP: %w", redirects.Serve(httpLn))
 	})
 	workers.Go(func() {
+		var delay time.Duration
 		for {
 			conn, err := httpsLn.Accept()
+			// Running out of file descriptors must not end the connections
+			// that hold them. Retry as http.Server does for plain HTTP.
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+				zap.S().Warnf("Accepting HTTPS connections: %v; retrying in %v", err, delay)
+				select {
+				case <-time.After(delay):
+					continue
+				case <-ctx.Done():
+				}
+			}
 			if err != nil {
 				stopped <- fmt.Errorf("accept HTTPS: %w", err)
 				return
 			}
+			delay = 0
 			workers.Go(func() {
 				routes.HandleConnectionContext(connections, conn)
 			})

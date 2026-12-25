@@ -6,10 +6,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -135,6 +139,80 @@ func TestServeStopsOnListenerFailure(t *testing.T) {
 				rebound.Close()
 			}
 		})
+	}
+}
+
+// exhaustedListener fails its first calls of Accept, as if the process had no
+// free file descriptors.
+type exhaustedListener struct {
+	net.Listener
+	fail     int32
+	calls    atomic.Int32
+	accepted chan struct{}
+}
+
+func (l *exhaustedListener) Accept() (net.Conn, error) {
+	if l.calls.Add(1) <= l.fail {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
+	}
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		close(l.accepted)
+	}
+	return conn, err
+}
+
+// serveExhausted returns a function that stops the server and checks how it ended.
+func serveExhausted(t *testing.T, fail int32) (*exhaustedListener, func()) {
+	plain := lifecycleListener(t)
+	secure := &exhaustedListener{Listener: lifecycleListener(t), fail: fail, accepted: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, plain, secure, newStaticRoutes(&Config{}, nil), time.Second) }()
+	return secure, func() {
+		t.Helper()
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("serve error = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not stop")
+		}
+	}
+}
+
+func TestServeSurvivesDescriptorExhaustion(t *testing.T) {
+	const fail = 6
+	start := time.Now()
+	ln, stop := serveExhausted(t, fail)
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ln.accepted:
+	case <-time.After(5 * time.Second):
+		t.Error("did not accept again")
+	}
+	conn.Close()
+	// It must not spin meanwhile. The first wait takes 5 ms, and each further
+	// one twice as long.
+	if waited, want := time.Since(start), 5*time.Millisecond*(1<<fail-1); waited < want {
+		t.Errorf("tried %d times in %v, want at least %v", fail, waited, want)
+	}
+	stop()
+}
+
+func TestServeStopsDuringDescriptorExhaustion(t *testing.T) {
+	ln, stop := serveExhausted(t, math.MaxInt32)
+	for deadline := time.Now().Add(5 * time.Second); ln.calls.Load() < 3 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	stop()
+	if calls := ln.calls.Load(); calls < 3 {
+		t.Errorf("tried only %d times", calls)
 	}
 }
 

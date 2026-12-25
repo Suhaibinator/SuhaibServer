@@ -1,7 +1,11 @@
 package backend
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,9 +16,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -210,10 +217,299 @@ func TestOriginSharedProbe(t *testing.T) {
 	o := newOriginPool([]config.OriginConfig{cfg}).members[0]
 	results := make(chan bool, 16)
 	for range cap(results) {
-		go func() { results <- o.available(t.Context(), http.DefaultTransport) }()
+		go func() { results <- o.available(t.Context(), http.DefaultTransport, false) }()
 	}
 	for range cap(results) {
 		require.True(t, <-results)
 	}
 	require.Equal(t, int32(1), checks.Load())
+}
+
+// Requests to one URL whose handler crashes must not turn away other clients.
+func TestBrokenURLLeavesPoolInService(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/broken" {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{
+		localOrigin(t, handler), localOrigin(t, handler),
+	}})
+	get := func(path string) int {
+		w := httptest.NewRecorder()
+		b.ReverseProxy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w.Code
+	}
+	for range 3 {
+		require.Equal(t, http.StatusBadGateway, get("/broken"))
+		require.Equal(t, http.StatusBadGateway, get("/broken"))
+		require.Equal(t, http.StatusOK, get("/"))
+		require.Equal(t, http.StatusOK, get("/"))
+	}
+}
+
+// A real transport must report a refused connection as a failed dial.
+func TestDeadOriginIsNotSuspect(t *testing.T) {
+	s := httptest.NewServer(http.NotFoundHandler())
+	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{originAt(t, s.Listener.Addr().String())}})
+	b.SetOriginTransport(&http.Transport{DisableKeepAlives: true})
+	get := func() string {
+		w := httptest.NewRecorder()
+		b.ReverseProxy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		return w.Body.String()
+	}
+	require.Equal(t, "404 page not found\n", get())
+	s.Close()
+	require.Contains(t, get(), "dial tcp")
+	require.False(t, b.origins.fallback.members[0].suspect)
+	require.Equal(t, "no healthy origins\n", get())
+}
+
+// controlledOrigin is a pool with one member. The test decides how it answers.
+type controlledOrigin struct {
+	*originRouter
+	check  func() int // status of the health check
+	reply  error      // what a request fails with, if anything
+	checks int
+}
+
+func newControlledOrigin() *controlledOrigin {
+	c := &controlledOrigin{originRouter: newOriginRouter(config.BackendConfig{Origins: []config.OriginConfig{
+		{OriginServer: "origin", OriginPort: "80", HealthCheckPath: "/ready"},
+	}})}
+	c.check = func() int { return http.StatusOK }
+	c.transport = forwardTransport(func(r *http.Request) (*http.Response, error) {
+		res := &http.Response{Request: r, Body: http.NoBody, StatusCode: http.StatusOK}
+		if r.URL.Path == "/ready" {
+			c.checks++
+			res.StatusCode = c.check()
+		} else if c.reply != nil {
+			return nil, c.reply
+		}
+		return res, nil
+	})
+	return c
+}
+
+func (c *controlledOrigin) get() error {
+	_, err := c.RoundTrip(httptest.NewRequest(http.MethodGet, "http://origin/", nil))
+	return err
+}
+
+func TestOriginFailureRecovery(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("refused")}
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}
+	for _, tc := range []struct {
+		name   string
+		reply  error
+		status int  // of checks after the failure
+		wait   bool // whether the member stays aside
+	}{
+		{"reset", reset, http.StatusOK, false},
+		{"closed", io.EOF, http.StatusOK, false},
+		{"reset_then_unhealthy", reset, http.StatusServiceUnavailable, true},
+		{"dial", refused, http.StatusOK, true},
+		{"dial_wrapped", fmt.Errorf("transport: %w", refused), http.StatusOK, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newControlledOrigin()
+				require.NoError(t, c.get())
+				require.Equal(t, 1, c.checks)
+				c.reply = tc.reply
+				require.ErrorIs(t, c.get(), tc.reply)
+				c.reply, c.check = nil, func() int { return tc.status }
+				if tc.wait {
+					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
+					checks := c.checks
+					c.fallback.members[0].markFailed(false) // an older request ends
+					time.Sleep(healthInterval - 1)
+					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
+					require.Equal(t, checks, c.checks, "checked again before its time")
+					time.Sleep(1)
+					c.check = func() int { return http.StatusOK }
+				}
+				checks := c.checks
+				require.NoError(t, c.get())
+				require.NoError(t, c.get())
+				require.Equal(t, checks+1, c.checks)
+			})
+		})
+	}
+}
+
+// Every request that finds only a suspect member waits for the same check.
+func TestSuspectOriginSharedCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		meanwhile func(*origin)
+		want      error
+	}{
+		{"healthy", http.StatusOK, func(*origin) {}, nil},
+		{"unhealthy", http.StatusServiceUnavailable, func(*origin) {}, errNoHealthyOrigins},
+		{"older_request_fails", http.StatusOK, func(o *origin) { o.markFailed(false) }, nil},
+		{"dial_fails", http.StatusOK, func(o *origin) { o.markFailed(true) }, errNoHealthyOrigins},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newControlledOrigin()
+				require.NoError(t, c.get())
+				c.reply = io.EOF
+				require.Error(t, c.get())
+				c.reply = nil
+
+				finish := make(chan struct{})
+				c.check = func() int { <-finish; return tc.status }
+				results := make(chan error, 8)
+				for range cap(results) {
+					go func() { results <- c.get() }()
+				}
+				synctest.Wait()
+				require.Empty(t, results, "a request did not wait for the check")
+				tc.meanwhile(c.fallback.members[0])
+				close(finish)
+				for range cap(results) {
+					require.Equal(t, tc.want, <-results)
+				}
+				require.Equal(t, 2, c.checks)
+			})
+		})
+	}
+}
+
+// An upload that the client breaks off or garbles fails in the transport like an
+// origin error, but the origin did nothing wrong.
+func TestFailedUploadLeavesOriginInService(t *testing.T) {
+	for _, scheme := range []string{"http", "https"} {
+		origin := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			if want := map[string]int{"http": 1, "https": 2}[scheme]; r.ProtoMajor != want {
+				t.Errorf("request to %s origin used %s", scheme, r.Proto)
+			}
+			io.Copy(io.Discard, r.Body)
+		}))
+		if scheme == "https" {
+			origin.EnableHTTP2 = true
+			origin.StartTLS()
+		} else {
+			origin.Start()
+		}
+		t.Cleanup(origin.Close)
+		cfg := originAt(t, origin.Listener.Addr().String())
+		cfg.OriginScheme = scheme
+		b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{cfg}})
+		b.SetOriginTransport(origin.Client().Transport)
+		member := b.origins.fallback.members[0]
+		tcp, udp, roots := serveLocalBackend(t, b)
+
+		for proto, upload := range map[string]func(t *testing.T) int{
+			"h1": func(t *testing.T) int {
+				conn := dialDirectH1TLS(t, tcp, roots, "http/1.1")
+				_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: one.test\r\nTransfer-Encoding: chunked\r\n\r\nnot a chunk\r\n")
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				return resp.StatusCode
+			},
+			"h2": func(t *testing.T) int {
+				c := newRawH2Client(t, tcp, roots)
+				id := c.send(h2Req("POST", "/", [2]string{"content-length", "100"}), false)
+				require.NoError(t, c.fr.WriteData(id, true, []byte("short")))
+				return c.wait(id).status
+			},
+			"h3": func(t *testing.T) int {
+				tr := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "one.test"}}
+				defer tr.Close()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+udp, strings.NewReader("short"))
+				require.NoError(t, err)
+				req.ContentLength = 100
+				resp, err := tr.RoundTrip(req)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				return resp.StatusCode
+			},
+		} {
+			t.Run(proto+"_to_"+scheme, func(t *testing.T) {
+				expireOrigins(b.origins.fallback)
+				require.Equal(t, http.StatusBadGateway, upload(t))
+				member.mu.Lock()
+				defer member.mu.Unlock()
+				require.True(t, member.healthy)
+			})
+		}
+	}
+}
+
+// serveLocalBackend serves b over TLS on a TCP address and over QUIC on a UDP address.
+func serveLocalBackend(t *testing.T, b *Backend) (tcp, udp string, roots *x509.CertPool) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go b.HandleContext(t.Context(), c, "one.test")
+		}
+	}()
+	s := &http3.Server{Handler: b.HTTP3Handler(t.Context()), TLSConfig: http3.ConfigureTLSConfig(b.InboundTLSConfig.Clone())}
+	go s.Serve(pc)
+	t.Cleanup(func() { s.Close() })
+	pem, err := os.ReadFile(b.TLSCertFile)
+	require.NoError(t, err)
+	roots = x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(pem))
+	return ln.Addr().String(), pc.LocalAddr().String(), roots
+}
+
+type uploadBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *uploadBody) Close() error { b.closed = true; return nil }
+
+// Transports decide by the body's type and length how to frame and retry a
+// request, so watching the body for errors must not hide either.
+func TestPooledOriginPreservesBody(t *testing.T) {
+	router := warmedOriginRouter(config.OriginConfig{OriginServer: "origin-b", OriginPort: "80"})
+	var got *http.Request
+	router.transport = forwardTransport(func(r *http.Request) (*http.Response, error) {
+		got = r
+		if r.Body != nil {
+			defer r.Body.Close()
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				return nil, err
+			}
+		}
+		return &http.Response{Request: r, Body: http.NoBody, StatusCode: http.StatusOK}, nil
+	})
+	for _, body := range []io.ReadCloser{nil, http.NoBody} {
+		for range router.fallback.members {
+			req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
+			req.Body = body
+			_, err := router.RoundTrip(req)
+			require.NoError(t, err)
+			require.Equal(t, body, got.Body)
+		}
+	}
+	for _, length := range []int64{-1, 5} {
+		body := &uploadBody{Reader: io.MultiReader(strings.NewReader("part"), iotest.ErrReader(io.ErrClosedPipe))}
+		req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
+		req.Body, req.ContentLength = body, length
+		_, err := router.RoundTrip(req)
+		require.Equal(t, io.ErrClosedPipe, err, "clients and hooks see the original error")
+		require.Equal(t, length, got.ContentLength)
+		require.True(t, body.closed)
+		require.Same(t, body, req.Body)
+		// HTTP/2 transports can also return it later, from the response body.
+		_, err = got.Body.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	}
 }
