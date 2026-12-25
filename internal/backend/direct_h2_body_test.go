@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -203,8 +204,8 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 	defer sc.mu.Unlock()
 	sc.connSendWindow = 1 << 20
 	// Another stream waits for credit, but there is enough for both.
-	sc.creditWait[h2RoomPart] = h2WaitQueue{{c: sc}}
-	defer func() { sc.creditWait[h2RoomPart] = nil }()
+	sc.creditWait[1] = h2WaitQueue{{c: sc}}
+	defer func() { sc.creditWait[1] = nil }()
 	before := wc.writes.Load()
 	require.NoError(t, sc.appendHeadersLocked(st, []byte{0x88}, false))
 	require.NoError(t, sc.sendBodyLocked(st, buf, false))
@@ -219,9 +220,17 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 }
 
 // h2MaxUnread limits the pending output of the tests below. The stream that uses
-// up the normal room, or one kind of extra room, may exceed it by a frame and, at
-// the start of a response, its header block.
-const h2MaxUnread = h2MaxPendingWrite + 2*h2MaxPendingExtra + 3*h2MinMaxFrameSize + 4096
+// up the room for one kind of output may exceed it by a frame and, at the start of
+// a response, its header block.
+const h2MaxUnread = h2Kinds*(h2MaxPendingWrite+h2MinMaxFrameSize) + 4096
+
+// h2NoRoom is directH2Conn.pendingOutput when there is no room for anything.
+var h2NoRoom = [h2Kinds]int{h2MaxPendingWrite, h2MaxPendingWrite, h2MaxPendingWrite}
+
+// roomWaiters returns the streams that wait for room in the pending output.
+func roomWaiters(sc *directH2Conn) []*h2Stream {
+	return slices.Concat(sc.roomWait[:]...)
+}
 
 // While the client does not read, streams wait instead of queuing output, and a
 // reset takes effect. Everything resumes once the client reads again.
@@ -269,13 +278,14 @@ func TestDirectH2UnreadBodiesAreBounded(t *testing.T) {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
 				return sc.maxClientStreamID == ids[streams-1] && len(sc.wbuf) >= h2MaxPendingWrite &&
-					sc.handlers == len(sc.roomWait)+writing
+					sc.handlers == len(roomWaiters(sc))+writing
 			})
 			sc.mu.Lock()
-			pending, waiting, connected := len(sc.wbuf), len(sc.roomWait), 0
+			waiters := roomWaiters(sc)
+			pending, waiting, connected := len(sc.wbuf), len(waiters), 0
 			var canceled uint32
 			if waiting > 0 {
-				canceled = sc.roomWait[waiting-1].id
+				canceled = waiters[waiting-1].id
 			}
 			for _, st := range sc.streams {
 				if st.activeOrigin.Load() != nil {
@@ -293,7 +303,7 @@ func TestDirectH2UnreadBodiesAreBounded(t *testing.T) {
 			eventually(t, "the stream to be reset and its handler to end", func() bool {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
-				return sc.streams[canceled] == nil && len(sc.roomWait) == waiting-1
+				return sc.streams[canceled] == nil && len(roomWaiters(sc)) == waiting-1
 			})
 			gate.hold(false)
 			for i, id := range ids {
@@ -304,7 +314,7 @@ func TestDirectH2UnreadBodiesAreBounded(t *testing.T) {
 			eventually(t, "every stream to finish", func() bool {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
-				return sc.handlers == 0 && sc.largeBuffers == 0 && len(sc.roomWait) == 0
+				return sc.handlers == 0 && sc.largeBuffers == 0 && len(roomWaiters(sc)) == 0
 			})
 		})
 	}
