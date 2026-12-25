@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -375,10 +374,10 @@ func TestDirectH1GracefulAndForcedShutdown(t *testing.T) {
 	require.NoError(t, <-shutdownErr)
 
 	// Late handoff returns ErrServerClosed.
-	left, right := net.Pipe()
-	defer left.Close()
-	defer right.Close()
-	require.True(t, errors.Is(b.HandleContext(t.Context(), left, "one.test"), http.ErrServerClosed))
+	client, late := pipePair() // With an address, or net/http would get it.
+	defer client.Close()
+	defer late.Close()
+	require.ErrorIs(t, b.HandleContext(t.Context(), late, "one.test"), http.ErrServerClosed)
 }
 
 func TestDirectH1OriginRetryBadGatewayAndTruncated(t *testing.T) {

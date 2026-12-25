@@ -363,7 +363,7 @@ func appendCanonicalKey(dst, lower []byte) []byte {
 // the same form net/http's HTTP/2 path produces through
 // writeBodylessOriginRequest: request line, Host, User-Agent, then the
 // remaining fields sorted by canonical key with the forwarding headers.
-func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
+func (st *h2Stream) stageOriginRequest(ip []byte) {
 	// First pass: canonical keys and the joined cookie value go into canon,
 	// which is not appended to afterwards, so later slices stay valid.
 	canon := st.canon[:0]
@@ -474,7 +474,6 @@ func (st *h2Stream) stageOriginRequest(ip []byte) []byte {
 	}
 	out = append(out, '\r', '\n')
 	st.originReq = out
-	return out
 }
 
 func bodyAllowedForStatus(code int) bool {
