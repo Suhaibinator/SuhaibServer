@@ -168,6 +168,59 @@ func TestClientCannotRemoveForwardingHeaders(t *testing.T) {
 	}
 }
 
+// Proxies such as HAProxy pass on what their clients list in Connection. That
+// must not remove what a trusted proxy says about those clients.
+func TestConnectionKeepsHeadersOfTrustedProxies(t *testing.T) {
+	said := http.Header{
+		"Forwarded":         {"for=203.0.113.7;host=www.test"},
+		"X-Forwarded-For":   {"203.0.113.7, 127.0.0.1"}, // the last one is appended
+		"X-Forwarded-Host":  {"www.test"},
+		"X-Forwarded-Proto": {"http"},
+		"X-Real-Ip":         {"203.0.113.7"},
+	}
+	const fields = "Forwarded: for=203.0.113.7;host=www.test\r\nX-Forwarded-For: 203.0.113.7\r\n" +
+		"X-Forwarded-Host: www.test\r\nX-Forwarded-Proto: http\r\nX-Real-IP: 203.0.113.7\r\n" +
+		// The trusted proxy does not know these, so they are from its client.
+		"X-Original-Remote-Ip: 6.6.6.6\r\nX_Real_IP: 6.6.6.6\r\nX-Forwarded_For: 6.6.6.6\r\nX_Forwarded_Host: evil.test\r\n" +
+		"X-Hop: 1\r\nX_hop: 1\r\nX-Real-Ips: 1\r\nX-Forwarded-Port: 1\r\nX-End: 1\r\n"
+
+	names := []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Original-Remote-Ip", "X-Real-IP"}
+	// Each entry has the lines of Connection for one request.
+	lists := [][]string{names, {strings.Join(names, ",")}, {"close, " + strings.Join(names, " ,\t"), "x-real-ip"}}
+	for _, name := range names {
+		underscores := strings.ReplaceAll(name, "-", "_")
+		lists = append(lists, []string{name}, []string{"keep-alive", strings.ToLower(name)}, []string{"X-Hop, " + strings.ToUpper(name)},
+			[]string{underscores}, []string{underscores + ", " + name})
+	}
+	for client, trusted := range map[string][]string{"trusted": {"127.0.0.1"}, "untrusted": nil} {
+		cfg := forwardingBackends(t, func(rc hooks.RequestCtx) {
+			h := rc.Req.Header
+			h.Set("X-Seen", h.Get("X-Real-IP")+"|"+h.Get("X-Forwarded-For")+"|"+h.Get("Forwarded"))
+		})
+		cfg.TrustedProxies = trusted
+		p := startConfigProxy(t, cfg)
+		for _, host := range []string{"standard.test", "direct.test", "policy.test", "hook.test"} {
+			t.Run(client+"/"+host, func(t *testing.T) {
+				want, seen := with(forwarded(host), http.Header{"X-End": {"1"}}), "127.0.0.1||"
+				if trusted != nil {
+					want, seen = with(want, said), "203.0.113.7|203.0.113.7|for=203.0.113.7;host=www.test"
+				}
+				if host == "hook.test" {
+					want.Set("X-Seen", seen)
+				}
+				for _, list := range lists {
+					// Everything else that is listed is still removed.
+					request := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: identity\r\nConnection: %s\r\n%sConnection: x-hop, X_Hop\r\nConnection: X-Real-IPs,X-Forwarded-Port, X-Seen\r\n\r\n",
+						host, strings.Join(list, "\r\nConnection: "), fields)
+					require.Equal(t, http.StatusOK, p.sendHeader(t, host, request), request)
+					require.Equal(t, want, p.lastHeader(), request)
+				}
+			})
+		}
+		hooks.ResetRegistryForTesting() // for the next proxy
+	}
+}
+
 // Another proxy knows more about the client than this one can see.
 func TestTrustedProxies(t *testing.T) {
 	cfg := forwardingBackends(t, func(hooks.RequestCtx) {})
@@ -177,8 +230,11 @@ func TestTrustedProxies(t *testing.T) {
 		// Whatever the trusted proxy leaves out is as for any other client.
 		require.Equal(t, forwarded(host), p.ask(t, tr, host, method, nil))
 		require.Equal(t, forwarded(host), p.ask(t, tr, host, method, http.Header{
-			"X-Real-Ip": {""}, "X-Forwarded-Host": {""}, "X-Forwarded-Proto": {""},
+			"Forwarded": {""}, "X-Forwarded-For": {"", ""}, "X-Real-Ip": {""}, "X-Forwarded-Host": {""}, "X-Forwarded-Proto": {""},
 		}))
+		// Here, the empty line can be from the client of the trusted proxy.
+		added := p.ask(t, tr, host, method, http.Header{"X-Forwarded-For": {"", "203.0.113.7"}})
+		require.Equal(t, []string{", 203.0.113.7, 127.0.0.1"}, added["X-Forwarded-For"])
 
 		sent := http.Header{
 			"Forwarded":         {"for=203.0.113.7;host=www.test"},
