@@ -205,6 +205,7 @@ type directH2Conn struct {
 	workClosed        bool
 	largeBuffers      int       // in use by streams; at most h2MaxLargeBuffers
 	nextStall         time.Time // when to look for stalled streams, or zero
+	connCreditAt      time.Time // last connection credit while streams waited for any
 
 	// Streams served by each path; read by tests and diagnostics.
 	fastStreams atomic.Uint64
@@ -625,6 +626,9 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		c.connSendWindow += inc
 		if c.connSendWindow > h2MaxWindow {
 			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
+		}
+		if !c.nextStall.IsZero() {
+			c.connCreditAt = time.Now()
 		}
 		c.flowCond.Broadcast()
 		return nil

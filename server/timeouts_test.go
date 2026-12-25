@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,16 +27,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type pipeListener chan net.Conn
-
-func (l pipeListener) Accept() (net.Conn, error) {
-	if c, ok := <-l; ok {
-		return c, nil
-	}
-	return nil, net.ErrClosed
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
 }
-func (l pipeListener) Close() error   { return nil }
-func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// closeNotifier tells when the server closes a connection.
+type closeNotifier struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *closeNotifier) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
 
 func TestPlainHTTPTimeouts(t *testing.T) {
 	const request = " / HTTP/1.1\r\nHost: example.com\r\n"
@@ -53,19 +81,17 @@ func TestPlainHTTPTimeouts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				routes := newStaticRoutes(&Config{}, map[string]*backend.Backend{"example.com": {}})
-				srv := newRedirectServer(routes, "443")
-				closed := make(chan struct{})
-				srv.ConnState = func(_ net.Conn, s http.ConnState) {
-					if s == http.StateClosed {
-						close(closed)
-					}
-				}
-				ln := make(pipeListener)
-				go func() { _ = srv.Serve(ln) }()
-				defer close(ln)
+				ctx, cancel := context.WithCancel(t.Context())
+				plain, stopped := newPipeListener(), make(chan error, 1)
+				go func() { stopped <- serve(ctx, plain, newPipeListener(), routes, time.Second) }()
+				defer func() {
+					cancel()
+					require.ErrorIs(t, <-stopped, context.Canceled)
+				}()
 				client, server := net.Pipe()
 				defer client.Close()
-				ln <- server
+				conn := &closeNotifier{Conn: server, closed: make(chan struct{})}
+				plain.conns <- conn
 				start := time.Now()
 				_, err := io.WriteString(client, tc.send)
 				require.NoError(t, err)
@@ -73,7 +99,7 @@ func TestPlainHTTPTimeouts(t *testing.T) {
 					go func() { _, _ = io.Copy(io.Discard, client) }()
 				}
 				select {
-				case <-closed:
+				case <-conn.closed:
 				case <-time.After(time.Hour):
 				}
 				// net/http waits half a second for the client's end.
@@ -86,9 +112,18 @@ func TestPlainHTTPTimeouts(t *testing.T) {
 // The limits themselves are covered in internal/backend with fake time. These
 // tests check that the settings apply to connections of every protocol.
 func TestClientTimeoutSettings(t *testing.T) {
-	ended := make(chan struct{}, 1)
+	const streams = 5
+	hosts, protos := []string{"standard.test", "direct.test"}, []string{"h1", "h2", "h3"}
+	ended := map[string]chan struct{}{} // by path of an endless response
+	for _, host := range hosts {
+		for _, proto := range protos {
+			ended["/"+host+"/"+proto] = make(chan struct{}, streams)
+		}
+	}
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/endless" {
+		ended := ended[r.URL.Path]
+		if ended == nil {
+			_, _ = io.WriteString(w, "ok")
 			return
 		}
 		buf := make([]byte, 64<<10)
@@ -110,23 +145,32 @@ func TestClientTimeoutSettings(t *testing.T) {
 			{Hostname: "direct.test", OriginServer: host, OriginPort: port, DirectHTTPMaxIdle: 8},
 		},
 	})
-	for _, host := range []string{"standard.test", "direct.test"} {
-		for _, proto := range []string{"h1", "h2", "h3"} {
+	for _, host := range hosts {
+		for _, proto := range protos {
 			t.Run(host+"/"+proto, func(t *testing.T) {
 				tr := p.transport(t, host, proto)
 				if tr, ok := tr.(*http3.Transport); ok {
 					tr.QUICConfig = &quic.Config{MaxStreamReceiveWindow: 64 << 10, InitialStreamReceiveWindow: 64 << 10}
 				}
-				req, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+p.secure+"/endless", nil)
-				require.NoError(t, err)
-				req.Host = host
-				resp, err := tr.RoundTrip(req)
-				require.NoError(t, err)
-				defer resp.Body.Close()
-				select {
-				case <-ended:
-				case <-time.After(30 * time.Second):
-					t.Fatal("the response still holds its origin connection")
+				get := func(path string) io.ReadCloser {
+					req, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+p.secure+path, nil)
+					require.NoError(t, err)
+					req.Host = host
+					resp, err := tr.RoundTrip(req)
+					require.NoError(t, err)
+					return resp.Body
+				}
+				path := "/" + host + "/" + proto
+				for range streams {
+					defer get(path).Close()
+				}
+				// Small responses on the same connection make no difference.
+				for deadline := time.Now().Add(30 * time.Second); len(ended[path]) < streams; time.Sleep(10 * time.Millisecond) {
+					require.True(t, time.Now().Before(deadline), "%d responses still hold origin connections", streams-len(ended[path]))
+					body := get("/")
+					_, err := io.Copy(io.Discard, body)
+					require.NoError(t, err)
+					require.NoError(t, body.Close())
 				}
 				if proto == "h3" {
 					return

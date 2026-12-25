@@ -34,7 +34,8 @@ CLI cannot resolve hook handlers from an embedding application.
 | `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
-Setting a sniffer field or a client timeout to zero selects its default.
+Setting a sniffer field or a client timeout to zero selects its default. To
+have no client timeout in practice, set a very long one, such as `8760h`.
 Listener port `"0"` lets the OS choose an ephemeral port. Other listener ports
 must differ. An origin requires a host and port in the range 1–65535. Omit URL
 schemes, paths and ports from `OriginServer`.
@@ -50,12 +51,23 @@ using them. A [reload](reload.md) applies changes to new connections.
   SuhaibServer, set it higher than the time for which that proxy keeps idle
   connections. Otherwise, requests can fail now and then because the connection
   closes just as they are sent.
+
+  The time starts when the server has passed the last response to the operating
+  system, which can hold several megabytes for a slow client. On Linux, the
+  server then waits for the client to receive the rest, as long as some of it
+  moves within `ClientStallTimeout`. On other systems, an HTTP/2 client that needs
+  longer than `ClientIdleTimeout` for the rest can lose it.
 - `ClientStallTimeout` applies while response data waits for a client that takes
   none of it. If the client has stopped reading, the connection closes. Over
   HTTP/2 and HTTP/3, a client can also hold back a single response, and only
-  that response ends. Raise the setting for clients that pause downloads for
-  longer, such as media players or a restore that reads from the network. Below
-  a minute, it can cut off clients with very slow connections.
+  that response ends. It does not end while the client keeps taking data of
+  another response of more than 4 KB on the same connection, because that one
+  may just go first. [Direct HTTP forwarding](#direct-http-forwarding) over
+  HTTP/2 can tell the difference and spares only responses that wait for others.
+
+  Raise the setting for clients that pause downloads for longer, such as media
+  players or a restore that reads from the network. Up to 16 KB must get through
+  within this time, so less than a minute can cut off very slow connections.
 
 Neither limits the total time. Long downloads continue as long as the client
 reads, and event streams, WebSockets and gRPC streams can be quiet for any
@@ -63,7 +75,8 @@ time. TCP pass-through has no such limits.
 
 Some limits are fixed. A TLS handshake and an HTTP/1.1 request header have 10
 seconds each. An HTTP/3 connection closes after a minute without requests, or
-after 30 seconds if nothing arrives at all.
+after 30 seconds if nothing arrives at all. A client that has not read all of its
+last response within that minute can lose the rest.
 
 Request bodies have no limit, because uploads and gRPC streams can pause. A
 client can also stay within all limits by reading a little from time to time. To
