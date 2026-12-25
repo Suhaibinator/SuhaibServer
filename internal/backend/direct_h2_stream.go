@@ -55,6 +55,7 @@ type h2Stream struct {
 
 	// Guarded by c.mu.
 	sendDelta    int64 // send window less the connection's peerInitWindow
+	maxDelta     int64 // highest sendDelta so far
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
@@ -62,6 +63,7 @@ type h2Stream struct {
 	reset        bool
 	body         *h2Body
 	sentFinal    bool // final response headers queued
+	sentAny      bool // response headers queued, final or informational
 	headerBytes  int  // decoded request header and trailer fields
 	declBodyLen  int64
 	bodyBytes    int64

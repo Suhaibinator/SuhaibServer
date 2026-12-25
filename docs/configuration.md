@@ -35,7 +35,8 @@ CLI cannot resolve hook handlers from an embedding application.
 | `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
-Setting a sniffer field or a client timeout to zero selects its default.
+Setting a sniffer field or a client timeout to zero selects its default. To
+have no client timeout in practice, set a very long one, such as `8760h`.
 Listener port `"0"` lets the OS choose an ephemeral port. Other listener ports
 must differ. An origin requires a host and port in the range 1–65535. Omit URL
 schemes, paths and ports from `OriginServer`. Unlike `Hostname`, it can contain
@@ -52,20 +53,51 @@ using them. A [reload](reload.md) applies changes to new connections.
   SuhaibServer, set it higher than the time for which that proxy keeps idle
   connections. Otherwise, requests can fail now and then because the connection
   closes just as they are sent.
+
+  The time starts when the server has passed the last response to the operating
+  system, which can hold several megabytes for a slow client. On Linux, the
+  server then waits for the client to receive the rest, as long as some of it
+  moves within `ClientStallTimeout`. On other systems, an HTTP/2 client that needs
+  longer than `ClientIdleTimeout` for the rest can lose it.
 - `ClientStallTimeout` applies while response data waits for a client that takes
   none of it. If the client has stopped reading, the connection closes. Over
   HTTP/2 and HTTP/3, a client can also hold back a single response, and only
-  that response ends. Raise the setting for clients that pause downloads for
-  longer, such as media players or a restore that reads from the network. Below
-  a minute, it can cut off clients with very slow connections.
+  that response ends. It does not end while the client keeps taking data of
+  another response of more than 4 KB on the same connection, because that one
+  may just go first. [Direct HTTP forwarding](#direct-http-forwarding) over
+  HTTP/2 can tell the difference and spares only responses that wait for others.
 
-Neither limits the total time. Long downloads continue as long as the client
-reads, and event streams, WebSockets and gRPC streams can be quiet for any
-time. TCP pass-through has no such limits.
+  HTTP/2 and HTTP/3 clients often take in megabytes and then report nothing while
+  they read these, so a slow one looks the same as one that has stalled. Over these
+  protocols, the time is therefore longer by one second for each 8 KB that the
+  client may have yet to read, and by at most six times the setting. With the
+  default, a client that takes nothing at all has 5 minutes, and one that stops
+  after 14 MB or more can have up to 35. Where the server cannot tell how much the
+  client has read, everything that it has sent counts.
+
+  Raise the setting for clients that pause downloads for longer, such as media
+  players or a restore that reads from the network. Up to 16 KB must get through
+  within this time, so less than a minute can cut off very slow connections.
+
+Neither limits the total time. Event streams, WebSockets and gRPC streams can be
+quiet for any time, and long downloads continue as long as the client reads. Over
+HTTP/2 and HTTP/3, some that are very slow can still be cut off:
+
+- The client accepts megabytes in advance and reads less than 8 KB per second. It
+  has to be faster if it accepts more than 16 MB, or if `ClientStallTimeout` is
+  lower than the default. With `1m`, a client that accepts 10 MB in advance can need
+  25 KB per second.
+- A slow download holds up other responses on its connection, because the client
+  accepts nothing more before it has read some of it. Without direct HTTP
+  forwarding, those that wait can end after `ClientStallTimeout`.
+
+TCP pass-through has no such limits.
 
 Some limits are fixed. A TLS handshake and an HTTP/1.1 request header have 10
 seconds each. An HTTP/3 connection closes after a minute without requests, or
-after 30 seconds if nothing arrives at all.
+after 30 seconds if nothing arrives at all. A client that has not read all of its
+last response within that minute can lose the rest, and so can a slow one that
+neither reports what it has read nor sends PINGs for 30 seconds.
 
 Request bodies have no limit, because uploads and gRPC streams can pause. A
 client can also stay within all limits by reading a little from time to time. To
@@ -213,20 +245,24 @@ instead of handing them to Go's HTTP/2 server. Each connection allows 250
 concurrent streams and advertises 1 MiB stream and connection receive windows,
 like Go's server.
 
-The headers of one HTTP/2 request may take up to 64 KiB, counted uncompressed
-and with 32 bytes added for each field, and have up to 500 fields. Larger ones
-get status 431. The standard path and direct HTTP/1.1 allow about 1 MiB. All
-unfinished requests of a connection together may hold 4 MiB of headers and
-trailers, which is 16 KiB for each of 250 streams. Beyond that, new streams are
-refused with `REFUSED_STREAM`, which tells the client that it can safely send
-the request again.
+The headers of one HTTP/2 request, including its URL, may take up to 64 KiB,
+counted uncompressed and with 32 bytes added for each field, and have up to 500
+fields. Larger ones get status 431, and those of more than about 1 MiB in
+compressed form end the connection. The standard path and direct HTTP/1.1 allow
+about 1 MiB. All unfinished requests of a connection together may hold 4 MiB of
+headers and trailers, which is 16 KiB for each of 250 streams. Beyond that, new
+streams are refused with `REFUSED_STREAM`, which tells the client that it can
+safely send the request again. The trailers of one request have the same limits
+as its headers, and trailers beyond a limit reset the stream.
 
 Requests the direct path does not handle, such as uploads, run the regular
 proxy handler on the same connection, with the same request and response
 behavior as Go's HTTP/2 server. Bursts of streams the client resets
 immediately are limited, and a connection that keeps opening streams beyond
-the limit is closed with `ENHANCE_YOUR_CALM`. A client that sends control
-frames without reading the replies is disconnected once 10,000 are waiting.
+the limit is closed with `ENHANCE_YOUR_CALM`. If the client does not read, a
+stream that it resets can count until its queued response has been sent. A
+client that sends control frames without reading the replies is disconnected
+once 10,000 are waiting.
 
 A GET without `Accept-Encoding` or `Range` is sent to the origin with
 `Accept-Encoding: gzip`, and a gzip response is decompressed for the client,
@@ -320,12 +356,13 @@ filenames are resolved under `CertsPath`.
 Entries in `MtlsPolicy` and a hook's `match` are checked as well. Earlier
 versions accepted entries that could never match, which left the backend open
 although `MtlsEnabled` was set. `Paths` and `path_prefix` must start with `/`,
-be decoded, contain no `%`, `?`, `#`, `;`, backslash or `//`, and have no `.` or
-`..` segments. A hook's `host` is a single hostname, optionally with a port,
-which is ignored. `Queries` lists names only, such as `token` instead of
-`token=1`. A policy needs `Default: true` or at least one entry. Omit
-`MtlsPolicy` to require a certificate for every request. See
-[mTLS policies](../README.md#mtls-policies) for how entries are matched.
+be decoded, contain no `%`, `?`, `#`, `;`, `*`, backslash or `//`, and have no
+`.` or `..` segments. A final `/.` is allowed because it matches names such as
+`/.git`. A hook's `host` is a single hostname, optionally with a port, which is
+ignored. `Queries` lists names only, such as `token` instead of `token=1`, and
+`list` instead of `list[]` or `list[a]`. A policy needs `Default: true` or at
+least one entry. Omit `MtlsPolicy` to require a certificate for every request.
+See [mTLS policies](../README.md#mtls-policies) for how entries are matched.
 
 Earlier versions passed on `X-Real-IP`, `X-Forwarded-Host` and `Forwarded` from
 every client and appended to its `X-Forwarded-For`, so that clients could forge

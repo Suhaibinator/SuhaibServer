@@ -52,6 +52,8 @@ func TestMatcherHost(t *testing.T) {
 		{"example.com:8443", "example.com", true},
 		{"Example.com.", "example.com", true},
 		{"[::1]:443", "[::1]:8443", true},
+		{"[::1]:443", "[::1]", true},
+		{"[::1]", "[::1]:443", true},
 		{"", "example.com", true},
 		{"", "", true},
 		{"example.com", "", false},
@@ -59,6 +61,7 @@ func TestMatcherHost(t *testing.T) {
 		{"example.com", "example.com.evil.test:443", false},
 		{"example.com", "example.co", false},
 		{"[::1]:443", "[::2]:443", false},
+		{"[::1]", "[::2]:443", false},
 		{"::1", "::2", false},
 	} {
 		if got := (Matcher{Host: tc.match}).Matches(RequestCtx{Host: tc.host}); got != tc.want {

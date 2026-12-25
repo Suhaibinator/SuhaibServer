@@ -81,6 +81,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
+				WriteTimeout:      noWriteTimeout,
 				IdleTimeout:       b.ClientIdleTimeout,
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
@@ -124,8 +125,10 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, state tls.ConnectionState, prefix []byte) error {
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
+			// HTTP/2 gets here only without a remote address, which TCP always
+			// has. So limitStalls, which does nothing for HTTP/1.1, is left out.
 			server: &http.Server{
-				Handler:           plainHTTPHandler{next: b.limitStalls(b.newHTTPHandler(tlsConn.LocalAddr()), nil)},
+				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
 				ConnContext:       b.plainConnectionContext,
 				ConnState:         b.plainConnState,
 				ReadHeaderTimeout: 10 * time.Second,
@@ -312,7 +315,11 @@ func shutdownHTTPServer(ctx context.Context, s *backendHTTPServer) error {
 // matters after hijacking, when net/http no longer cancels a stalled upgrade.
 func connectionContext(base context.Context, conn net.Conn) context.Context {
 	raw := conn.(*tls.Conn).NetConn().(*trackedConn)
-	ctx := context.WithValue(raw.ctx, connActivityKey{}, new(connActivity))
+	activity := new(connActivity)
+	if c := stallConnOf(raw.Conn); c != nil {
+		activity = &c.activity
+	}
+	ctx := context.WithValue(raw.ctx, connActivityKey{}, activity)
 	return context.WithValue(ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
 }
 
