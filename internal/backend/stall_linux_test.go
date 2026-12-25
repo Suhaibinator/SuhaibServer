@@ -74,7 +74,7 @@ func TestStalledConnWithGrowingSendBuffer(t *testing.T) {
 		if n := writes.Load(); n > last {
 			grown, last = grown+1, n
 		}
-		require.NoError(t, tcp.SetWriteBuffer(size))
+		_ = tcp.SetWriteBuffer(size) // An error means that the connection has just ended.
 	}
 	t.Fatal("the connection is still open")
 }
