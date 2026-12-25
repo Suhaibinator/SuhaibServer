@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -416,27 +417,40 @@ func TestDirectH2RepeatedSettingCost(t *testing.T) {
 	host, port := startHTTPOrigin(t, echoRequest)
 	d := &hangingDialer{release: make(chan struct{})}
 	defer close(d.release)
-	d.hang.Store(true)
 	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{dial: d.dial})
-	c := newRawH2Client(t, addr, roots)
+	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
 	go func() { _, _ = io.Copy(io.Discard, c.conn) }()
 	sc := onlyH2Conn(t, b)
-	var frame []byte
+	c.get("/") // Its response waits for more window than it ever gets here.
+	eventually(t, "the response to wait", func() bool {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		if len(sc.windowWait) == 1 {
+			sc.windowWait[0].sendDelta = -1000
+			return true
+		}
+		return false
+	})
+	d.hang.Store(true)
+	var long []byte
 	for i := range 100 {
-		frame = binary.BigEndian.AppendUint16(frame, h2SettingInitialWindowSize)
-		frame = binary.BigEndian.AppendUint32(frame, uint32(i%2))
+		long = binary.BigEndian.AppendUint16(long, h2SettingInitialWindowSize)
+		long = binary.BigEndian.AppendUint32(long, uint32(i%2))
 	}
-	cost := func() time.Duration {
+	short := slices.Collect(slices.Chunk(long, 6)) // one setting per frame
+	cost := func(frames ...[]byte) time.Duration {
 		best := time.Hour
-		for range 100 {
+		for range 200 {
 			start := time.Now()
-			require.NoError(t, sc.processSettings(0, 0, frame))
+			for _, frame := range frames {
+				require.NoError(t, sc.processSettings(0, 0, frame))
+			}
 			best = min(best, time.Since(start))
 		}
 		return best
 	}
-	none := cost()
-	for range h2MaxConcurrentStreams {
+	longOne, shortOne := cost(long), cost(short...)
+	for range h2MaxConcurrentStreams - 1 {
 		c.get("/")
 	}
 	eventually(t, "the streams to open", func() bool {
@@ -444,7 +458,10 @@ func TestDirectH2RepeatedSettingCost(t *testing.T) {
 		defer sc.mu.Unlock()
 		return len(sc.streams) == h2MaxConcurrentStreams
 	})
-	require.Less(t, cost(), 10*none) // It was 100 times as much.
+	longAll, shortAll := cost(long), cost(short...)
+	t.Logf("a frame of 100: %v with one stream, %v with all; 100 frames of one: %v and %v", longOne, longAll, shortOne, shortAll)
+	require.Less(t, longAll, 10*longOne)  // It was 100 times as much.
+	require.Less(t, shortAll, 4*shortOne) // It was 8 times as much.
 }
 
 // The server may reset a stream while the client is still sending the request.

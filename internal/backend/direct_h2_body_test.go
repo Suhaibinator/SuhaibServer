@@ -207,6 +207,7 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 	require.NoError(t, sc.sendBodyLocked(st, buf, false))
 	require.EqualValues(t, 1, wc.writes.Load()-before)
 	require.EqualValues(t, 1<<20-h2LargeFrames*h2DataChunk, st.sendDelta)
+	require.GreaterOrEqual(t, st.sent, int64(h2LargeFrames*h2DataChunk))
 
 	before = wc.writes.Load()
 	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
@@ -264,7 +265,10 @@ func TestDirectH2UnreadBodiesAreBounded(t *testing.T) {
 			})
 			sc.mu.Lock()
 			pending, waiting, connected := len(sc.wbuf), len(sc.roomWait), 0
-			canceled := sc.roomWait[waiting-1].id
+			var canceled uint32
+			if waiting > 0 {
+				canceled = sc.roomWait[waiting-1].id
+			}
 			for _, st := range sc.streams {
 				if st.activeOrigin.Load() != nil {
 					connected++
