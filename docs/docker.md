@@ -93,16 +93,21 @@ disturb a server that is still running.
 If you cannot change permissions right away, `--user 0:0` (in Compose,
 `user: "0:0"`) runs the server as root as before. Remove it once you have.
 
+If you build an image of your own on top of this one, steps such as `RUN apk add`
+need `USER root` before them. Put `USER 65532:65532` after them.
+
 ## Ports 80 and 443
 
-Docker lets every user listen on these ports in a container with a network of its
-own, so published ports work without further settings. Otherwise, the system may
-reserve ports below 1024 for root, and the server reports `bind: permission denied`:
+Since version 20.10, Docker lets every user listen on these ports in a container with
+a network of its own, so published ports work without further settings. Otherwise, the
+system may reserve ports below 1024 for root, and the server reports
+`bind: permission denied`:
 
 - With host networking, set `net.ipv4.ip_unprivileged_port_start=80` with `sysctl` on
   the host. This allows all its users to listen on port 80 and above.
-- In Podman and in Kubernetes, set the same sysctl for the container or pod if it is
-  needed, for example with `--sysctl net.ipv4.ip_unprivileged_port_start=80`.
+- In older versions of Docker, in Podman and in Kubernetes, set the same sysctl for the
+  container or pod if it is needed, for example with
+  `--sysctl net.ipv4.ip_unprivileged_port_start=80`.
 
 Adding the capability `NET_BIND_SERVICE` has no effect, because Docker does not pass
 it on to unprivileged users. The program could have it as a file capability, but
@@ -110,7 +115,7 @@ would then not start at all with `--cap-drop=ALL`. The server needs no capabilit
 so this option is a good idea, and so are `--read-only` and
 `--security-opt=no-new-privileges`. With `--read-only`, automatic certificates need a
 [volume](acme.md#storage-in-a-container). Without one, the server starts and logs a
-warning, but gets no certificate.
+warning, but gets no certificate. `--validate` does not show this.
 
 ## Configuration directory
 
