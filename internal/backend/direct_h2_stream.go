@@ -60,6 +60,7 @@ type h2Stream struct {
 	maxDelta     int64 // highest sendDelta so far
 	sent         int64 // bytes of the response queued or written so far
 	next         int   // size of the piece that it writes, or wrote last
+	turn         int   // connection credit used in its turn, which is worth a frame
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
@@ -612,10 +613,9 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	if rem <= int64(oc.br.Buffered()) && rem <= h2DataChunk {
 		body, _ := oc.br.Peek(int(rem))
 		c.mu.Lock()
-		if !st.reset && c.hasRoomLocked(st) && st.sendWindow() >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
+		if !st.reset && c.hasRoomLocked(st) && c.hasCreditLocked(st, int(rem)) && min(st.sendWindow(), c.connSendWindow, int64(c.peerMaxFrame)) >= rem {
 			if c.appendHeadersLocked(st, blk, false) == nil {
-				st.sendDelta -= rem
-				c.connSendWindow -= rem
+				c.takeCreditLocked(st, int(rem))
 				c.appendDataLocked(st, body, true)
 				_, _ = oc.br.Discard(int(rem))
 				st.releaseOrigin(oc, dt)

@@ -323,7 +323,7 @@ func TestDirectH2CreditWakesFewStreams(t *testing.T) {
 			eventually(t, "all streams to wait for credit", func() bool {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
-				return len(sc.windowWait)+len(sc.creditWait) == waiting && !sc.flushing
+				return len(sc.windowWait)+len(sc.creditWait[0])+len(sc.creditWait[1]) == waiting && !sc.flushing
 			})
 			total := func() (n int) {
 				for _, r := range c.resps {
@@ -357,11 +357,13 @@ func TestDirectH2CreditWakesFewStreams(t *testing.T) {
 // client below returns credit late and in pieces, changes its window all the
 // time and cancels some streams.
 func TestDirectH2CreditInAnyOrder(t *testing.T) {
-	const streams, size = 40, 60_000
+	const streams = 40
+	body := func(seed uint32) []byte { return numberedBody(seed, []int{160_000, 300, 60_000}[seed%3]) }
 	host, port := startHTTPOrigin(t, func(w http.ResponseWriter, r *http.Request) {
 		seed, _ := strconv.Atoi(r.URL.Path[1:])
-		w.Header().Set("Content-Length", strconv.Itoa(size))
-		_, _ = w.Write(numberedBody(uint32(seed), size))
+		b := body(uint32(seed))
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		_, _ = w.Write(b)
 	})
 	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
 	for round := range 6 {
@@ -428,7 +430,7 @@ func TestDirectH2CreditInAnyOrder(t *testing.T) {
 				cr.owed += uint32(n)
 				if r.done {
 					require.False(t, r.rst)
-					require.True(t, bytes.Equal(numberedBody((cr.id+1)/2, size), r.body))
+					require.True(t, bytes.Equal(body((cr.id+1)/2), r.body))
 				}
 				return r.done
 			})
@@ -453,7 +455,7 @@ func TestDirectH2CreditInAnyOrder(t *testing.T) {
 		eventually(t, "every stream to end, canceled ones too", func() bool {
 			sc.mu.Lock()
 			defer sc.mu.Unlock()
-			return sc.handlers == 0 && len(sc.creditWait)+len(sc.roomWait)+len(sc.windowWait) == 0
+			return sc.handlers == 0 && len(sc.creditWait[0])+len(sc.creditWait[1])+len(roomWaiters(sc))+len(sc.windowWait) == 0
 		})
 		_ = c.conn.Close()
 		eventually(t, "the connection to end", func() bool { return len(h2Conns(b)) == 0 })
@@ -498,23 +500,356 @@ func TestDirectH2WaitingForRoomIsNoStall(t *testing.T) {
 			eventually(t, "the stream to wait for credit", check(func() bool { return len(sc.windowWait) == 1 && !st.blockedSince.IsZero() }))
 			sc.mu.Lock()
 			sc.flushing = true // a write that the client holds up
-			sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
+			sc.pendingOutput = h2NoRoom
 			sc.mu.Unlock()
 			require.NoError(t, sc.processWindowUpdate(999, []byte{0, 0, 0, 100}))
-			eventually(t, "the stream to wait for room", check(func() bool { return len(sc.roomWait) == 1 }))
+			eventually(t, "the stream to wait for room", check(func() bool { return len(roomWaiters(sc)) == 1 }))
 			if late {
 				require.NoError(t, sc.processWindowUpdate(0, []byte{0, 0, 0, 100}))
 			}
 			sc.mu.Lock()
 			reset := sc.resetStalledLocked(time.Now().Add(100 * time.Hour))
-			sc.wbuf = sc.wbuf[:0]
+			sc.pendingOutput = [h2Kinds]int{}
 			sc.flushing = false
-			sc.roomWait.wakeFirst()
+			sc.wakeStreamsLocked()
 			sc.mu.Unlock()
 			require.Zero(t, reset)
 			require.NoError(t, <-done)
 		})
 	}
+}
+
+// creditTest is a client that has used up the credit of its connection and grants
+// more only when a test tells it to. Nothing else limits what the server sends.
+type creditTest struct {
+	*rawH2Client
+	sc *directH2Conn
+	wg sync.WaitGroup // writers
+}
+
+func newCreditTest(t *testing.T, origin http.HandlerFunc) *creditTest {
+	host, port := startHTTPOrigin(t, origin)
+	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	c := &creditTest{rawH2Client: newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})}
+	c.autoWindow = false
+	c.ping()
+	c.sc = onlyH2Conn(t, b)
+	t.Cleanup(func() {
+		c.sc.forceClose()
+		c.wg.Wait()
+	})
+	c.write(999, h2DefaultWindow, c.once)
+	c.readAll(h2DefaultWindow)
+	return c
+}
+
+// write starts a response that has sent more than h2StartBytes. It sends size
+// bytes at a time until send fails or returns false.
+func (c *creditTest) write(id uint32, size int, send func(st *h2Stream, b []byte) bool) *h2Stream {
+	c.sc.mu.Lock()
+	defer c.sc.mu.Unlock()
+	st := addTestStreamLocked(c.sc, id)
+	c.wg.Go(func() {
+		b := make([]byte, h2FrameHeaderLen+size)
+		c.sc.mu.Lock()
+		defer c.sc.mu.Unlock()
+		for send(st, b) {
+		}
+	})
+	return st
+}
+
+// endless sends large responses like streamBody, short pieces like a handler.
+func (c *creditTest) endless(st *h2Stream, b []byte) bool {
+	if len(b) > h2ShortPiece {
+		return c.sc.sendBodyLocked(st, b, false) == nil
+	}
+	return c.sc.writeDataLocked(st, b[h2FrameHeaderLen:], false) == nil
+}
+
+func (c *creditTest) once(st *h2Stream, b []byte) bool {
+	_ = c.sc.writeDataLocked(st, b[h2FrameHeaderLen:], true)
+	return false
+}
+
+func (c *creditTest) onceBody(st *h2Stream, b []byte) bool {
+	_ = c.sc.sendBodyLocked(st, b, true)
+	return false
+}
+
+func (c *creditTest) eventually(what string, f func(sc *directH2Conn) bool) {
+	c.t.Helper()
+	eventually(c.t, what, func() bool {
+		c.sc.mu.Lock()
+		defer c.sc.mu.Unlock()
+		return f(c.sc)
+	})
+}
+
+// waiting returns once the connection has no credit left and so many streams
+// wait for it.
+func (c *creditTest) waiting(short, others int) {
+	c.t.Helper()
+	c.eventually("the streams to wait for credit", func(sc *directH2Conn) bool {
+		return sc.connSendWindow == 0 && len(sc.creditWait[0]) == short && len(sc.creditWait[1]) == others
+	})
+}
+
+func (c *creditTest) received() (n int) {
+	for _, r := range c.resps {
+		n += len(r.body)
+	}
+	return n
+}
+
+// readAll reads what the server sends with the credit that it has.
+func (c *creditTest) readAll(n int) {
+	c.t.Helper()
+	for n += c.received(); c.received() < n; {
+		require.True(c.t, c.readFrame())
+	}
+}
+
+func (c *creditTest) grant(n int) {
+	c.t.Helper()
+	require.NoError(c.t, c.fr.WriteWindowUpdate(0, uint32(n)))
+	c.readAll(n)
+}
+
+// Many clients grant a connection only 64 KiB, which downloads use up at once.
+// Small responses, and the messages of old ones, get the next credit there is.
+func TestDirectH2SmallResponsesGetCreditFirst(t *testing.T) {
+	c := newCreditTest(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(make([]byte, 500)) })
+	const large = 8
+	for i := range large {
+		c.write(uint32(1001+2*i), h2LargeFrames*h2DataChunk, c.endless)
+	}
+	c.waiting(0, large)
+
+	small := []uint32{c.get("/"), c.get("/", [2]string{"te", "trailers"}), 2001}
+	c.write(2001, 500, c.once)
+	c.waiting(len(small), large)
+	c.grant(500 * len(small))
+	for i, id := range small {
+		require.Len(t, c.resp(id).body, 500, "small response %d waits behind large ones", i)
+		require.True(t, c.resp(id).done)
+	}
+	c.waiting(0, large)
+}
+
+// Credit that nobody else waited for does not count against short pieces later.
+func TestDirectH2CreditWithoutOthersIsFree(t *testing.T) {
+	c := newCreditTest(t, echoRequest)
+	const size = 1000
+	c.write(2001, size, c.endless)
+	for range 2 {
+		c.waiting(1, 0)
+		c.grant((h2MaxCreditAhead/size + 1) * size) // whole pieces
+	}
+	c.waiting(1, 0)
+	c.write(1001, h2DataChunk, c.endless)
+	c.write(1003, h2DataChunk, c.endless)
+	c.waiting(1, 2)
+	before := len(c.resp(2001).body)
+	c.grant(h2DataChunk + size)
+	require.Len(t, c.resp(2001).body, before+size)
+}
+
+// Short pieces go first, but only so far. However many there are, longer ones then
+// get their share of the credit, and the other way round.
+func TestDirectH2CreditIsShared(t *testing.T) {
+	c := newCreditTest(t, echoRequest)
+	const large, short, credit = 3, 80, h2MaxCreditAhead
+	for i := range large {
+		c.write(uint32(1001+2*i), h2LargeFrames*h2DataChunk, c.endless)
+	}
+	for i := range short {
+		c.write(uint32(2001+2*i), 1000, c.endless)
+	}
+	before := 0
+	for round := range 10 {
+		c.waiting(short, large)
+		c.grant(credit)
+		all := 0
+		for i := range large {
+			all += len(c.resp(uint32(1001 + 2*i)).body)
+		}
+		if round == 0 {
+			require.Zero(t, all)
+			continue
+		}
+		require.Greater(t, all-before, credit/5)
+		require.Less(t, all-before, credit*4/5)
+		before = all
+	}
+}
+
+// A turn is worth a frame, also for a stream that sends less at a time, and if the
+// client splits up its credit. After 32 KiB, two frames and a few bytes, the third
+// stream must not wait for another round.
+func TestDirectH2CreditTurnIsWorthAFrame(t *testing.T) {
+	c := newCreditTest(t, echoRequest)
+	c.write(1001, 5000, c.endless)
+	c.waiting(0, 1)
+	c.write(1003, h2DataChunk, c.endless)
+	c.waiting(0, 2)
+	for range 3 {
+		first, second := len(c.resp(1001).body), len(c.resp(1003).body)
+		for _, credit := range []int{35, 4965, 5000, 5000, 5000} {
+			c.grant(credit)
+			first += credit
+			require.Len(t, c.resp(1001).body, first)
+			c.waiting(0, 2)
+		}
+		for _, credit := range []int{35, h2DataChunk - 35} {
+			c.grant(credit)
+			second += credit
+			require.Len(t, c.resp(1003).body, second)
+			c.waiting(0, 2)
+		}
+	}
+}
+
+// A stream does not take the credit that one before it is about to take, whatever
+// it has to send. If there is a lot, it need not wait.
+func TestDirectH2CreditGoesToWhoWaits(t *testing.T) {
+	get := func(extra ...[2]string) func(c *creditTest) uint32 {
+		return func(c *creditTest) uint32 { return c.get("/", extra...) }
+	}
+	for _, test := range []struct {
+		name string
+		size int // of what both send
+		send func(c *creditTest) uint32
+	}{
+		{"fast response", 500, get()},
+		{"handler response", 500, get([2]string{"te", "trailers"})},
+		{"message", 500, func(c *creditTest) uint32 { return c.write(2001, 500, c.once).id }},
+		{"part of a large response", h2DataChunk, func(c *creditTest) uint32 { return c.write(2001, h2DataChunk, c.onceBody).id }},
+	} {
+		for _, plenty := range []bool{false, true} {
+			t.Run(test.name+", plenty="+strconv.FormatBool(plenty), func(t *testing.T) {
+				c := newCreditTest(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(make([]byte, 500)) })
+				c.write(1001, test.size, c.once)
+				c.eventually("the first to wait", func(sc *directH2Conn) bool { return len(sc.creditWait[0])+len(sc.creditWait[1]) == 1 })
+				credit := test.size
+				if plenty {
+					credit = 1 << 20
+				}
+				c.sc.mu.Lock()
+				c.sc.connSendWindow = int64(credit) // The first has not run since.
+				c.sc.mu.Unlock()
+				id := test.send(c)
+				c.eventually("the second to wait or to be sent", func(sc *directH2Conn) bool {
+					return len(sc.creditWait[0])+len(sc.creditWait[1]) == 2 || sc.connSendWindow < int64(credit)
+				})
+				if !plenty {
+					c.sc.mu.Lock()
+					c.sc.wakeCreditLocked()
+					c.sc.mu.Unlock()
+					id = 1001
+				}
+				c.readAll(test.size)
+				require.Len(t, c.resp(id).body, test.size)
+			})
+		}
+	}
+}
+
+// block fills the pending output, as if the client had stopped reading, until the
+// test calls the function that it returns.
+func (c *creditTest) block() (unblock func()) {
+	c.eventually("the output to end", func(sc *directH2Conn) bool { return !sc.flushing })
+	c.sc.mu.Lock()
+	defer c.sc.mu.Unlock()
+	c.sc.flushing = true
+	c.sc.wbuf = append(c.sc.wbuf, make([]byte, h2MaxPendingWrite)...)
+	c.sc.pendingOutput = h2NoRoom
+	return func() {
+		c.sc.mu.Lock()
+		defer c.sc.mu.Unlock()
+		c.sc.flushing = false
+		c.sc.wbuf = c.sc.wbuf[:0]
+		c.sc.pendingOutput = [h2Kinds]int{}
+		c.sc.wakeStreamsLocked()
+	}
+}
+
+// The stream whose turn it is can have to wait for room. Meanwhile it can be reset
+// or lose its own window or the credit.
+func TestDirectH2CreditTurnWithoutRoom(t *testing.T) {
+	for _, size := range []int{500, h2DataChunk} {
+		for name, test := range map[string]struct {
+			meanwhile func(sc *directH2Conn, first *h2Stream)
+			next      bool // the other one gets credit first
+		}{
+			"nothing": {func(*directH2Conn, *h2Stream) {}, false},
+			"reset": {func(sc *directH2Conn, first *h2Stream) {
+				sc.resetStreamLocked(first, h2ErrCancel, false)
+			}, true},
+			"no window": {func(sc *directH2Conn, first *h2Stream) {
+				first.sendDelta = -sc.peerInitWindow
+			}, true},
+			"no credit": {func(sc *directH2Conn, first *h2Stream) {
+				sc.connSendWindow = 0 // A small response could take it.
+			}, false},
+		} {
+			t.Run(name+"/"+strconv.Itoa(size), func(t *testing.T) {
+				c := newCreditTest(t, echoRequest)
+				first := c.write(1001, size, c.once)
+				c.eventually("the first to wait", func(sc *directH2Conn) bool { return len(sc.creditWait[0])+len(sc.creditWait[1]) == 1 })
+				second := c.write(1003, h2DataChunk, c.once)
+				c.eventually("both to wait", func(sc *directH2Conn) bool { return len(sc.creditWait[0])+len(sc.creditWait[1]) == 2 })
+				hasNoRoom := func(st *h2Stream) func(sc *directH2Conn) bool {
+					return func(sc *directH2Conn) bool { return slices.Equal(roomWaiters(sc), []*h2Stream{st}) }
+				}
+				unblock := c.block()
+				require.NoError(t, c.fr.WriteWindowUpdate(0, uint32(size)))
+				c.eventually("the first to wait for room", hasNoRoom(first))
+				c.sc.mu.Lock()
+				test.meanwhile(c.sc, first)
+				noCredit := c.sc.connSendWindow == 0
+				first.cond.Broadcast()
+				c.sc.mu.Unlock()
+				if test.next {
+					first = second
+				}
+				if name == "reset" { // The second does not have to wait until there is room.
+					c.eventually("the second to wait for room", hasNoRoom(second))
+				}
+				unblock()
+				if noCredit {
+					require.NoError(t, c.fr.WriteWindowUpdate(0, uint32(size)))
+				}
+				c.readAll(size)
+				require.Len(t, c.resp(first.id).body, size)
+			})
+		}
+	}
+}
+
+// If the stream whose turn it is has to wait for room for long, those behind it
+// are not stalled either. They could not have used the credit before.
+func TestDirectH2WaitingBehindOthersIsNoStall(t *testing.T) {
+	c := newCreditTest(t, echoRequest)
+	c.sc.mu.Lock()
+	c.sc.b.ClientStallTimeout = time.Hour
+	c.sc.mu.Unlock()
+	c.write(1001, h2DataChunk, c.once)
+	c.waiting(0, 1)
+	second := c.write(1003, h2DataChunk, c.once)
+	c.waiting(0, 2)
+	unblock := c.block()
+	require.NoError(t, c.fr.WriteWindowUpdate(0, h2DataChunk))
+	c.eventually("the first to wait for room", func(sc *directH2Conn) bool { return len(roomWaiters(sc)) == 1 })
+	c.sc.mu.Lock()
+	long := time.Now().Add(-10 * time.Hour)
+	second.blockedSince, c.sc.connCreditAt, c.sc.nextStall = long, long, long
+	c.sc.mu.Unlock()
+	unblock()
+	c.readAll(h2DataChunk)
+	c.sc.mu.Lock()
+	defer c.sc.mu.Unlock()
+	require.Zero(t, c.sc.resetStalledLocked(time.Now()))
 }
 
 // Small responses, and the messages of old ones, reach the pending output
@@ -570,7 +905,7 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
 		return sc.maxClientStreamID == c.nextID-2 && len(sc.wbuf) >= h2MaxPendingWrite &&
-			sc.handlers == len(sc.roomWait)+writing+quiet
+			sc.handlers == len(roomWaiters(sc))+writing+quiet
 	}
 	finished := func(id uint32) func() bool {
 		return func() bool {
@@ -609,15 +944,11 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 		}
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
-		unused := sc.pendingExtra == [2]int{}
-		for _, st := range sc.roomWait {
-			_, ok := st.extraRoom()
-			unused = unused && !ok
-		}
-		if !unused {
+		full := sc.pendingOutput[h2Full] == len(sc.wbuf) && len(sc.roomWait[h2Full]) == len(roomWaiters(sc))
+		if !full {
 			gate.let(1) // One had little to write. Its next piece is likely larger.
 		}
-		return unused
+		return full
 	})
 
 	close(next)
@@ -642,7 +973,7 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 
 	// There is an end to it. The rest wait, but each takes only one turn, so
 	// that nothing separates its HEADERS and DATA. The size of the HEADERS makes
-	// sure that there is no more extra room after them.
+	// sure that there is no more room after them.
 	small := map[uint32]bool{}
 	for i := range 60 {
 		extra := [][2]string{{"x-pad", strings.Repeat("p", 3000)}}
@@ -677,12 +1008,11 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 	}
 }
 
-// Large responses add to the pending output strictly in turn, also when one is
-// woken for another reason. In each pass, small ones and longer pieces that do not
-// fill a frame use the extra room as well, but no more than that.
+// Streams add to the pending output strictly in turn, also when one is woken for
+// another reason. In each pass, every kind of output has its own room, but while
+// short pieces wait, the others have room for only one frame.
 func TestDirectH2StreamsTakeTurns(t *testing.T) {
-	const large, passes = 7, 40
-	extra := [2]struct{ streams, size int }{h2RoomShort: {60, 5000}, h2RoomPart: {40, 6000}}
+	const streams, passes = 23, 20 // Not all have a turn in each pass.
 	host, port := startHTTPOrigin(t, echoRequest)
 	conns := make(chan *refillConn, 1)
 	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
@@ -703,99 +1033,83 @@ func TestDirectH2StreamsTakeTurns(t *testing.T) {
 
 	sc.mu.Lock()
 	sc.flushing = true // The test writes.
-	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
-	sc.pendingExtra = [2]int{h2MaxPendingExtra, h2MaxPendingExtra}
+	sc.pendingOutput = h2NoRoom
 	sc.mu.Unlock()
-	var turns []int // of the large responses; guarded by sc.mu, like left
-	var left [2]int // streams that have not used the extra room yet, by kind
-	full := make([]byte, h2MinMaxFrameSize)
+	var turns [h2Kinds][]int // guarded by sc.mu
 	var wg sync.WaitGroup
 	stop := func() {
 		sc.closeConn()
 		wg.Wait()
 	}
 	defer stop()
-	allWait := func() bool {
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		for kind, n := range left {
-			if n > 0 && sc.pendingExtra[kind] < h2MaxPendingExtra {
-				return false
-			}
-		}
-		return len(sc.roomWait) == large+left[0]+left[1] && len(sc.wbuf) >= h2MaxPendingWrite
-	}
-	for i := range large {
-		wg.Go(func() {
-			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			st := addTestStreamLocked(sc, uint32(1001+2*i))
-			for sc.waitRoomLocked(st) == nil {
-				turns = append(turns, i)
-				sc.appendDataLocked(st, full, false)
-			}
-		})
-		eventually(t, "a large response to wait", func() bool {
-			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			return len(sc.roomWait) == i+1
-		})
-	}
-	for kind, e := range extra {
-		sc.mu.Lock()
-		left[kind] = e.streams
-		sc.mu.Unlock()
-		for i := range e.streams {
+	waiting := 0
+	start := func(kind int) {
+		waiting += streams
+		for i := range streams {
 			wg.Go(func() {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
-				st := addTestStreamLocked(sc, uint32(2001+1000*kind+2*i))
-				size := e.size
-				if kind == h2RoomShort && i%2 == 0 {
-					size = h2ShortPiece
-				} else if kind == h2RoomShort {
-					st.sent = 0
+				st := addTestStreamLocked(sc, uint32(1001+1000*kind+2*i))
+				st.next = []int{h2Short: h2ShortPiece, h2Part: 6000, h2Full: h2DataChunk}[kind]
+				if kind == h2Short && i%2 == 0 {
+					st.sent, st.next = -1<<30, 5000 // the start of a response
 				}
-				_ = sc.sendHeadersLocked(st, full[:size], false)
-				left[kind]--
+				for sc.waitRoomLocked(st) == nil {
+					turns[kind] = append(turns[kind], i)
+					sc.appendDataLocked(st, make([]byte, st.next), false)
+				}
+			})
+			eventually(t, "a stream to wait", func() bool {
+				sc.mu.Lock()
+				defer sc.mu.Unlock()
+				return len(sc.roomWait[kind]) == i+1
 			})
 		}
 	}
-	eventually(t, "all to wait", allWait)
-	sc.mu.Lock()
-	before := left
-	sc.mu.Unlock()
-	for pass := range passes {
+	pass := func(room [h2Kinds]int) (kept int) {
 		sc.mu.Lock()
-		if pass%2 == 1 {
-			sc.wakeStreamsLocked() // as WINDOW_UPDATE frames could
-		}
 		sc.writePassLocked(nil, 0, false)
-		kept := cap(sc.wspare)
+		kept = cap(sc.wspare)
 		sc.mu.Unlock()
-		require.GreaterOrEqual(t, kept, h2MaxPendingWrite, "the buffer is made again for each write")
-		eventually(t, "all room to be used", allWait)
-		sc.mu.Lock()
-		pending, took, after := len(sc.wbuf), len(turns), left
-		sc.mu.Unlock()
-		require.Less(t, pending, h2MaxPendingWrite+2*h2MaxPendingExtra+h2MinMaxFrameSize+5000+6000+100)
-		if pass == 0 {
-			require.GreaterOrEqual(t, took, 2, "small responses keep large ones waiting")
-		}
-		for kind, e := range extra {
-			if after[kind] > 0 {
-				require.Greater(t, before[kind]-after[kind], h2MaxPendingExtra/(h2FrameHeaderLen+e.size), "pass %d does not use extra room %d", pass, kind)
+		var used [h2Kinds]int
+		eventually(t, "all room to be used", func() bool {
+			sc.mu.Lock()
+			defer sc.mu.Unlock()
+			used = sc.pendingOutput
+			for kind := range used {
+				if used[kind] < room[kind] {
+					return false
+				}
 			}
+			return len(roomWaiters(sc)) == waiting
+		})
+		for kind := range used {
+			require.Less(t, used[kind], room[kind]+h2MinMaxFrameSize)
 		}
-		before = after
-		if pass == passes-1 {
-			require.Zero(t, after)
+		return kept
+	}
+	const all = h2MaxPendingWrite
+	start(h2Full)
+	start(h2Part)
+	pass([h2Kinds]int{h2Part: all, h2Full: all})
+	sc.mu.Lock()
+	sc.pendingOutput[h2Short] = all
+	sc.mu.Unlock()
+	start(h2Short)
+	for i := range passes {
+		if i%2 == 1 {
+			sc.mu.Lock()
+			sc.wakeStreamsLocked() // as WINDOW_UPDATE frames could
+			sc.mu.Unlock()
 		}
+		kept := pass([h2Kinds]int{h2Short: all, h2Part: h2DataChunk, h2Full: h2DataChunk})
+		require.NotZero(t, kept, "the buffer is made again for each write")
 	}
 	stop()
-	require.Greater(t, len(turns), 2*passes)
-	for i, n := range turns {
-		require.Equal(t, i%large, n, "turn %d", i)
+	for kind := range turns {
+		for i, n := range turns[kind] {
+			require.Equal(t, i%streams, n, "turn %d of kind %d", i, kind)
+		}
 	}
 }
 
@@ -839,7 +1153,7 @@ func TestDirectH2AllOutputWaitsForRoom(t *testing.T) {
 			st := addTestStreamLocked(sc, uint32(1001+2*i))
 			st.sent = 0
 			st.remoteClosed = true
-			sc.pendingExtra = [2]int{h2MaxPendingExtra, h2MaxPendingExtra}
+			sc.pendingOutput = h2NoRoom
 			sc.flushing = true // a write that the client holds up
 			sc.wbuf = append(sc.wbuf[:0], make([]byte, h2MaxPendingWrite)...)
 			sc.mu.Unlock()
@@ -851,12 +1165,13 @@ func TestDirectH2AllOutputWaitsForRoom(t *testing.T) {
 			eventually(t, "it to wait or to be sent", func() bool {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
-				return len(sc.roomWait) == 1 || len(sc.wbuf) != h2MaxPendingWrite
+				return len(roomWaiters(sc)) == 1 || len(sc.wbuf) != h2MaxPendingWrite
 			})
 			sc.mu.Lock()
 			pending := len(sc.wbuf)
 			sc.wbuf = sc.wbuf[:0]
-			sc.roomWait.wakeFirst()
+			sc.pendingOutput = [h2Kinds]int{}
+			sc.wakeStreamsLocked()
 			sc.mu.Unlock()
 			require.Equal(t, h2MaxPendingWrite, pending)
 			<-done
