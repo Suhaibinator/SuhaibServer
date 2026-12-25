@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -24,6 +25,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 type pipeListener chan net.Conn
@@ -222,4 +224,46 @@ func (c firstWrite) Write(p []byte) (int, error) {
 		*c.size = len(p)
 	}
 	return c.Conn.Write(p)
+}
+
+// The window itself is covered in internal/backend.
+func TestHTTP2UploadWindowSetting(t *testing.T) {
+	for _, direct := range []int{0, 8} {
+		p := startPolicyProxy(t, nil, BackendConfig{Hostname: "www.test", DirectHTTPMaxIdle: direct})
+		require.Equal(t, 4<<20, p.uploadWindow(t))
+
+		cfg := *p.cfg
+		path := filepath.Join(cfg.CertsPath, "config.json")
+		reload := func(window int) error {
+			cfg.HTTP2UploadWindow = window
+			data, err := json.Marshal(cfg)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, data, 0600))
+			return p.routes.reload(p.cfg, path)
+		}
+		require.NoError(t, reload(16<<20))
+		require.Equal(t, 16<<20, p.uploadWindow(t))
+		require.ErrorContains(t, reload(1000), "HTTP2UploadWindow")
+		require.Equal(t, 16<<20, p.uploadWindow(t))
+	}
+}
+
+// uploadWindow returns how much a new HTTP/2 connection to www.test may upload.
+func (p *policyProxy) uploadWindow(t *testing.T) int {
+	t.Helper()
+	conn, err := tls.Dial("tcp", p.secure, &tls.Config{RootCAs: p.roots, ServerName: "www.test", NextProtos: []string{"h2"}})
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(conn, http2.ClientPreface)
+	require.NoError(t, err)
+	framer := http2.NewFramer(conn, conn)
+	require.NoError(t, framer.WriteSettings())
+	for {
+		frame, err := framer.ReadFrame()
+		require.NoError(t, err)
+		if update, ok := frame.(*http2.WindowUpdateFrame); ok && update.StreamID == 0 {
+			return 65535 + int(update.Increment) // the initial window of every connection
+		}
+	}
 }

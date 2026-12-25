@@ -55,6 +55,7 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 		b.TrustedProxies = trusted
 		b.ClientIdleTimeout = cfg.ClientIdleTimeout.Duration
 		b.ClientStallTimeout = cfg.ClientStallTimeout.Duration
+		b.HTTP2UploadWindow = cfg.HTTP2UploadWindow
 		if base == nil || !b.TerminateTLS || b.ReverseProxy == nil {
 			continue
 		}

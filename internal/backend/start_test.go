@@ -22,6 +22,7 @@ type backendOptions struct {
 	policy    *directPolicy           // must keep the backend off the direct path
 	transport *http.Transport         // to the origin, instead of one that uses dialLoopback
 	wrapConn  func(net.Conn) net.Conn // client connections, below TLS
+	window    int                     // HTTP2UploadWindow
 }
 
 // directPolicy is what the direct path does not implement.
@@ -57,6 +58,7 @@ func startBackend(t *testing.T, host, port string, o backendOptions) (*Backend, 
 	require.NoError(t, err)
 	routeOneTest(b)
 	b.AdvertiseHTTP3 = o.http3
+	b.HTTP2UploadWindow = o.window
 	tr := o.transport
 	if tr == nil {
 		tr = &http.Transport{DialContext: dialLoopback}

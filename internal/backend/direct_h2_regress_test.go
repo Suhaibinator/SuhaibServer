@@ -428,7 +428,7 @@ func TestDirectH2QueuedResetReturnsReceiveWindow(t *testing.T) {
 	require.Equal(t, 200, c.wait(id).status)
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	require.EqualValues(t, h2ConnRecvWindow, sc.connRecvAvail)
+	require.EqualValues(t, h2MinRecvWindow, sc.connRecvAvail)
 }
 
 func TestDirectH2QueuedStreamLimit(t *testing.T) {
@@ -668,21 +668,31 @@ func TestDirectH2ReceiveWindowsEnforced(t *testing.T) {
 	})
 	d := &hangingDialer{release: release}
 	d.hang.Store(true) // the body is never read, so no credit is returned
-	_, addr, roots := startBackend(t, host, port, backendOptions{transport: &http.Transport{DialContext: d.dial}})
-	frame := make([]byte, 16384)
-
-	// Both windows are 1 MiB, so filling one stream uses up both.
+	_, addr, roots := startBackend(t, host, port, backendOptions{window: 4 * h2MinRecvWindow, transport: &http.Transport{DialContext: d.dial}})
 	c := newRawH2Client(t, addr, roots)
-	id := c.send(h2Req("POST", "/"), false)
-	for range h2StreamRecvWindow / len(frame) {
-		require.NoError(t, c.fr.WriteData(id, false, frame))
+	fill := func() (id uint32) {
+		id = c.send(h2Req("POST", "/"), false)
+		frame := make([]byte, 16384)
+		for range h2MinRecvWindow / len(frame) {
+			require.NoError(t, c.fr.WriteData(id, false, frame))
+		}
+		return id
 	}
-	require.NoError(t, c.fr.WritePing(false, [8]byte{1}))
-	for len(c.pingAcks) == 0 {
-		require.True(t, c.readFrame())
-	}
-	require.Nil(t, c.goAway, "the full window must be accepted")
+
+	// A stream that sends too much is reset. That returns its credit.
+	id := fill()
+	c.ping()
+	require.False(t, c.resp(id).rst, "the full window must be accepted")
 	require.NoError(t, c.fr.WriteData(id, false, []byte("x")))
+	require.Equal(t, http2.ErrCodeFlowControl, c.wait(id).rstCode)
+
+	for range 4 {
+		id = fill()
+	}
+	c.ping()
+	require.Nil(t, c.goAway, "the full window must be accepted")
+	require.False(t, c.resp(id).rst)
+	require.NoError(t, c.fr.WriteData(c.send(h2Req("POST", "/"), false), false, []byte("x")))
 	code, ok := c.waitGoAway()
 	require.True(t, ok)
 	require.Equal(t, http2.ErrCodeFlowControl, code)
@@ -709,7 +719,7 @@ func TestDirectH2UploadBeyondWindow(t *testing.T) {
 	sc := onlyH2Conn(t, b)
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	require.EqualValues(t, h2ConnRecvWindow, sc.connRecvAvail)
+	require.EqualValues(t, h2MinRecvWindow, sc.connRecvAvail)
 }
 
 type zeroReader struct{}

@@ -10,7 +10,7 @@ The field `settingsChanged` of that message is `false` if the configuration has 
 
 The server rereads the original configuration path and rebuilds routing, hook bindings, TLS certificate pairs, and client CA pools before switching traffic. A failed reload logs the error and leaves the previous configuration in service. Repeated signals may coalesce. Send another signal after correcting an error.
 
-New TLS connections use the new routes, certificates, `TrustedProxies`, client timeouts and `OriginResponseTimeout`. Established tunnels and TLS sessions, including further requests on an HTTP keep-alive connection, continue with their original configuration until they close. HTTP redirect lookups use the latest routes. Restart the process to change `HttpPort`, `HttpsPort`, `HTTP3`, `ReusePort`, `MetricsAddr`, or `LogLevel`, or to apply a change immediately to all sessions. A reload that changes any restart-only setting rejects the entire update.
+New TLS connections use the new routes, certificates, `TrustedProxies`, client timeouts, `HTTP2UploadWindow` and `OriginResponseTimeout`. Established tunnels and TLS sessions, including further requests on an HTTP keep-alive connection, continue with their original configuration until they close. HTTP redirect lookups use the latest routes. Restart the process to change `HttpPort`, `HttpsPort`, `HTTP3`, `ReusePort`, `MetricsAddr`, or `LogLevel`, or to apply a change immediately to all sessions. A reload that changes any restart-only setting rejects the entire update.
 
 Clients can resume their TLS sessions after a reload if the certificate, the client CA and the mTLS settings of the hostname are the same as before. If any of them has changed, they need a full handshake. HTTP/3 never resumes sessions.
 

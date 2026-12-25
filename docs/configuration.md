@@ -29,6 +29,7 @@ CLI cannot resolve hook handlers from an embedding application.
 | `SniSniffer.Timeout` | `5s` | Time for the whole ClientHello. A Go duration such as `500ms`. |
 | `ClientIdleTimeout` | `2m` | Time without a request on an HTTP/1.1 or HTTP/2 connection. See [client timeouts](#client-timeouts). |
 | `ClientStallTimeout` | `5m` | Time that a client may leave response data waiting. |
+| `HTTP2UploadWindow` | 4194304 bytes | 1048576–2147483647. See [HTTP/2 uploads](#http2-uploads). |
 | `OriginResponseTimeout` | none | Time that an origin may take to start its response. See [origin response timeout](#origin-response-timeout). |
 | `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
@@ -125,6 +126,32 @@ connections.
 
 Opening the connection has limits of its own: 30 seconds, and 10 more for TLS.
 These also result in status 504.
+
+## HTTP/2 uploads
+
+Over HTTP/2, a client may send a certain amount of data before the origins have
+taken it, and then has to wait. The top-level setting `HTTP2UploadWindow` is this
+amount in bytes for all uploads of a connection together. One upload may use a
+quarter of it, or 1 MiB if that is more.
+
+```yaml
+HTTP2UploadWindow: 67108864 # 64 MiB, and 16 MiB for each upload
+```
+
+The amount for one upload is also the most that it can send per round trip. With
+the default of 4 MiB, that is 1 MiB, or about 80 Mbit/s for a client 100 ms away.
+Raise the setting if such clients upload large files over faster connections.
+
+An upload whose origin takes no data keeps its part. With the default, the other
+uploads of the connection continue until four are stuck like this.
+
+If origins take data more slowly than clients send it, the server can need this
+much memory for each connection. With many connections, or little memory, a lower
+value can be better. At the minimum of 1 MiB, a single stuck upload can hold up all
+others on its connection.
+
+A [reload](reload.md) applies changes to new connections. HTTP/1.1 and HTTP/3
+connections do not use this setting.
 
 ## Client address headers
 
@@ -236,8 +263,7 @@ place; any other `Connection` value takes the regular path.
 
 On an eligible backend, the server also runs HTTP/2 connections itself
 instead of handing them to Go's HTTP/2 server. Each connection allows 250
-concurrent streams and advertises 1 MiB stream and connection receive windows,
-like Go's server.
+concurrent streams and limits [uploads](#http2-uploads) like the standard path.
 
 The headers of one HTTP/2 request may take up to 64 KiB, counted uncompressed
 and with 32 bytes added for each field, and have up to 500 fields. Larger ones
@@ -398,6 +424,10 @@ chooses](http-versions.md#origin-connections) for their own request. This saves
 CPU time, but uncompressed responses take more bandwidth between the origin and
 the proxy. Check origins that send gzip without being asked, because clients that
 cannot unpack it no longer get help from the proxy.
+
+Earlier versions let the client of an HTTP/2 connection send 1 MiB of uploads
+before the origins had taken them. The default is now 4 MiB, which can take more
+memory. Set [`HTTP2UploadWindow: 1048576`](#http2-uploads) to keep the old limit.
 
 Log messages no longer contain addresses and hostnames, which are now in fields
 such as `remoteAddr`, `sni` and `origin`. Check filters and alerts that match the

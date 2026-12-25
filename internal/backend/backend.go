@@ -29,6 +29,8 @@ type Backend struct {
 	ClientIdleTimeout  time.Duration // without a request
 	ClientStallTimeout time.Duration // without taking data that is ready for it
 
+	HTTP2UploadWindow int // in bytes; see h2RecvWindows
+
 	UseMTLS func(*url.URL) bool // nil without mTLS
 
 	TLSCertFile string

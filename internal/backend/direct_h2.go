@@ -48,8 +48,7 @@ const (
 	h2MaxWindow            = 1<<31 - 1
 	h2DefaultWindow        = 65535
 	h2MaxConcurrentStreams = 250
-	h2StreamRecvWindow     = 1 << 20
-	h2ConnRecvWindow       = 1 << 20
+	h2MinRecvWindow        = 1 << 20 // of connections and streams; see h2RecvWindows
 	// HPACK lets a client repeat a large field for one byte each time, and the
 	// server copies every field. The first limit is for one request, the second
 	// for all requests of a connection: 16 KiB for each stream on average.
@@ -192,6 +191,8 @@ type directH2Conn struct {
 	peerInitWindow    int64
 	maxSendDelta      int64 // at least the highest sendDelta of any stream
 	peerMaxFrame      int
+	connRecvWindow    int64 // what the client may send without credit; constant
+	streamRecvWindow  int64 // likewise, on one stream
 	connRecvAvail     int64
 	connRecvUnsent    int64
 	goAwaySent        bool
@@ -222,6 +223,7 @@ type directH2Conn struct {
 }
 
 func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context, cancelConn context.CancelFunc, tlsConn *tls.Conn, cork *corkConn, state tls.ConnectionState, remoteIP string) {
+	connWindow, streamWindow := b.h2RecvWindows()
 	c := &directH2Conn{
 		b:              b,
 		tlsConn:        tlsConn,
@@ -235,8 +237,11 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		connSendWindow: h2DefaultWindow,
 		peerInitWindow: h2DefaultWindow,
 		peerMaxFrame:   h2MinMaxFrameSize,
-		connRecvAvail:  h2ConnRecvWindow,
+		connRecvAvail:  int64(connWindow),
 		work:           make(chan *h2Stream),
+
+		connRecvWindow:   int64(connWindow),
+		streamRecvWindow: int64(streamWindow),
 	}
 	c.wrCond.L = &c.mu
 	c.doneCond.L = &c.mu
@@ -287,7 +292,7 @@ var directH2ServerIdentity = &http.Server{}
 // timeout) rather than through an error.
 func (c *directH2Conn) serve() bool {
 	c.mu.Lock()
-	c.wbuf = appendH2ServerPreface(c.wbuf[:0])
+	c.wbuf = appendH2ServerPreface(c.wbuf[:0], c.connRecvWindow, c.streamRecvWindow)
 	err := c.flushLocked()
 	c.mu.Unlock()
 	if err != nil {
@@ -770,7 +775,7 @@ func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block 
 		return nil
 	}
 	c.headerBytes += st.headerBytes
-	st.recvAvail = h2StreamRecvWindow
+	st.recvAvail = c.streamRecvWindow
 	st.remoteClosed = endStream
 	st.declBodyLen = -1
 	if !endStream {
@@ -888,7 +893,7 @@ func (c *directH2Conn) refundLocked(st *h2Stream, n int64) {
 	}
 	c.connRecvAvail += n
 	c.connRecvUnsent += n
-	if c.connRecvUnsent >= h2WindowUpdateBatch || c.connRecvAvail < h2ConnRecvWindow/2 {
+	if c.connRecvUnsent >= h2WindowUpdateBatch || c.connRecvAvail < c.connRecvWindow/2 {
 		c.wbuf = appendH2WindowUpdate(c.wbuf, 0, uint32(c.connRecvUnsent))
 		c.queuedControl++
 		c.connRecvUnsent = 0
@@ -896,7 +901,7 @@ func (c *directH2Conn) refundLocked(st *h2Stream, n int64) {
 	if st != nil && !st.reset && !st.remoteClosed {
 		st.recvAvail += n
 		st.recvUnsent += n
-		if st.recvUnsent >= h2WindowUpdateBatch || st.recvAvail < h2StreamRecvWindow/2 {
+		if st.recvUnsent >= h2WindowUpdateBatch || st.recvAvail < c.streamRecvWindow/2 {
 			c.wbuf = appendH2WindowUpdate(c.wbuf, st.id, uint32(st.recvUnsent))
 			c.queuedControl++
 			st.recvUnsent = 0
@@ -1648,12 +1653,12 @@ func appendH2Setting(dst []byte, id uint16, val uint32) []byte {
 	return binary.BigEndian.AppendUint32(dst, val)
 }
 
-func appendH2ServerPreface(dst []byte) []byte {
+func appendH2ServerPreface(dst []byte, connWindow, streamWindow int64) []byte {
 	dst = appendH2FrameHeader(dst, 18, h2FrameSettings, 0, 0)
 	dst = appendH2Setting(dst, h2SettingMaxConcurrentStreams, h2MaxConcurrentStreams)
-	dst = appendH2Setting(dst, h2SettingInitialWindowSize, h2StreamRecvWindow)
+	dst = appendH2Setting(dst, h2SettingInitialWindowSize, uint32(streamWindow))
 	dst = appendH2Setting(dst, h2SettingMaxHeaderListSize, h2MaxHeaderListSize)
-	return appendH2WindowUpdate(dst, 0, h2ConnRecvWindow-h2DefaultWindow)
+	return appendH2WindowUpdate(dst, 0, uint32(connWindow-h2DefaultWindow))
 }
 
 // h2Body is a request body fed by DATA frames. Guarded by st.c.mu.

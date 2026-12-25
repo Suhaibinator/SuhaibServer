@@ -80,6 +80,10 @@ type Config struct {
 	ClientIdleTimeout  Duration `yaml:"ClientIdleTimeout" json:"ClientIdleTimeout"`
 	ClientStallTimeout Duration `yaml:"ClientStallTimeout" json:"ClientStallTimeout"`
 
+	// HTTP2UploadWindow is how many bytes the client of an HTTP/2 connection may
+	// upload before the origins take them. Zero selects the default.
+	HTTP2UploadWindow int `yaml:"HTTP2UploadWindow" json:"HTTP2UploadWindow"`
+
 	// OriginResponseTimeout limits the time from sending a request to getting the
 	// response header. Origins may pause later on for any time. Zero means no limit.
 	OriginResponseTimeout Duration `yaml:"OriginResponseTimeout" json:"OriginResponseTimeout"`

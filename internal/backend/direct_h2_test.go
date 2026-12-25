@@ -811,7 +811,7 @@ func TestDirectH2ControlFramesAndContinuation(t *testing.T) {
 	}
 	require.Equal(t, [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, c.pingAcks[0])
 	require.EqualValues(t, h2MaxConcurrentStreams, c.settings[http2.SettingMaxConcurrentStreams])
-	require.EqualValues(t, h2StreamRecvWindow, c.settings[http2.SettingInitialWindowSize])
+	require.EqualValues(t, h2MinRecvWindow, c.settings[http2.SettingInitialWindowSize])
 
 	// A header block split across HEADERS and two CONTINUATION frames.
 	block := c.encode(h2Req("GET", "/split", ae, [2]string{"x-long", strings.Repeat("z", 3000)}))
