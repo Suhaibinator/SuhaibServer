@@ -406,6 +406,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 			_, _ = io.WriteString(re.Conn, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
 		}
 		_ = tlsConn.Close()
+		closeAfterHandshakeError(conn)
 		return nil
 	}
 	_ = tlsConn.SetDeadline(time.Time{})

@@ -79,6 +79,27 @@ func TestStalledConnWithGrowingSendBuffer(t *testing.T) {
 	t.Fatal("the connection is still open")
 }
 
+// The time in which the client had nothing to take does not count.
+func TestSlowClientAfterQuietTime(t *testing.T) {
+	const limit, size = 200 * time.Millisecond, 1 << 20 // with the time for unread data 1.4 s
+	client, server := tcpPair(t)
+	require.NoError(t, server.(*net.TCPConn).SetWriteBuffer(64<<10))
+	c := &stallConn{Conn: server, limit: limit}
+	for range 2 {
+		written := make(chan error, 1)
+		go func() {
+			_, err := c.Write(make([]byte, size))
+			written <- err
+		}()
+		time.Sleep(limit / 2) // so that the write has to wait
+		_, err := io.CopyN(io.Discard, client, size)
+		require.NoError(t, err)
+		require.NoError(t, <-written)
+		require.NotZero(t, c.movedAt)
+		time.Sleep(8 * limit)
+	}
+}
+
 // The kernel reports space for more data only once a good part of the send
 // buffer is free. A slow client takes longer than the limit for that. If memory
 // for TCP is short, the kernel does not even accept more until then.
@@ -100,7 +121,7 @@ func TestSlowClientWithLargeSendBuffer(t *testing.T) {
 				written <- err
 			}()
 			// If memory for TCP is very short, go on with what the kernel accepts.
-			for i := 0; i < 200 && unsentBytes(server) < 300<<10; i++ {
+			for i := 0; i < 30 && unsentBytes(server) < 300<<10; i++ {
 				time.Sleep(10 * time.Millisecond)
 			}
 			if short {
@@ -232,6 +253,42 @@ func TestFinishWaitsWhileClientReceives(t *testing.T) {
 	}
 	<-finished // although the client has not closed its side
 }
+
+// What a client has yet to receive is of no use to it if the handshake has failed.
+func TestFailedHandshakeClosesAtOnce(t *testing.T) {
+	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
+		t.Run(name, func(t *testing.T) {
+			p := startBubbleProxy(t, directIdle, nil)
+			p.b.ClientStallTimeout = time.Hour
+			cert := &p.b.InboundTLSConfig.Certificates[0]
+			for range 200 { // more than the client's small buffer can take
+				cert.Certificate = append(cert.Certificate, cert.Certificate[0])
+			}
+			client, server := tcpPair(t)
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				p.HandleConnectionContext(p.ctx, server)
+			}()
+			hello := tls.Client(writeOnlyConn{client}, &tls.Config{ServerName: "one.test", InsecureSkipVerify: true})
+			require.ErrorIs(t, hello.Handshake(), io.ErrNoProgress)
+			eventually(t, "the server's part of the handshake to fill the client's buffer", func() bool { return unsentBytes(server) > closingBytes })
+			_, err := client.Write([]byte("no TLS record"))
+			require.NoError(t, err)
+			select {
+			case <-ended:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the server waits for a client without a handshake")
+			}
+			require.ErrorIs(t, server.SetDeadline(time.Time{}), net.ErrClosed)
+		})
+	}
+}
+
+// writeOnlyConn lets a TLS client send its first message and nothing else.
+type writeOnlyConn struct{ net.Conn }
+
+func (writeOnlyConn) Read([]byte) (int, error) { return 0, io.ErrNoProgress }
 
 func TestFinishGivesUp(t *testing.T) {
 	const size, limit = 256 << 10, 300 * time.Millisecond
