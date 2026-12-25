@@ -317,11 +317,7 @@ func shutdownHTTPServer(ctx context.Context, s *backendHTTPServer) error {
 // matters after hijacking, when net/http no longer cancels a stalled upgrade.
 func connectionContext(base context.Context, conn net.Conn) context.Context {
 	raw := conn.(*tls.Conn).NetConn().(*trackedConn)
-	activity := new(connActivity)
-	if c := stallConnOf(raw.Conn); c != nil {
-		activity = &c.activity
-	}
-	ctx := context.WithValue(raw.ctx, connActivityKey{}, activity)
+	ctx := context.WithValue(raw.ctx, connActivityKey{}, new(connActivity))
 	return context.WithValue(ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
 }
 
