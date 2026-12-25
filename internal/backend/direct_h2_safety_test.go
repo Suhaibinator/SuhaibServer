@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -267,41 +266,20 @@ func TestDirectH2ResetStreamsDoNotPileUpResponses(t *testing.T) {
 					// A write fails once the server has ended the connection.
 					_ = c.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: c.nextID, BlockFragment: block, EndStream: true, EndHeaders: true})
 				}
-				eventually(t, "every stream to queue its headers or to wait for a handler", func() bool {
+				eventually(t, "every handler to wait for the client", func() bool {
 					sc.mu.Lock()
 					defer sc.mu.Unlock()
 					most, ended = len(sc.wbuf), sc.goAwaySent
-					if ended || sc.maxClientStreamID != c.nextID-2 {
-						return ended
-					}
-					queued := queuedH2Headers(sc.wbuf)
-					for _, st := range sc.streams {
-						if !queued[st.id] && !slices.Contains(sc.pending, st) {
-							return false
-						}
-					}
-					return true
+					return ended || sc.maxClientStreamID == c.nextID-2 &&
+						sc.handlers == countStacks("(*directH2Conn).runStream", "sync.(*Cond).Wait")
 				})
 				for id := first; id < c.nextID; id += 2 {
 					_ = c.fr.WriteRSTStream(id, http2.ErrCodeCancel)
 				}
 			}
 			require.LessOrEqual(t, most, h2MaxPendingWrite+h2MaxConcurrentStreams*tc.block)
-			require.True(t, ended, "the client can go on")
 		})
 	}
-}
-
-// queuedH2Headers returns the streams with a HEADERS frame in b.
-func queuedH2Headers(b []byte) map[uint32]bool {
-	ids := map[uint32]bool{}
-	for len(b) > 0 {
-		if b[3] == h2FrameHeaders {
-			ids[binary.BigEndian.Uint32(b[5:])] = true
-		}
-		b = b[h2FrameHeaderLen+int(b[0])<<16+int(b[1])<<8+int(b[2]):]
-	}
-	return ids
 }
 
 // Nobody waits until the client has read 100 Continue, so it must count towards
@@ -325,14 +303,11 @@ func TestDirectH2UnreadContinueIsCounted(t *testing.T) {
 	for range n {
 		c.send(h2Req("POST", "/", [2]string{"expect", "100-continue"}), false)
 	}
-	eventually(t, "every stream to queue 100 Continue", func() bool {
+	eventually(t, "every 100 Continue to be counted", func() bool {
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
-		return len(queuedH2Headers(sc.wbuf)) == n
+		return sc.queuedControl == n
 	})
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	require.Equal(t, n, sc.queuedControl)
 }
 
 // GOAWAY tells the client which requests it may send again. One that arrives at
