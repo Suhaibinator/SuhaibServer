@@ -26,10 +26,11 @@ import (
 //
 // A response that waits for its origin has nothing to send and is not limited.
 //
-// HTTP/2 and HTTP/3 clients can take in megabytes and then read these for a long
-// time before they grant more credit or read from the socket again. So a slow
-// client can read all the time and seem to be stalled. All limits but the one for
-// HTTP/1.1 therefore allow time to read what the client has been sent.
+// Clients can take in megabytes and then work through these for a long time before
+// they read from the socket again or grant more credit. HTTP/2 and HTTP/3 clients
+// do that, and so do proxies that buffer responses, over HTTP/1.1 as well. So a slow
+// client can read all the time and seem to be stalled. All limits therefore allow
+// time to read what the client has been sent.
 
 // stallChecks is how often progress is checked within ClientStallTimeout.
 const stallChecks = 10
@@ -73,9 +74,8 @@ const noWriteTimeout = 100 * 365 * 24 * time.Hour
 // side, and finish closes the socket.
 type stallConn struct {
 	net.Conn
-	limit    time.Duration
-	activity connActivity
-	sent     atomic.Int64 // bytes written to the socket
+	limit time.Duration
+	sent  atomic.Int64 // bytes written to the socket
 
 	mu       sync.Mutex
 	deadline time.Time     // set through SetWriteDeadline; zero if none
@@ -106,13 +106,10 @@ func stallConnOf(conn net.Conn) *stallConn {
 	return nil
 }
 
-// patience is how long the client may take nothing. What the kernel still holds
-// has not reached the client, but only Linux tells how much that is.
-func (c *stallConn) patience() time.Duration {
-	if !c.activity.http2.Load() {
-		return c.limit
-	}
-	return stallLimit(c.limit, c.sent.Load()-int64(unsentBytes(c.Conn)))
+// taken is how much the client's system has received. What the kernel still holds
+// has not reached it, but only Linux tells how much that is.
+func (c *stallConn) taken() int64 {
+	return c.sent.Load() - int64(unsentBytes(c.Conn))
 }
 
 // Close does not wait. Whoever serves the connection must call finish.
@@ -159,7 +156,7 @@ func (c *stallConn) finish(ctx context.Context) {
 		}
 		if n < left {
 			left, moved = n, time.Now()
-		} else if time.Since(moved) >= c.patience() {
+		} else if time.Since(moved) >= stallLimit(c.limit, c.taken()) {
 			c.drop()
 			return
 		}
@@ -241,7 +238,7 @@ func (c *stallConn) Write(p []byte) (int, error) {
 			moved = now
 		}
 		// The client may just have made space that only another write finds.
-		left := c.patience() + interval - now.Sub(moved)
+		left := stallLimit(c.limit, c.taken()) + interval - now.Sub(moved)
 		if left <= 0 {
 			c.drop()
 			return sent, err
@@ -256,10 +253,7 @@ const serverBuffer = 4 << 10
 
 // connActivity is when the client last took data of a response. Small responses
 // do not count, because they can remain in the server's buffers.
-type connActivity struct {
-	last  atomic.Int64
-	http2 atomic.Bool // the connection serves HTTP/2
-}
+type connActivity struct{ last atomic.Int64 }
 
 type connActivityKey struct{}
 
@@ -301,9 +295,6 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.activity == nil {
 		h.activity, _ = r.Context().Value(connActivityKey{}).(*connActivity)
-	}
-	if h.activity != nil && r.ProtoMajor == 2 {
-		h.activity.http2.Store(true)
 	}
 	s := &stallWriter{ResponseWriter: w, limit: h.limit, activity: h.activity, client: r.RemoteAddr}
 	h.next.ServeHTTP(s, r)
