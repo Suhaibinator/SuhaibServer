@@ -336,8 +336,7 @@ func endlessOrigin(ended chan<- struct{}) http.HandlerFunc {
 }
 
 func TestStalledClientReleasesOrigin(t *testing.T) {
-	// One client takes a little first, which gives it a few seconds more.
-	const slack = 2*testStallTimeout/stallChecks + 5*time.Second
+	const slack = 2*testStallTimeout/stallChecks + time.Second
 	eachPath(t, func(t *testing.T, directIdle int) {
 		ended := make(chan struct{}, 1)
 		p := startBubbleProxy(t, directIdle, endlessOrigin(ended))
@@ -351,12 +350,15 @@ func TestStalledClientReleasesOrigin(t *testing.T) {
 
 		h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
 		require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
-		for id := h2.get("/endless"); len(h2.resp(id).body) == 0; {
+		r := h2.resp(h2.get("/endless"))
+		for len(r.body) == 0 {
 			require.True(t, h2.readFrame())
 		}
 		start = time.Now()
 		<-ended
-		within(t, testStallTimeout, slack, start)
+		// It has time to read what it took, which includes a TLS handshake.
+		took := int64(len(r.body) + 16<<10)
+		within(t, testStallTimeout, slack+stallLimit(testStallTimeout, took)-testStallTimeout, start)
 
 		// This one reads, but never grants credit for the response.
 		h2 = newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
@@ -707,6 +709,21 @@ func TestStallConnKeepsWriteDeadlines(t *testing.T) {
 		write(testStallTimeout + testStallTimeout/stallChecks)
 		_, err = c.Write([]byte("data"))
 		require.True(t, errors.Is(err, io.ErrClosedPipe), "%v", err)
+	})
+}
+
+// The time for unread data is no multiple of the time between checks.
+func TestStallConnEndsOnTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		c := &stallConn{Conn: server, limit: testStallTimeout}
+		c.activity.http2.Store(true)
+		c.sent.Store(5 * minReadRate)
+		start := time.Now()
+		_, err := c.Write([]byte("data"))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		within(t, testStallTimeout+5*time.Second+testStallTimeout/stallChecks, 0, start)
 	})
 }
 
