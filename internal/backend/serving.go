@@ -102,7 +102,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 		return http.ErrServerClosed
 	}
 
-	// Keep Handle synchronous for the caller that tracks active connections.
+	// Keep HandleContext synchronous for the caller that tracks active connections.
 	c := &trackedConn{Conn: conn, ctx: ctx, done: make(chan struct{})}
 	// HTTP upgrades can hijack the connection. Force-close it on the caller's
 	// hard deadline even after net/http has stopped tracking it.
