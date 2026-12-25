@@ -1209,8 +1209,16 @@ func (c *refillConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+// addTestStreamLocked opens a stream that has no request and no handler.
+func addTestStreamLocked(c *directH2Conn, id uint32) *h2Stream {
+	st := &h2Stream{c: c, id: id}
+	st.cond.L = &c.mu
+	c.streams[id] = st
+	return st
+}
+
 // A stream must neither keep writing for other streams without end nor wait
-// for output appended after its own.
+// without end while they add to the pending output.
 func TestDirectH2FlushIsBounded(t *testing.T) {
 	host, port := startHTTPOrigin(t, echoRequest)
 	conns := make(chan *refillConn, 1)
@@ -1236,68 +1244,80 @@ func TestDirectH2FlushIsBounded(t *testing.T) {
 		}
 		sc.mu.Unlock()
 	}
-	finish := func(what string, done chan error) {
-		t.Helper()
-		select {
-		case err := <-done:
-			require.NoError(t, err)
-		case <-time.After(10 * time.Second):
-			t.Fatal(what)
-		}
-	}
-	flush := func() chan error {
-		done := make(chan error, 1)
-		go func() {
-			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			done <- sc.flushLocked()
-		}()
-		return done
-	}
 
 	rc.refill.Store(&fill)
 	fill()
-	finish("the writer is stuck writing for other streams", flush())
+	flushed := make(chan error, 1)
+	go func() {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		flushed <- sc.flushLocked()
+	}()
+	select {
+	case err := <-flushed:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the writer is stuck writing for other streams")
+	}
 
-	// Now let writes through one at a time. Each waiter arrives with a full
-	// buffer pending and may go on as soon as that buffer has been taken.
+	// Now let writes through one at a time, while other streams refill the
+	// buffer whenever they can. The waiter must still get its turn.
 	step, stop := make(chan struct{}), make(chan struct{})
-	entered := make(chan struct{}, 1024)
 	gated := func() {
-		fill()
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
 		select {
 		case <-step:
 		case <-stop:
 		}
 	}
+	rc.refill.Store(&gated)
+	const others = 8
+	turns := 0 // guarded by sc.mu
+	var wg sync.WaitGroup
+	for i := range others {
+		wg.Go(func() {
+			sc.mu.Lock()
+			defer sc.mu.Unlock()
+			st := addTestStreamLocked(sc, uint32(1001+2*i))
+			for sc.waitRoomLocked(st) == nil {
+				turns++
+				sc.wbuf = append(sc.wbuf, full[:h2MinMaxFrameSize]...)
+				_ = sc.flushLocked()
+				sc.mu.Unlock()
+				runtime.Gosched()
+				sc.mu.Lock()
+			}
+		})
+	}
 	defer func() {
 		none := func() {}
 		rc.refill.Store(&none)
 		close(stop)
+		sc.closeConn()
+		wg.Wait()
 	}()
-	rc.refill.Store(&gated)
-	<-entered
 	for range 50 {
-		done := flush()
-		eventually(t, "the waiter to block", func() bool { return countStacks("sync.(*Cond).Wait", "flushLocked") > 0 })
-		// crypto/tls picks the record size, so one buffer takes any number
-		// of writes.
-		for gen := sc.genForTest(); sc.genForTest() == gen; {
-			step <- struct{}{}
-			<-entered
+		done := make(chan error, 1)
+		before := 0
+		go func() {
+			sc.mu.Lock()
+			defer sc.mu.Unlock()
+			st := addTestStreamLocked(sc, 999)
+			before = turns
+			err := sc.waitRoomLocked(st)
+			before = turns - before
+			delete(sc.streams, st.id)
+			done <- err
+		}()
+		for len(done) == 0 {
+			select {
+			case step <- struct{}{}:
+			case <-time.After(10 * time.Second):
+				t.Fatal("nothing writes, but the waiter is still waiting")
+			}
 		}
-		finish("the waiter is stuck behind other streams' output", done)
+		require.NoError(t, <-done)
+		require.LessOrEqual(t, before, others, "turns of other streams before the waiter's")
 	}
-}
-
-func (c *directH2Conn) genForTest() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.flushGen
 }
 
 type readDeadlineConn struct {
@@ -1386,9 +1406,9 @@ func TestDirectH2WaiterWakesWhenBufferIsTaken(t *testing.T) {
 	go func() {
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
-		done <- sc.flushLocked()
+		done <- sc.waitRoomLocked(addTestStreamLocked(sc, 999))
 	}()
-	eventually(t, "the waiter to block", func() bool { return countStacks("sync.(*Cond).Wait", "flushLocked") > 0 })
+	eventually(t, "the waiter to block", func() bool { return countStacks("sync.(*Cond).Wait", "waitRoomLocked") > 0 })
 	sc.mu.Lock()
 	sc.spawnFlusherLocked()
 	sc.mu.Unlock()
@@ -1396,7 +1416,56 @@ func TestDirectH2WaiterWakesWhenBufferIsTaken(t *testing.T) {
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("the waiter slept through the flusher taking its frames")
+		t.Fatal("the waiter slept through the flusher taking the buffer")
 	}
 	eventually(t, "the held write", gate.blocked)
+}
+
+// The end of a connection waits for output that another goroutine is writing,
+// but not for longer.
+func TestDirectH2EndWaitsForWriter(t *testing.T) {
+	host, port := startHTTPOrigin(t, echoRequest)
+	gates := make(chan *writeGate, 1)
+	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+		g := newWriteGate(c)
+		gates <- g
+		return g
+	}})
+	c := newRawH2Client(t, addr, roots)
+	require.Equal(t, 200, c.wait(c.get("/")).status)
+	sc, gate := onlyH2Conn(t, b), <-gates
+	eventually(t, "the connection to go quiet", func() bool {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		return !sc.flushing && sc.handlers == 0
+	})
+	gate.hold(true)
+	require.NoError(t, c.fr.WritePing(false, [8]byte{1}))
+	eventually(t, "the PING reply to block", gate.blocked)
+	go sc.startGracefulShutdown()
+	eventually(t, "the shutdown to wait", func() bool { return countStacks("sync.(*Cond).Wait", "finishOutput") > 0 })
+	gate.hold(false)
+	eventually(t, "the end of the output", sc.isLingering)
+	c.waitGoAway()
+	require.Len(t, c.pingAcks, 1)
+	require.NotNil(t, c.goAway)
+}
+
+// One write can be larger than the pending output may become.
+func TestDirectH2WriteLargerThanPendingLimit(t *testing.T) {
+	host, port := startHTTPOrigin(t, echoRequest)
+	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 20})
+	require.NoError(t, c.fr.WriteWindowUpdate(0, 1<<20))
+	c.ping()
+	sc := onlyH2Conn(t, b)
+	body := numberedBody(1, 3*h2MaxPendingWrite)
+	done := make(chan error, 1)
+	go func() {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		done <- sc.writeDataLocked(addTestStreamLocked(sc, 999), body, true)
+	}()
+	require.True(t, bytes.Equal(body, c.wait(999).body))
+	require.NoError(t, <-done)
 }

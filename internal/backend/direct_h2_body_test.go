@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -213,61 +214,86 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 	require.EqualValues(t, 1, wc.writes.Load()-before)
 }
 
-// While the client does not read, streams hold a bounded amount of output,
-// and a reset takes effect. Everything resumes once the client reads again.
+// While the client does not read, streams wait instead of queuing output, and a
+// reset takes effect. Everything resumes once the client reads again.
 func TestDirectH2UnreadBodiesAreBounded(t *testing.T) {
-	const streams, size = 12, 1 << 20
+	const streams = 100
 	host, port := startHTTPOrigin(t, func(w http.ResponseWriter, r *http.Request) {
 		seed, _ := strconv.Atoi(r.URL.Query().Get("seed"))
+		size, _ := strconv.Atoi(r.URL.Query().Get("size"))
 		w.Header().Set("Content-Length", strconv.Itoa(size))
+		w.Header().Set("X-Pad", r.Header.Get("X-Pad"))
 		_, _ = w.Write(numberedBody(uint32(seed), size))
 	})
-	gates := make(chan *writeGate, 1)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
-		g := newWriteGate(c)
-		gates <- g
-		return g
-	}})
-	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})
-	require.NoError(t, c.fr.WriteWindowUpdate(0, 1<<30))
-	require.NoError(t, c.fr.WritePing(false, [8]byte{}))
-	for len(c.pingAcks) == 0 {
-		require.True(t, c.readFrame())
-	}
-	sc, gate := onlyH2Conn(t, b), <-gates
-	gate.hold(true)
-	ids := make([]uint32, streams)
-	for i := range ids {
-		ids[i] = c.get("/?seed=" + strconv.Itoa(i+1))
-	}
-	eventually(t, "every stream to wait for the client", func() bool {
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		return sc.handlers == streams && sc.flushing && len(sc.wbuf) >= h2MaxPendingWrite
-	})
-	eventually(t, "all large buffers to be used", func() bool {
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		return sc.largeBuffers == h2MaxLargeBuffers
-	})
-	require.NoError(t, c.fr.WriteRSTStream(ids[0], http2.ErrCodeCancel))
-	eventually(t, "the reader to process the reset", func() bool {
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		return sc.streams[ids[0]] == nil
-	})
-	sc.mu.Lock()
-	pending := len(sc.wbuf)
-	sc.mu.Unlock()
-	require.LessOrEqual(t, pending, h2MaxPendingWrite+streams*h2MinMaxFrameSize)
+	pad := [2]string{"x-pad", strings.Repeat("p", 3000)} // makes headers count
+	handler := [2]string{"te", "trailers"}
+	for _, test := range []struct {
+		name  string
+		size  int
+		extra [][2]string
+	}{
+		{"large", 128 << 10, nil},
+		{"small", 3000, nil}, // arrives together with its header
+		{"handler", 64 << 10, [][2]string{handler}},
+		{"large_headers", 128 << 10, [][2]string{pad}},
+		{"small_headers", 0, [][2]string{pad}},
+		{"handler_headers", 0, [][2]string{pad, handler}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gates := make(chan *writeGate, 1)
+			b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+				g := newWriteGate(c)
+				gates <- g
+				return g
+			}})
+			c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})
+			require.NoError(t, c.fr.WriteWindowUpdate(0, 1<<30))
+			c.ping()
+			sc, gate := onlyH2Conn(t, b), <-gates
+			gate.hold(true)
+			ids := make([]uint32, streams)
+			for i := range ids {
+				ids[i] = c.get("/?seed="+strconv.Itoa(i+1)+"&size="+strconv.Itoa(test.size), test.extra...)
+			}
+			eventually(t, "every stream to wait for the client", func() bool {
+				writing := countStacks("(*directH2Conn).runStream", "writePassLocked")
+				sc.mu.Lock()
+				defer sc.mu.Unlock()
+				return sc.maxClientStreamID == ids[streams-1] && len(sc.wbuf) >= h2MaxPendingWrite &&
+					sc.handlers == len(sc.roomWait)+writing
+			})
+			sc.mu.Lock()
+			pending, waiting, connected := len(sc.wbuf), len(sc.roomWait), 0
+			canceled := sc.roomWait[waiting-1].id
+			for _, st := range sc.streams {
+				if st.activeOrigin.Load() != nil {
+					connected++
+				}
+			}
+			sc.mu.Unlock()
+			require.LessOrEqual(t, pending, h2MaxPendingWrite+h2MinMaxFrameSize+4096)
+			require.Greater(t, waiting, streams/3)
+			if test.name == "small" {
+				require.Zero(t, connected, "a response that has arrived must not hold an origin connection")
+			}
 
-	gate.hold(false)
-	for i, id := range ids[1:] {
-		require.True(t, bytes.Equal(numberedBody(uint32(i+2), size), c.wait(id).body))
+			require.NoError(t, c.fr.WriteRSTStream(canceled, http2.ErrCodeCancel))
+			eventually(t, "the stream to be reset and its handler to end", func() bool {
+				sc.mu.Lock()
+				defer sc.mu.Unlock()
+				return sc.streams[canceled] == nil && len(sc.roomWait) == waiting-1
+			})
+			gate.hold(false)
+			for i, id := range ids {
+				if id != canceled {
+					require.True(t, bytes.Equal(numberedBody(uint32(i+1), test.size), c.wait(id).body))
+				}
+			}
+			eventually(t, "every stream to finish", func() bool {
+				sc.mu.Lock()
+				defer sc.mu.Unlock()
+				return sc.handlers == 0 && sc.largeBuffers == 0 && len(sc.roomWait) == 0
+			})
+		})
 	}
-	eventually(t, "every stream to finish", func() bool {
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		return sc.handlers == 0 && sc.largeBuffers == 0
-	})
 }

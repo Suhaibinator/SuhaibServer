@@ -32,7 +32,8 @@ import (
 // Frames from all streams are appended to one pending buffer. The first
 // goroutine to find no write in progress becomes the flusher and writes the
 // buffer, and any frames appended meanwhile, to the TLS connection. Under load
-// this coalesces frames from many streams into large writes. A stream with a
+// this coalesces frames from many streams into large writes. When the buffer is
+// full, streams wait for their turn before they add to it. A stream with a
 // large body that finds no write in progress becomes the flusher and sends its
 // DATA frames from its own buffer, after the pending ones. Either way, the TLS
 // records of one pass share a socket write (see corkConn). The reader never
@@ -60,7 +61,8 @@ const (
 	// Requests whose decoded header list exceeds this take the handler path,
 	// matching the direct HTTP/1.1 4 KiB header limit in spirit.
 	h2MaxFastHeaderList = 8 << 10
-	// Pending output beyond this makes writers wait for the flusher.
+	// Streams do not add to pending output beyond this. They wait for the
+	// flusher to take it.
 	h2MaxPendingWrite = 64 << 10
 	h2ReadBufSize     = h2MinMaxFrameSize + h2FrameHeaderLen + 4096
 	// DATA payload per frame so a frame fills exactly one 16 KiB TLS record.
@@ -174,8 +176,7 @@ type directH2Conn struct {
 	hdrSelfDp bool
 
 	mu       sync.Mutex
-	flowCond sync.Cond // send window, reset or close
-	wrCond   sync.Cond // flusher finished a pass
+	wrCond   sync.Cond // flusher finished
 	doneCond sync.Cond // last handler finished
 	// Guarded by mu.
 	streams           map[uint32]*h2Stream // open or half-closed streams
@@ -186,6 +187,8 @@ type directH2Conn struct {
 	pending           []*h2Stream
 	headerBytes       int // sum over handlers and pending
 	connSendWindow    int64
+	creditWait        h2WaitQueue // for connSendWindow
+	windowWaits       int         // streams waiting for their own window
 	peerInitWindow    int64
 	maxSendDelta      int64 // at least the highest sendDelta of any stream
 	peerMaxFrame      int
@@ -198,10 +201,10 @@ type directH2Conn struct {
 	sentTableUpdate   bool
 	wbuf              []byte
 	wspare            []byte
+	roomWait          h2WaitQueue // for room in wbuf
 	flushing          bool
-	flushGen          uint64 // incremented whenever a flusher takes wbuf
-	queuedControl     int    // control frames queued since then
-	werr              error  // output is over: failed, closed or lingering
+	queuedControl     int   // control frames queued since a flusher took wbuf
+	werr              error // output is over: failed, closed or lingering
 	workClosed        bool
 	largeBuffers      int       // in use by streams; at most h2MaxLargeBuffers
 	nextStall         time.Time // when to look for stalled streams, or zero
@@ -235,7 +238,6 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		connRecvAvail:  h2ConnRecvWindow,
 		work:           make(chan *h2Stream),
 	}
-	c.flowCond.L = &c.mu
 	c.wrCond.L = &c.mu
 	c.doneCond.L = &c.mu
 	c.dec.init(hpackDefaultTableSize)
@@ -602,8 +604,8 @@ func (c *directH2Conn) processSettings(flags byte, sid uint32, p []byte) error {
 	}
 	grows := initWindow > c.peerInitWindow
 	c.peerInitWindow = initWindow
-	if grows {
-		c.flowCond.Broadcast()
+	if grows && c.windowWaits > 0 {
+		c.wakeStreamsLocked()
 	}
 	c.wbuf = appendH2FrameHeader(c.wbuf, 0, h2FrameSettings, h2FlagAck, 0)
 	c.queuedControl++
@@ -625,7 +627,7 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		if c.connSendWindow > h2MaxWindow {
 			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
 		}
-		c.flowCond.Broadcast()
+		c.creditWait.wakeFirst()
 		return nil
 	}
 	st := c.streams[sid]
@@ -645,7 +647,7 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		return nil
 	}
 	c.maxSendDelta = max(c.maxSendDelta, st.sendDelta)
-	c.flowCond.Broadcast()
+	st.cond.Broadcast()
 	return nil
 }
 
@@ -734,6 +736,7 @@ func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block 
 
 	st := h2StreamPool.Get().(*h2Stream)
 	st.c = c
+	st.cond.L = &c.mu
 	st.id = sid
 	if err := c.dec.decode(block, st); err != nil {
 		st.release()
@@ -838,7 +841,7 @@ func (c *directH2Conn) processData(flags byte, sid uint32, p []byte) error {
 		if st.body.handlerClosed {
 			c.refundLocked(st, int64(len(data)))
 		} else {
-			st.body.buf = append(st.body.buf, data...)
+			st.body.buf.write(data)
 			st.body.cond.Broadcast()
 		}
 	}
@@ -893,7 +896,7 @@ func (c *directH2Conn) refundLocked(st *h2Stream, n int64) {
 	if st != nil && !st.reset && !st.remoteClosed {
 		st.recvAvail += n
 		st.recvUnsent += n
-		if st.recvUnsent >= h2WindowUpdateBatch || st.recvAvail < h2StreamRecvWindow/2 || (st.body != nil && len(st.body.buf) == 0) {
+		if st.recvUnsent >= h2WindowUpdateBatch || st.recvAvail < h2StreamRecvWindow/2 {
 			c.wbuf = appendH2WindowUpdate(c.wbuf, st.id, uint32(st.recvUnsent))
 			c.queuedControl++
 			st.recvUnsent = 0
@@ -960,15 +963,12 @@ func (c *directH2Conn) resetStreamLocked(st *h2Stream, code h2ErrCode, send bool
 		c.discardBodyLocked(st.body)
 		st.body.cond.Broadcast()
 	}
-	c.flowCond.Broadcast()
+	st.cond.Broadcast()
 }
 
 // discardBodyLocked drops unread request data and returns its credit.
 func (c *directH2Conn) discardBodyLocked(b *h2Body) {
-	if n := int64(len(b.buf)); n > 0 {
-		b.buf = nil
-		c.refundLocked(nil, n)
-	}
+	c.refundLocked(nil, int64(b.buf.discard()))
 }
 
 func (c *directH2Conn) resetStreamByID(sid uint32, code h2ErrCode) {
@@ -1072,7 +1072,7 @@ func (c *directH2Conn) finishOutput() {
 	}
 	c.lingering = true
 	c.werr = errH2ConnClosed
-	c.flowCond.Broadcast()
+	c.wakeStreamsLocked()
 	c.wrCond.Broadcast()
 	_ = c.tlsConn.SetReadDeadline(time.Now().Add(h2LingerTimeout))
 	c.mu.Unlock()
@@ -1104,7 +1104,7 @@ func (c *directH2Conn) closeConn() {
 	if c.werr == nil {
 		c.werr = errH2ConnClosed
 	}
-	c.flowCond.Broadcast()
+	c.wakeStreamsLocked()
 	c.wrCond.Broadcast()
 	c.mu.Unlock()
 	// A graceful end has already sent close_notify in finishOutput. Otherwise
@@ -1254,13 +1254,7 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 		c.doneCond.Broadcast()
 	}
 	last := c.goAwaySent && c.handlers == 0
-	// Do not wait for a goroutine that is already writing. This one no longer
-	// counts as a handler, so a client that resets streams without reading could
-	// pile up any number of them.
-	if !c.flushing {
-		_ = c.flushLocked()
-	}
-	c.mu.Unlock()
+	c.unlockFlush()
 	st.release()
 	if last {
 		c.finishOutput()
@@ -1268,14 +1262,76 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 	return next
 }
 
-// acquireSendLocked waits for flow-control credit for up to want bytes.
+// h2WaitQueue holds the streams that wait for something they share, in the
+// order in which they came. Only the first one is woken, and wakes the next when
+// it leaves. Waking all of them each time would cost more than sending the data.
+type h2WaitQueue []*h2Stream
+
+func (q h2WaitQueue) wakeFirst() {
+	if len(q) > 0 {
+		q[0].cond.Broadcast()
+	}
+}
+
+func (q *h2WaitQueue) leave(st *h2Stream) {
+	i := slices.Index(*q, st)
+	*q = slices.Delete(*q, i, i+1)
+	q.wakeFirst()
+}
+
+// wakeStreamsLocked makes all streams check again what they wait for.
+func (c *directH2Conn) wakeStreamsLocked() {
+	for _, st := range c.streams {
+		st.cond.Broadcast()
+	}
+}
+
+// sendErrLocked reports why st can send nothing more, if so.
+func (c *directH2Conn) sendErrLocked(st *h2Stream) error {
+	if st.reset {
+		return errH2StreamReset
+	}
+	if c.closed || c.werr != nil {
+		return errH2ConnClosed
+	}
+	return nil
+}
+
+// hasRoomLocked reports whether a stream may add to the pending output now.
+func (c *directH2Conn) hasRoomLocked() bool {
+	return len(c.wbuf) < h2MaxPendingWrite && len(c.roomWait) == 0
+}
+
+// waitRoomLocked waits until st may add a frame or a header block to the pending
+// output. Streams take turns, so none is left behind while others fill the
+// buffer again.
+func (c *directH2Conn) waitRoomLocked(st *h2Stream) error {
+	if c.hasRoomLocked() {
+		return c.sendErrLocked(st)
+	}
+	c.roomWait = append(c.roomWait, st)
+	defer c.roomWait.leave(st)
+	for {
+		if err := c.sendErrLocked(st); err != nil {
+			return err
+		}
+		if len(c.wbuf) >= h2MaxPendingWrite && !c.flushing {
+			_ = c.flushLocked() // releases c.mu, so check again
+			continue
+		}
+		if len(c.wbuf) < h2MaxPendingWrite && c.roomWait[0] == st {
+			return nil
+		}
+		st.cond.Wait()
+	}
+}
+
+// acquireSendLocked waits for room in the pending output and flow-control
+// credit for up to want bytes.
 func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 	for {
-		if st.reset {
-			return 0, errH2StreamReset
-		}
-		if c.closed || c.werr != nil {
-			return 0, errH2ConnClosed
+		if err := c.waitRoomLocked(st); err != nil {
+			return 0, err
 		}
 		n := int64(min(want, c.peerMaxFrame))
 		n = min(n, st.sendWindow(), c.connSendWindow)
@@ -1294,7 +1350,20 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 			continue
 		}
 		c.blockedLocked(st)
-		c.flowCond.Wait()
+		if st.sendWindow() <= 0 {
+			c.windowWaits++
+			st.cond.Wait()
+			c.windowWaits--
+		} else {
+			c.creditWait = append(c.creditWait, st)
+			for c.connSendWindow <= 0 && st.sendWindow() > 0 && c.sendErrLocked(st) == nil {
+				st.cond.Wait()
+			}
+			c.creditWait.leave(st)
+		}
+		if st.sendWindow() > 0 && c.connSendWindow > 0 {
+			st.blockedSince = time.Time{} // even if it has to wait for room now
+		}
 	}
 }
 
@@ -1304,11 +1373,8 @@ func (c *directH2Conn) writeDataLocked(st *h2Stream, p []byte, endStream bool) e
 		if !endStream {
 			return nil
 		}
-		if st.reset {
-			return errH2StreamReset
-		}
-		if c.closed || c.werr != nil {
-			return errH2ConnClosed
+		if err := c.waitRoomLocked(st); err != nil {
+			return err
 		}
 		c.wbuf = appendH2FrameHeader(c.wbuf, 0, h2FrameData, h2FlagEndStream, st.id)
 		c.localEndLocked(st)
@@ -1329,24 +1395,24 @@ func (c *directH2Conn) writeDataLocked(st *h2Stream, p []byte, endStream bool) e
 			c.localEndLocked(st)
 		}
 		p = p[n:]
-		if len(c.wbuf) >= h2MaxPendingWrite {
-			if err := c.flushLocked(); err != nil {
-				return err
-			}
-		}
 	}
 	return c.flushLocked()
+}
+
+// sendHeadersLocked appends a header block once there is room for it.
+func (c *directH2Conn) sendHeadersLocked(st *h2Stream, block []byte, endStream bool) error {
+	if err := c.waitRoomLocked(st); err != nil {
+		return err
+	}
+	return c.appendHeadersLocked(st, block, endStream)
 }
 
 // appendHeadersLocked appends a header block as HEADERS plus CONTINUATION
 // frames. The first block on the connection starts with a dynamic table size
 // update to zero, since the encoder never indexes.
 func (c *directH2Conn) appendHeadersLocked(st *h2Stream, block []byte, endStream bool) error {
-	if st.reset {
-		return errH2StreamReset
-	}
-	if c.closed || c.werr != nil {
-		return errH2ConnClosed
+	if err := c.sendErrLocked(st); err != nil {
+		return err
 	}
 	var first byte
 	extra := 0
@@ -1391,12 +1457,6 @@ func (c *directH2Conn) appendHeadersLocked(st *h2Stream, block []byte, endStream
 // Called and returns with c.mu held.
 func (c *directH2Conn) flushLocked() error {
 	if c.flushing {
-		// Wait while too much is pending, but only until the caller's own
-		// frames have been taken. Other streams may refill the buffer first.
-		gen := c.flushGen
-		for c.flushing && c.flushGen == gen && len(c.wbuf) >= h2MaxPendingWrite && c.werr == nil {
-			c.wrCond.Wait()
-		}
 		return c.werr
 	}
 	if c.werr != nil {
@@ -1461,9 +1521,9 @@ func (c *directH2Conn) writePendingLocked(limit int) error {
 	c.flushing = false
 	if c.werr != nil {
 		c.wbuf = c.wbuf[:0]
-		c.flowCond.Broadcast()
-		c.wrCond.Broadcast()
+		c.wakeStreamsLocked()
 	}
+	c.wrCond.Broadcast()
 	return c.werr
 }
 
@@ -1474,11 +1534,10 @@ func (c *directH2Conn) writePassLocked(body []byte, sid uint32, endStream bool) 
 	buf := c.wbuf
 	c.wbuf = c.wspare[:0]
 	c.wspare = nil
-	c.flushGen++
 	c.queuedControl = 0
-	// Wake streams waiting for their frames to be taken. The write can
-	// block for as long as the client does not read.
-	c.wrCond.Broadcast()
+	// There is room again. Do not wait for the write, which can block for as long
+	// as the client does not read.
+	c.roomWait.wakeFirst()
 	c.mu.Unlock()
 	err := c.writeRecords(buf, len(body) == 0)
 	if err == nil && len(body) > 0 {
@@ -1492,7 +1551,6 @@ func (c *directH2Conn) writePassLocked(body []byte, sid uint32, endStream bool) 
 		c.werr = err
 		go c.closeConn()
 	}
-	c.wrCond.Broadcast()
 }
 
 // writeRecords writes p one TLS record at a time. The records reach the
@@ -1602,7 +1660,7 @@ func appendH2ServerPreface(dst []byte) []byte {
 type h2Body struct {
 	st            *h2Stream
 	cond          sync.Cond
-	buf           []byte
+	buf           h2BodyBuffer
 	eof           bool
 	resetErr      error
 	handlerClosed bool
@@ -1625,12 +1683,8 @@ func (b *h2Body) Read(p []byte) (int, error) {
 		if b.handlerClosed {
 			return 0, http.ErrBodyReadAfterClose
 		}
-		if len(b.buf) > 0 {
-			n := copy(p, b.buf)
-			b.buf = b.buf[n:]
-			if len(b.buf) == 0 {
-				b.buf = nil
-			}
+		if b.buf.size > 0 {
+			n := b.buf.read(p)
 			c.refundLocked(b.st, int64(n))
 			return n, nil
 		}
@@ -1673,4 +1727,90 @@ func (b *h2Body) closeLocked() {
 	b.handlerClosed = true
 	b.st.c.discardBodyLocked(b)
 	b.cond.Broadcast()
+}
+
+// h2BodyBuffer holds the request data that the handler has not read yet. Its
+// chunks come from pools, since an upload uses up new ones all the time. A chunk
+// goes back once it has been read, so a quiet stream holds none.
+type h2BodyBuffer struct {
+	first, last *h2BodyChunk
+	size        int
+}
+
+type h2BodyChunk struct {
+	next *h2BodyChunk
+	r, w int // buf[r:w] has not been read; never empty while in use
+	buf  []byte
+}
+
+// The chunk sizes are those of net/http: 1, 2, 4, 8 and 16 KiB. Many streams
+// with little data each must not hold much more memory than data.
+const h2MinBodyChunk = 1 << 10
+
+var h2BodyChunkPools [5]sync.Pool
+
+// h2BodyChunkClass returns the pool of the smallest chunks that hold n bytes.
+// No DATA frame is longer than the largest.
+func h2BodyChunkClass(n int) int {
+	class := 0
+	for class < len(h2BodyChunkPools)-1 && h2MinBodyChunk<<class < n {
+		class++
+	}
+	return class
+}
+
+func (b *h2BodyBuffer) write(p []byte) {
+	b.size += len(p)
+	for len(p) > 0 {
+		if b.last == nil || b.last.w == len(b.last.buf) {
+			class := h2BodyChunkClass(len(p))
+			ch, _ := h2BodyChunkPools[class].Get().(*h2BodyChunk)
+			if ch == nil {
+				ch = &h2BodyChunk{buf: make([]byte, h2MinBodyChunk<<class)}
+			}
+			if b.last == nil {
+				b.first = ch
+			} else {
+				b.last.next = ch
+			}
+			b.last = ch
+		}
+		n := copy(b.last.buf[b.last.w:], p)
+		b.last.w += n
+		p = p[n:]
+	}
+}
+
+func (b *h2BodyBuffer) read(p []byte) (n int) {
+	for n < len(p) && b.size > 0 {
+		ch := b.first
+		m := copy(p[n:], ch.buf[ch.r:ch.w])
+		ch.r += m
+		n += m
+		b.size -= m
+		if ch.r == ch.w {
+			b.dropFirst()
+		}
+	}
+	return n
+}
+
+// discard drops all data and returns how much it was.
+func (b *h2BodyBuffer) discard() int {
+	n := b.size
+	for b.first != nil {
+		b.dropFirst()
+	}
+	b.size = 0
+	return n
+}
+
+func (b *h2BodyBuffer) dropFirst() {
+	ch := b.first
+	if b.first = ch.next; b.first == nil {
+		b.last = nil
+	}
+	clear(ch.buf[:ch.w]) // of request data, before another connection gets it
+	ch.next, ch.r, ch.w = nil, 0, 0
+	h2BodyChunkPools[h2BodyChunkClass(len(ch.buf))].Put(ch)
 }

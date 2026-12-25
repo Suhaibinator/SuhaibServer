@@ -364,7 +364,7 @@ func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	st.sentFinal = st.sentFinal || status >= http.StatusOK
-	if err := c.appendHeadersLocked(st, blk, endStream); err != nil {
+	if err := c.sendHeadersLocked(st, blk, endStream); err != nil {
 		return err
 	}
 	return c.flushLocked()
