@@ -35,7 +35,8 @@ CLI cannot resolve hook handlers from an embedding application.
 | `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
-Setting a sniffer field or a client timeout to zero selects its default.
+Setting a sniffer field or a client timeout to zero selects its default. To
+have no client timeout in practice, set a very long one, such as `8760h`.
 Listener port `"0"` lets the OS choose an ephemeral port. Other listener ports
 must differ. An origin requires a host and port in the range 1–65535. Omit URL
 schemes, paths and ports from `OriginServer`. Unlike `Hostname`, it can contain
@@ -54,7 +55,7 @@ internal addresses, is in the log:
 | `Connection to the origin failed` | `warn` | The proxy closed a client's TCP pass-through connection. |
 | `Origin is unavailable`, `Origin is available again` | `warn`, `info` | The state of a [pool member](origins.md#health-and-failure) has changed. |
 | `request hook blocked request` | `warn` | The client got status 403. |
-| `TLS handshake failed` | `info` | Often caused by clients, for example if they do not trust the certificate. |
+| `TLS handshake failed` | `info` | Often caused by clients, for example if they do not trust the certificate. With [ACME](acme.md), it can also say why there is no certificate. Failed HTTP/3 handshakes are not logged. |
 
 For each backend, the server logs at most five of the first three messages in ten
 seconds, so that an outage does not flood the log. The field `omitted` says how
@@ -64,7 +65,8 @@ but not responses that were cut short.
 
 Logged URLs contain the names of query parameters but not their values, for
 example `/reset?token=***`. Paths are logged as they are. Anything beyond 256
-characters is left out.
+characters is left out. The reason for an origin failure can quote what the
+origin has sent, so it is cut after 1024 characters.
 
 ## Client timeouts
 
@@ -77,20 +79,59 @@ using them. A [reload](reload.md) applies changes to new connections.
   SuhaibServer, set it higher than the time for which that proxy keeps idle
   connections. Otherwise, requests can fail now and then because the connection
   closes just as they are sent.
+
+  The time starts when the server has passed the last response to the operating
+  system, which can hold several megabytes for a slow client. On Linux, the
+  server then waits for the client to receive the rest, as long as some of it
+  moves within `ClientStallTimeout`. On other systems, an HTTP/2 client that needs
+  longer than `ClientIdleTimeout` for the rest can lose it.
 - `ClientStallTimeout` applies while response data waits for a client that takes
   none of it. If the client has stopped reading, the connection closes. Over
   HTTP/2 and HTTP/3, a client can also hold back a single response, and only
-  that response ends. Raise the setting for clients that pause downloads for
-  longer, such as media players or a restore that reads from the network. Below
-  a minute, it can cut off clients with very slow connections.
+  that response ends. It does not end while the client keeps taking data of
+  another response of more than 4 KB on the same connection, because that one
+  may just go first. [Direct HTTP forwarding](#direct-http-forwarding) over
+  HTTP/2 can tell the difference and spares only responses that wait for others.
 
-Neither limits the total time. Long downloads continue as long as the client
-reads, and event streams, WebSockets and gRPC streams can be quiet for any
-time. TCP pass-through has no such limits.
+  Clients can take in megabytes and then report nothing while they read these, so
+  a slow one looks the same as one that has stalled. The time is therefore longer by
+  one second for each 8 KB that the client may have yet to read, and by at most six
+  times the setting. With the default, a client that takes nothing at all has 5
+  minutes, and one that stops after 14 MB or more can have up to 35. Where the
+  server cannot tell how much the client has read, everything that it has sent
+  counts.
+
+  Raise the setting for clients that pause downloads for longer, such as media
+  players or a restore that reads from the network. Up to 16 KB must get through
+  within this time, so less than a minute can cut off very slow connections.
+
+  Also raise it if a proxy in front of SuhaibServer buffers large downloads for slow
+  clients. nginx by default stores up to 1 GB of a response in a file and then reads
+  nothing until its client has taken that. With the default of `5m`, a client that
+  downloads more than this needs about 0.5 MB per second, or the download is cut off.
+  A smaller `proxy_max_temp_file_size` in nginx also helps: with `64m`, 32 KB per
+  second are enough.
+
+Neither limits the total time. Event streams, WebSockets and gRPC streams can be
+quiet for any time, and long downloads continue as long as the client reads. Some
+that are very slow can still be cut off:
+
+- The client accepts megabytes in advance and reads less than 8 KB per second. It
+  has to be faster if it accepts more than 16 MB, like the proxies above, or if
+  `ClientStallTimeout` is lower than the default. With `1m`, a client that accepts
+  10 MB in advance can need 25 KB per second.
+- Over HTTP/2 and HTTP/3, a slow download holds up other responses on its
+  connection, because the client accepts nothing more before it has read some of it.
+  Without direct HTTP forwarding, those that wait can end after
+  `ClientStallTimeout`.
+
+TCP pass-through has no such limits.
 
 Some limits are fixed. A TLS handshake and an HTTP/1.1 request header have 10
 seconds each. An HTTP/3 connection closes after a minute without requests, or
-after 30 seconds if nothing arrives at all.
+after 30 seconds if nothing arrives at all. A client that has not read all of its
+last response within that minute can lose the rest, and so can a slow one that
+neither reports what it has read nor sends PINGs for 30 seconds.
 
 Request bodies have no limit, because uploads and gRPC streams can pause. A
 client can also stay within all limits by reading a little from time to time. To
@@ -110,8 +151,9 @@ OriginResponseTimeout: 60s
 ```
 
 This top-level setting applies to all TLS-terminating backends. The time starts
-once the whole request has been sent, so slow uploads do not count. It ends with
-the response header, so downloads and event streams can take any time after it.
+once the whole request has been sent, so slow uploads do not count. An upload
+that the origin stops reading is not ended either. The time ends with the
+response header, so downloads and event streams can take any time after it.
 When it runs out, the client gets status 504, and the request is not sent again.
 In a [pool](origins.md#health-and-failure), the member is also set aside.
 
@@ -172,7 +214,10 @@ connections.
   in it. Read it from the end. The last address is the connection to
   SuhaibServer, and the trusted proxy added the one before.
 - Do not list a load balancer that passes TLS through. It cannot change
-  headers, so every client behind it would be trusted.
+  headers, so every client behind it would be trusted. The same goes for
+  gateways that replace the client's address with their own (source NAT), as
+  Docker's userland proxy and Kubernetes services with
+  `externalTrafficPolicy: Cluster` can do.
 - `0.0.0.0/0` and `::/0` trust everyone. Use them only if nothing but your proxy
   can connect.
 
@@ -237,20 +282,24 @@ instead of handing them to Go's HTTP/2 server. Each connection allows 250
 concurrent streams and advertises 1 MiB stream and connection receive windows,
 like Go's server.
 
-The headers of one HTTP/2 request may take up to 64 KiB, counted uncompressed
-and with 32 bytes added for each field, and have up to 500 fields. Larger ones
-get status 431. The standard path and direct HTTP/1.1 allow about 1 MiB. All
-unfinished requests of a connection together may hold 4 MiB of headers and
-trailers, which is 16 KiB for each of 250 streams. Beyond that, new streams are
-refused with `REFUSED_STREAM`, which tells the client that it can safely send
-the request again.
+The headers of one HTTP/2 request, including its URL, may take up to 64 KiB,
+counted uncompressed and with 32 bytes added for each field, and have up to 500
+fields. Larger ones get status 431, and those of more than about 1 MiB in
+compressed form end the connection. The standard path and direct HTTP/1.1 allow
+about 1 MiB. All unfinished requests of a connection together may hold 4 MiB of
+headers and trailers, which is 16 KiB for each of 250 streams. Beyond that, new
+streams are refused with `REFUSED_STREAM`, which tells the client that it can
+safely send the request again. The trailers of one request have the same limits
+as its headers, and trailers beyond a limit reset the stream.
 
 Requests the direct path does not handle, such as uploads, run the regular
 proxy handler on the same connection, with the same request and response
 behavior as Go's HTTP/2 server. Bursts of streams the client resets
 immediately are limited, and a connection that keeps opening streams beyond
-the limit is closed with `ENHANCE_YOUR_CALM`. A client that sends control
-frames without reading the replies is disconnected once 10,000 are waiting.
+the limit is closed with `ENHANCE_YOUR_CALM`. If the client does not read, a
+stream that it resets can count until its queued response has been sent. A
+client that sends control frames without reading the replies is disconnected
+once 10,000 are waiting.
 
 A GET without `Accept-Encoding` or `Range` is sent to the origin with
 `Accept-Encoding: gzip`, and a gzip response is decompressed for the client,
@@ -349,12 +398,13 @@ filenames are resolved under `CertsPath`.
 Entries in `MtlsPolicy` and a hook's `match` are checked as well. Earlier
 versions accepted entries that could never match, which left the backend open
 although `MtlsEnabled` was set. `Paths` and `path_prefix` must start with `/`,
-be decoded, contain no `%`, `?`, `#`, `;`, backslash or `//`, and have no `.` or
-`..` segments. A hook's `host` is a single hostname, optionally with a port,
-which is ignored. `Queries` lists names only, such as `token` instead of
-`token=1`. A policy needs `Default: true` or at least one entry. Omit
-`MtlsPolicy` to require a certificate for every request. See
-[mTLS policies](../README.md#mtls-policies) for how entries are matched.
+be decoded, contain no `%`, `?`, `#`, `;`, `*`, backslash or `//`, and have no
+`.` or `..` segments. A final `/.` is allowed because it matches names such as
+`/.git`. A hook's `host` is a single hostname, optionally with a port, which is
+ignored. `Queries` lists names only, such as `token` instead of `token=1`, and
+`list` instead of `list[]` or `list[a]`. A policy needs `Default: true` or at
+least one entry. Omit `MtlsPolicy` to require a certificate for every request.
+See [mTLS policies](../README.md#mtls-policies) for how entries are matched.
 
 Earlier versions passed on `X-Real-IP`, `X-Forwarded-Host` and `Forwarded` from
 every client and appended to its `X-Forwarded-For`, so that clients could forge
@@ -368,8 +418,8 @@ the setting or raise it to 16384. Clients that resume an mTLS session with a
 longer certificate chain are otherwise disconnected.
 
 Earlier versions kept idle connections and stalled responses for any time. Check
-the new [client timeouts](#client-timeouts) if a load balancer connects to
-SuhaibServer or if clients pause downloads for minutes.
+the new [client timeouts](#client-timeouts) if a load balancer or another proxy
+connects to SuhaibServer, or if clients pause downloads for minutes.
 
 Earlier versions used the proxy from `HTTP_PROXY` for plain HTTP origins, SOCKS
 proxies included. The server now [connects to them directly](#environment-proxies).
@@ -390,9 +440,14 @@ they need a type, set it at the origin.
 
 Log messages no longer contain addresses and hostnames, which are now in fields
 such as `remoteAddr`, `sni` and `origin`. Check filters and alerts that match the
-text. Connections that end before a ClientHello, such as port checks, are only
-logged at `debug`. Applications that have set zap's global logger now
-[keep it](#embed-from-go).
+text. The server's own logger writes the first 100 entries with the same message
+in a second, and then every 100th. This now also applies to `New connection`, so
+the log is no basis for counting connections. Connections that end before a
+ClientHello, such as port checks, are only logged at `debug`. Applications that
+have set zap's global logger now [keep it](#embed-from-go).
+
+The metric `suhaibserver_origin_errors_total` no longer counts requests that fail
+because of the client, for example when it breaks off an upload.
 
 ## Embed from Go
 
@@ -411,7 +466,9 @@ The server clones Go's default HTTP transport for each pool, preserving
 dial and HTTP/2 settings. If your application replaces `http.DefaultTransport`
 with a different implementation of `http.RoundTripper`, it retains control
 of pooling, proxies and timeouts. The two idle connection settings and
-`OriginResponseTimeout` then have no effect.
+`OriginResponseTimeout` then have no effect. It must give up a request when the
+request's context ends. Otherwise, a health check that hangs never ends, and that
+member of an [origin pool](origins.md#health-and-failure) is not checked again.
 
 A `Proxy` function that your application sets on the default transport is kept
 and used for all origins. Do not return an HTTP proxy for plain HTTP origins, or

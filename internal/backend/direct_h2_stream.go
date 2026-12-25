@@ -57,6 +57,7 @@ type h2Stream struct {
 
 	// Guarded by c.mu.
 	sendDelta    int64 // send window less the connection's peerInitWindow
+	maxDelta     int64 // highest sendDelta so far
 	sent         int64 // bytes of the response queued or written so far
 	next         int   // size of the piece that it writes, or wrote last
 	recvAvail    int64
@@ -560,7 +561,9 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		break
 	}
 	if lastErr != nil {
-		if !st.canceled.Load() {
+		// When the connection ends, so does the dial, maybe before the stream
+		// is marked as canceled.
+		if !st.canceled.Load() && c.ctx.Err() == nil {
 			c.writeOriginError(st, lastErr, isHEAD)
 		}
 		return

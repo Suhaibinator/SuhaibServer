@@ -22,10 +22,12 @@ func checkPathPrefix(prefix string) error {
 	switch {
 	case !strings.HasPrefix(prefix, "/"):
 		return fmt.Errorf("%q must start with /", prefix)
+	case strings.Contains(prefix, "*"):
+		return fmt.Errorf("%q must not contain *: it is a prefix and there are no wildcards", prefix)
 	case strings.ContainsAny(prefix, "%?#;"):
 		return fmt.Errorf("%q must be a decoded path without %%, ?, # or ;", prefix)
 	// The last segment is only the beginning of one: "/." matches "/.git".
-	case !CanonicalPath(prefix + "x"):
+	case !CanonicalPath(prefix + "x"), strings.HasSuffix(prefix, "/.."):
 		return fmt.Errorf("%q must not contain //, a backslash or . and .. segments", prefix)
 	case strings.TrimSpace(prefix) != prefix:
 		return fmt.Errorf("%q must not end with a space", prefix)

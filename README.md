@@ -140,7 +140,7 @@ docker compose up -d
 Pass a YAML or JSON file to `suhaibserver <config-file>`. Use the field names and capitalization in [config.example.yaml](config.example.yaml).
 
 - `SniSniffer` specifies `MaxReadSize` in bytes and a `Timeout` duration such as `5s`.
-- `ClientIdleTimeout` and `ClientStallTimeout` end connections that clients keep open without using them. Check them if a load balancer connects to SuhaibServer. See [client timeouts](docs/configuration.md#client-timeouts).
+- `ClientIdleTimeout` and `ClientStallTimeout` end connections that clients keep open without using them. Check them if a load balancer or another proxy connects to SuhaibServer. See [client timeouts](docs/configuration.md#client-timeouts).
 - `OriginResponseTimeout` limits how long an origin may take to start its response. It is off by default. See [origin response timeout](docs/configuration.md#origin-response-timeout).
 - `Backends` lists the hosts. Each entry has a `Hostname`, `TerminateTLS`, `OriginServer` and `OriginPort`.
 - For TLS termination, set `TlsCertFile`, `TlsKeyFile` and the origin protocol (`OriginScheme` of `http` or `https`).
@@ -167,14 +167,14 @@ With `Default: false`, a matching path prefix or query key requires a certificat
 
 > **Do not combine `Default: true` with `Queries`** unless every page may be public. Clients choose the query themselves. With `Queries: [healthz]`, anyone can open `/admin?healthz` without a certificate.
 
-`Paths` are compared with the decoded path, character by character. `/admin` also covers `/administrator`, while `/admin/` covers neither `/administrator` nor `/admin` itself. In the same way, an exemption for `/public` also exempts `/public-drafts`. Write entries decoded, such as `/my files` instead of `/my%20files`. Entries that cannot match, and a policy without entries or `Default: true`, stop startup and fail `--validate`.
+`Paths` are compared with the decoded path, character by character. `/admin` also covers `/administrator`, while `/admin/` covers neither `/administrator` nor `/admin` itself. In the same way, an exemption for `/public` also exempts `/public-drafts`. Write entries decoded, such as `/my files` instead of `/my%20files`, and without wildcards: `/admin/` instead of `/admin/*`. `%2F` counts as `/`, so an exemption for `/public/` includes `/public%2Fx`, even if the origin reads that as a single segment. Entries that cannot match, and a policy without entries or `Default: true`, stop startup and fail `--validate`.
 
 The origin receives the path and query as the client wrote them and may understand them differently. A request therefore needs a certificate, whatever `Default` says, in these cases:
 
-- The backend has `Paths`, and the path contains `//`, a `.` or `..` segment, a backslash, `%00` or a doubly encoded character such as `%2561`. Encoded forms such as `%2e%2e` count too.
+- The backend has `Paths`, and the path contains `//`, a `.` or `..` segment, a backslash, `%00` or a doubly encoded character such as `%2561`. Encoded forms such as `%2e%2e` count too, and so do paths like `/x/;a/y` that contain `//` once `;` parameters are removed. This includes public URLs with another URL in the path, such as `/img/https://cdn.example.com/x.png`.
 - The path matches an entry only if case or `;` parameters are ignored, such as `/Admin` or `/;v=1/admin`.
-- The backend has `Queries`, the path matches no entry, and the query has an invalid `%` sequence, a `;` or more than 10,000 parameters.
-- A query key is not an entry, but some origins read it as one, such as `TOKEN`, `token[]` or `%20token`.
+- The backend has `Queries`, the path matches no entry, and the query has an invalid `%` sequence, a `;`, a `#`, a doubly encoded key or more than 10,000 parameters.
+- A query key is not an entry, but some origins read it as one, such as `TOKEN`, `token[]` or `%20token` for `token`, and `user.name` or `user[name` for `user_name`.
 
 Other backends forward such requests unchanged. The proxy does not know the origin's own rules, such as a rewrite or an alias that serves a protected page under another path. Where you can, use `Default: true` and list the public paths, so that a path you did not think of needs a certificate.
 
@@ -245,7 +245,7 @@ Backends:
 
 `host` is a single hostname. Case, a port and a trailing dot in the request make no difference. Omit it to run the hook for all hostnames of a wildcard backend.
 
-`path_prefix` is compared like an entry in [`Paths`](#mtls-policies). The hook also runs for paths that the origin may read differently, such as `//api` or `/API`, so that clients cannot avoid it. `RequestCtx.Host` and `RequestCtx.Path` contain what the client sent, with the path decoded. Normalize them before you compare them in a hook.
+`path_prefix` is compared like an entry in [`Paths`](#mtls-policies). The hook also runs for paths that the origin may read differently, such as `//api` or `/API`, so that clients cannot avoid it. Some of these have nothing to do with the prefix, such as `//other`. `RequestCtx.Host` and `RequestCtx.Path` contain what the client sent, with the path decoded. Normalize them before you compare them in a hook.
 
 `RequestCtx.ClientIP` is the address of the connection, which can be a proxy in front. `X-Real-IP` and the other [client address headers](docs/configuration.md#client-address-headers) in `RequestCtx.Req` are already those for the origin, not what the client sent, and a request hook can change them. `X-Forwarded-For` still lacks the address of the connection, which the proxy adds last.
 
@@ -253,7 +253,7 @@ If a request hook returns an error, the client gets status 403 with the text `Fo
 
 `timeout` sets when the hook's `ctx` ends. The proxy cannot stop a hook, so pass `ctx` to everything that takes time and return when it ends. A request hook that takes longer has failed, even if it returns no error in the end.
 
-Completion hooks run in the background, so clients do not wait for them. Hooks of several requests can run at the same time. Their `ctx` does not end when the client leaves. At shutdown, the server waits for them like for active requests. To limit slow hooks, a backend runs those of at most 1000 requests in the background. Beyond that, clients wait again.
+Completion hooks run in the background, so clients do not wait for them. Hooks of several requests can run at the same time. Their `ctx` does not end when the client leaves. At shutdown, the server waits for them like for active requests. If a request is still running at the [end of this time](docs/server-lifecycle.md), for example an open WebSocket, the `ctx` of its hooks has ended as well. To limit slow hooks, a backend runs those of at most 1000 requests in the background. Beyond that, clients wait again.
 
 If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
 
