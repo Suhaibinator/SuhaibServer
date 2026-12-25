@@ -14,8 +14,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -221,6 +223,44 @@ func TestIdleClientH2(t *testing.T) {
 			}
 			within(t, testIdleTimeout, 10*time.Second, start)
 		}
+	})
+}
+
+// An idle connection can close just as a request arrives. GOAWAY tells the client
+// whether it can send the request again. An upload that GOAWAY covered waited for
+// its body forever: nobody read from the connection any more, not even to find out
+// that the client had left.
+func TestDirectH2IdleTimeoutDuringHeader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(func() { time.Sleep(time.Second) }) // The origin's server lingers, too.
+		var uploads atomic.Int32
+		p := startBubbleProxy(t, 8, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "POST" {
+				uploads.Add(1)
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+		})
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"))
+		h2.wait(h2.get("/"))
+		synctest.Wait()
+
+		// The server takes a stream from the pool just before it decodes a header.
+		sc, newStream := onlyH2Conn(t, p.b), h2StreamPool.New
+		defer func() { h2StreamPool.New = newStream }()
+		h2StreamPool.New = func() any {
+			sc.startGracefulShutdown() // as after ClientIdleTimeout
+			return newStream()
+		}
+		runtime.GC()
+		runtime.GC() // The pool is empty now.
+
+		id := h2.send(h2Req("POST", "/", ae), false)
+		_, ok := h2.waitGoAway()
+		require.True(t, ok)
+		_ = h2.conn.Close()
+		eventually(t, "the connection to end", func() bool { return len(h2Conns(p.b)) == 0 })
+		require.Less(t, h2.goAwayLast, id)
+		require.Zero(t, uploads.Load(), "the client can send it again")
 	})
 }
 

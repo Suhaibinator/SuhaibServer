@@ -170,8 +170,8 @@ type directH2Conn struct {
 	doneCond sync.Cond // last handler finished
 	// Guarded by mu.
 	streams           map[uint32]*h2Stream // open or half-closed streams
-	maxClientStreamID uint32
-	handlers          int // running handlers, including reset streams
+	maxClientStreamID uint32               // highest accepted or refused; final once goAwaySent
+	handlers          int                  // running handlers, including reset streams
 	pending           []*h2Stream
 	connSendWindow    int64
 	maxSendWindow     int64 // highest connSendWindow so far
@@ -180,7 +180,6 @@ type directH2Conn struct {
 	connRecvAvail     int64
 	connRecvUnsent    int64
 	goAwaySent        bool
-	lastStreamID      uint32
 	lingering         bool // output finished; reading until the client closes
 	closed            bool
 	sentTableUpdate   bool
@@ -473,7 +472,7 @@ func (c *directH2Conn) processFrame(typ, flags byte, sid uint32, p []byte) error
 		}
 		c.mu.Lock()
 		defer c.unlockQueued()
-		if sid > c.maxClientStreamID {
+		if c.isIdleLocked(sid) {
 			return h2ConnError{h2ErrProtocol, "RST_STREAM on idle stream"}
 		}
 		if st := c.streams[sid]; st != nil {
@@ -598,7 +597,7 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 	}
 	st := c.streams[sid]
 	if st == nil {
-		if sid > c.maxClientStreamID {
+		if c.isIdleLocked(sid) {
 			return h2ConnError{h2ErrProtocol, "WINDOW_UPDATE on idle stream"}
 		}
 		return nil
@@ -671,30 +670,26 @@ func (h2DiscardSink) hpackField(_, _ []byte) error { return nil }
 
 var discardH2Fields hpackSink = h2DiscardSink{}
 
+// isIdleLocked reports whether the client has not opened sid yet. After GOAWAY,
+// frames for later streams are ignored: the client may not know of it yet.
+func (c *directH2Conn) isIdleLocked(sid uint32) bool {
+	return sid > c.maxClientStreamID && !c.goAwaySent
+}
+
 func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block []byte) error {
 	c.mu.Lock()
 	existing := c.streams[sid]
-	ignore := c.goAwaySent && sid > c.lastStreamID
 	isNew := existing == nil && sid > c.maxClientStreamID
-	if isNew {
-		c.maxClientStreamID = sid
-	}
 	c.mu.Unlock()
 
 	if existing != nil {
 		return c.onTrailers(sid, existing, endStream, block)
 	}
-	if !isNew && !ignore {
+	if !isNew {
 		// Like net/http: a HEADERS frame that neither opens a new stream
 		// nor carries trailers for an open one (a closed stream, or an
 		// identifier lower than one already used) is a connection error.
 		return h2ConnError{h2ErrProtocol, "HEADERS on closed or reused stream"}
-	}
-	if ignore {
-		if err := c.dec.decode(block, discardH2Fields); err != nil {
-			return h2ConnError{h2ErrCompression, "bad header block"}
-		}
-		return nil
 	}
 
 	st := h2StreamPool.Get().(*h2Stream)
@@ -705,16 +700,20 @@ func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block 
 		return h2ConnError{h2ErrCompression, "bad header block"}
 	}
 	st.endStream = endStream
-	if selfDep || st.malformed {
-		st.release()
-		c.writeRST(sid, h2ErrProtocol)
-		return nil
-	}
 
 	c.mu.Lock()
-	if c.closed {
+	// GOAWAY may have been sent during decoding. It does not cover this stream,
+	// so the client can safely send the request again on another connection.
+	if c.closed || c.goAwaySent {
 		c.mu.Unlock()
 		st.release()
+		return nil
+	}
+	c.maxClientStreamID = sid
+	if selfDep || st.malformed {
+		c.mu.Unlock()
+		st.release()
+		c.writeRST(sid, h2ErrProtocol)
 		return nil
 	}
 	if len(c.streams) >= h2MaxConcurrentStreams {
@@ -765,13 +764,13 @@ func (c *directH2Conn) processData(flags byte, sid uint32, p []byte) error {
 	c.connRecvAvail -= flowLen
 	st := c.streams[sid]
 	if st == nil || st.remoteClosed {
-		if sid > c.maxClientStreamID {
+		if c.isIdleLocked(sid) {
 			return h2ConnError{h2ErrProtocol, "DATA on idle stream"}
 		}
 		c.refundLocked(nil, flowLen)
 		if st != nil {
 			c.resetStreamLocked(st, h2ErrStreamClosed, true)
-		} else {
+		} else if sid <= c.maxClientStreamID {
 			c.queueRSTLocked(sid, h2ErrStreamClosed)
 		}
 		return nil
@@ -954,13 +953,12 @@ func (c *directH2Conn) goAway(code h2ErrCode) {
 		return
 	}
 	c.goAwaySent = true
-	c.lastStreamID = c.maxClientStreamID
 	// The client may have stopped reading. Do not wait for it for long.
 	_ = c.tlsConn.SetWriteDeadline(time.Now().Add(h2LingerTimeout))
 	for _, st := range c.streams {
 		c.resetStreamLocked(st, code, false)
 	}
-	c.wbuf = appendH2GoAway(c.wbuf, c.lastStreamID, code)
+	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, code)
 	c.mu.Unlock()
 	c.finishOutput()
 	c.drainInput()
@@ -975,9 +973,8 @@ func (c *directH2Conn) startGracefulShutdown() {
 		return
 	}
 	c.goAwaySent = true
-	c.lastStreamID = c.maxClientStreamID
-	c.wbuf = appendH2GoAway(c.wbuf, c.lastStreamID, h2ErrNo)
 	idle := c.handlers == 0 && len(c.pending) == 0
+	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, h2ErrNo)
 	c.unlockFlush()
 	if idle {
 		c.finishOutput()
