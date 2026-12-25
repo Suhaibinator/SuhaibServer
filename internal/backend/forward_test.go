@@ -51,7 +51,7 @@ func TestForwardWithoutCompletionHooks(t *testing.T) {
 	if w := request("/?token"); w.Code != http.StatusUnauthorized || called != 0 {
 		t.Fatalf("mTLS check returned %d and forwarded %d requests", w.Code, called)
 	}
-	if w := request("/"); w.Code != http.StatusBadGateway || w.Body.String() != "test origin error\n" || called != 1 {
+	if w := request("/"); w.Code != http.StatusBadGateway || w.Body.String() != "Bad Gateway\n" || called != 1 {
 		t.Fatalf("origin failure returned %d %q and forwarded %d requests", w.Code, w.Body, called)
 	}
 
@@ -64,8 +64,8 @@ func TestForwardWithoutCompletionHooks(t *testing.T) {
 			return errors.New("blocked")
 		}),
 	}}}
-	if w := request("/"); w.Code != http.StatusForbidden || called != 1 {
-		t.Fatalf("request hook returned %d and forwarded %d requests total", w.Code, called)
+	if w := request("/"); w.Code != http.StatusForbidden || w.Body.String() != "Forbidden\n" || called != 1 {
+		t.Fatalf("request hook returned %d %q and forwarded %d requests total", w.Code, w.Body, called)
 	}
 }
 
@@ -84,6 +84,7 @@ func TestForwardWithCompletionHookOnly(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://example.com/payload", nil)
 	req.Header.Set("X-Request-Id", "test-request")
 	be.serveHTTP(httptest.NewRecorder(), req)
+	finishHooks(t, be)
 	if result.Status != http.StatusNoContent || result.ReqCtx.Path != "/payload" || result.ReqCtx.TraceID != "test-request" {
 		t.Fatalf("unexpected completion: %+v", result)
 	}

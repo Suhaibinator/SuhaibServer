@@ -261,11 +261,11 @@ func (st *h2Stream) isReset() bool {
 // cancelWork aborts whatever the handler is waiting on. Called with c.mu held.
 func (st *h2Stream) cancelWork() {
 	st.canceled.Store(true)
+	if st.cancel != nil {
+		st.cancel() // first, to explain why reads from the origin fail
+	}
 	if oc := st.activeOrigin.Swap(nil); oc != nil {
 		_ = oc.Close()
-	}
-	if st.cancel != nil {
-		st.cancel()
 	}
 }
 
@@ -602,6 +602,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		if err != nil {
 			st.discardOrigin(oc)
 			st.block = blk
+			st.logCutResponse(err)
 			c.resetStream(st, h2ErrInternal)
 			return
 		}
@@ -726,6 +727,7 @@ func (c *directH2Conn) streamBody(st *h2Stream, oc *directConn, dt *directTransp
 			st.discardOrigin(oc)
 			if rem > 0 && !st.canceled.Load() {
 				// Truncated or failed origin body: abort like ReverseProxy.
+				st.logCutResponse(rerr)
 				c.resetStream(st, h2ErrInternal)
 			}
 			return used
@@ -749,11 +751,21 @@ func (c *directH2Conn) resetStream(st *h2Stream, code h2ErrCode) {
 	}
 }
 
+// logCutResponse reports a body that the origin did not finish.
+func (st *h2Stream) logCutResponse(err error) {
+	if st.canceled.Load() {
+		return // The client has gone, or the server is stopping.
+	}
+	st.c.b.logCutResponse(err, string(st.pseudoBytes(h2PseudoAuthority)), string(st.pseudoBytes(h2PseudoPath)))
+}
+
 // writeOriginError mirrors writeProxyError (http.Error with 502 or 504) as
 // net/http's HTTP/2 server would send it, including Content-Length on HEAD.
 func (c *directH2Conn) writeOriginError(st *h2Stream, err error, isHEAD bool) {
-	msg := err.Error()
-	blk := appendHpackStatus(st.block[:0], proxyErrorStatus(err))
+	c.b.logRequestFailure(err, string(st.pseudoBytes(h2PseudoAuthority)), string(st.pseudoBytes(h2PseudoPath)))
+	status := proxyErrorStatus(err)
+	msg := http.StatusText(status)
+	blk := appendHpackStatus(st.block[:0], status)
 	if len(c.altSvc) > 0 {
 		blk = appendHpackField(blk, h2NameAltSvc, c.altSvc)
 	}

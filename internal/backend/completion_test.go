@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func completionBackend(t *testing.T, origin *httptest.Server) (*Backend, <-chan hooks.ResponseCtx) {
@@ -36,6 +39,15 @@ func completionBackend(t *testing.T, origin *httptest.Server) (*Backend, <-chan 
 		t.Fatal(err)
 	}
 	return b, results
+}
+
+func finishHooks(t *testing.T, b *Backend) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := b.FinishHooks(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCompletionWaitsForStream(t *testing.T) {
@@ -80,6 +92,7 @@ func TestCompletionWaitsForStream(t *testing.T) {
 	if err != nil || string(last) != "last" {
 		t.Fatalf("last chunk = %q, err = %v", last, err)
 	}
+	finishHooks(t, b)
 	select {
 	case result := <-results:
 		if result.Status != http.StatusCreated || result.Headers.Get("X-Result") != "stream" ||
@@ -131,6 +144,7 @@ func TestCompletionReportsInterruptedTransfers(t *testing.T) {
 				}()
 				b.serveProxy(w, req, hooks.RequestCtx{}, time.Now())
 			}()
+			finishHooks(t, b)
 			if len(results) != 1 {
 				t.Fatalf("got %d completions, want 1", len(results))
 			}
@@ -155,6 +169,7 @@ func TestCompletionReportsOriginErrorsAndCancellation(t *testing.T) {
 		w := httptest.NewRecorder()
 		b.serveProxy(w, req, hooks.RequestCtx{}, time.Now())
 		cancel()
+		finishHooks(t, b)
 		if len(results) != 1 {
 			t.Fatalf("got %d completions, want 1", len(results))
 		}
@@ -219,5 +234,124 @@ func TestCompletionAfterProtocolUpgrade(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("no completion after upgrade closed")
+	}
+}
+
+// Whatever a response is like, the client has all of it before the hooks end.
+func TestCompletionHooksDoNotDelayResponse(t *testing.T) {
+	origin := localOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/small":
+			_, _ = io.WriteString(w, "small")
+		case "/chunked":
+			_, _ = io.WriteString(w, "chu")
+			_ = http.NewResponseController(w).Flush()
+			_, _ = io.WriteString(w, "nked")
+		default:
+			panic(http.ErrAbortHandler)
+		}
+	})
+	b := localHTTPBackend(t, config.BackendConfig{Hostname: "one.test", OriginServer: origin.OriginServer, OriginPort: origin.OriginPort})
+	routeOneTest(b)
+	release := make(chan struct{})
+	results := make(chan hooks.ResponseCtx, 9)
+	b.hookPlan.Completion = []hooks.ResolvedHook{{Timeout: time.Minute, Registration: hooks.Registration{
+		Kind: hooks.OnRequestCompleted,
+		Handler: hooks.CompletionHook(func(ctx context.Context, rc hooks.ResponseCtx) error {
+			<-release
+			// The end of the request does not cancel them either.
+			assert.NoError(t, ctx.Err())
+			assert.NoError(t, rc.ReqCtx.Req.Context().Err())
+			results <- rc
+			return nil
+		}),
+	}}}
+	tcp, udp, roots := serveLocalBackend(t, b)
+	want := map[string]int{"/small": 200, "/chunked": 200, "/none": 502}
+	for proto, client := range clientsOf(t, tcp, udp, roots) {
+		for path, status := range want {
+			resp, body, err := get(t, client, http.MethodGet, path, nil)
+			require.NoError(t, err, "%s %s", proto, path)
+			require.Equal(t, status, resp.StatusCode)
+			require.Equal(t, map[string]string{"/small": "small", "/chunked": "chunked", "/none": "Bad Gateway\n"}[path], body)
+		}
+	}
+	require.Empty(t, results)
+	close(release)
+	finishHooks(t, b)
+	require.Len(t, results, 9)
+	for range 9 {
+		rc := <-results
+		require.Equal(t, want[rc.ReqCtx.Path], rc.Status)
+	}
+}
+
+// Slow hooks must not pile up without a limit. Clients wait for further ones.
+func TestCompletionHooksInBackgroundAreLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := forwardingBackend(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{Header: make(http.Header), StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		})
+		b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestCompleted,
+			Handler: hooks.CompletionHook(func(context.Context, hooks.ResponseCtx) error { time.Sleep(time.Second); return nil })}}}
+		start := time.Now()
+		for range completionSlots {
+			b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/", nil))
+		}
+		require.Zero(t, time.Since(start))
+		b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/", nil))
+		require.Equal(t, time.Second, time.Since(start))
+	})
+}
+
+func TestFinishHooks(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		hook, grace time.Duration
+		want        error
+	}{
+		{"in_time", 5 * time.Second, 30 * time.Second, nil},
+		{"too_slow", time.Hour, 30 * time.Second, context.DeadlineExceeded},
+		{"nothing_runs", 0, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := forwardingBackend(t, func(*http.Request) (*http.Response, error) {
+					return &http.Response{Header: make(http.Header), StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+				})
+				var took time.Duration
+				b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestCompleted,
+					Handler: hooks.CompletionHook(func(ctx context.Context, _ hooks.ResponseCtx) error {
+						start := time.Now()
+						select {
+						case <-time.After(tc.hook):
+						case <-ctx.Done():
+						}
+						took = time.Since(start)
+						return ctx.Err()
+					})}}}
+				send := func() {
+					b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/", nil))
+				}
+				if tc.hook > 0 {
+					send()
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), tc.grace)
+				defer cancel()
+				start := time.Now()
+				require.ErrorIs(t, b.FinishHooks(ctx), tc.want)
+				limit := min(tc.hook, tc.grace)
+				require.Equal(t, limit, time.Since(start))
+				synctest.Wait()
+				require.Equal(t, limit, took)
+
+				// Hooks of a request that was interrupted at the end must not go on.
+				time.Sleep(tc.grace)
+				tc.hook = time.Hour
+				send()
+				synctest.Wait()
+				require.Zero(t, took)
+			})
+		})
 	}
 }

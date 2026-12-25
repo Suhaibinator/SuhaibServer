@@ -65,7 +65,7 @@ func TestTunnelsPassByUnreachableMember(t *testing.T) {
 	}})
 	defer router.stop()
 	pool := router.fallback
-	pool.markFailed(pool.members[0], true)
+	pool.markFailed(pool.members[0], net.ErrClosed, true)
 	expireOrigins(pool)
 	start := time.Now()
 	for range 8 {

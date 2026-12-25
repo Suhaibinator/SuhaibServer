@@ -165,6 +165,7 @@ func TestMisdirectedRequestsAreNotObserved(t *testing.T) {
 	require.Zero(t, called)
 	require.Zero(t, b.metrics.requests.count)
 	require.Equal(t, http.StatusNoContent, send("one.test"))
+	finishHooks(t, b)
 	require.Equal(t, 3, called)
 	require.Equal(t, uint64(1), b.metrics.requests.count)
 }

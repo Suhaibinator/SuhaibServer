@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestBodylessUsesCustomProxyOnce(t *testing.T) {
@@ -36,7 +37,7 @@ func TestBodylessUsesCustomProxyOnce(t *testing.T) {
 	b.serveHTTP(w, r)
 	require.Equal(t, 1, calls)
 	require.Equal(t, http.StatusBadGateway, w.Code)
-	require.Contains(t, w.Body.String(), "selector error")
+	require.Equal(t, "Bad Gateway\n", w.Body.String())
 }
 
 func TestBodylessDeclinesComplexRequests(t *testing.T) {
@@ -72,12 +73,17 @@ func TestBodylessAbortsPartialResponse(t *testing.T) {
 		w.Header().Set("Content-Length", "5")
 		io.WriteString(w, "part")
 	})
+	logs := captureLogs(t, zap.WarnLevel)
 	w := httptest.NewRecorder()
 	ctx := context.WithValue(t.Context(), http.ServerContextKey, &http.Server{})
-	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/x?token=s3cret", nil)
 	r.Header.Set("Accept-Encoding", "identity")
 	require.PanicsWithValue(t, http.ErrAbortHandler, func() { b.serveHTTP(w, r) })
 	require.Equal(t, "part", w.Body.String())
+	entries := logs.FilterMessage(responseCut).All()
+	require.Len(t, entries, 1)
+	require.Equal(t, "/x?token=***", entries[0].ContextMap()["url"])
+	require.Equal(t, "unexpected EOF", entries[0].ContextMap()["error"])
 }
 
 func TestBodylessResponseHeaders(t *testing.T) {

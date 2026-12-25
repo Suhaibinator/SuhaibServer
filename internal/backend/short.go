@@ -1,9 +1,7 @@
 package backend
 
 import (
-	"context"
 	"io"
-	"log"
 	"maps"
 	"net/http"
 	"net/http/httptrace"
@@ -20,7 +18,7 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 	p := b.ReverseProxy
 	dt := b.direct
 	if dt == nil || p.Transport != dt.base || p.Director == nil || p.Rewrite != nil || p.ModifyResponse != nil ||
-		p.ErrorHandler == nil || p.ErrorLog != nil || p.BufferPool != &responseBuffers || p.FlushInterval != 0 ||
+		p.ErrorHandler == nil || p.ErrorLog != b.defaultErrorLog || p.BufferPool != &responseBuffers || p.FlushInterval != 0 ||
 		(r.Method != http.MethodGet && r.Method != http.MethodHead) || r.ContentLength != 0 ||
 		r.Trailer != nil || r.TransferEncoding != nil || r.Form != nil || r.PostForm != nil || r.MultipartForm != nil ||
 		r.Header == nil || ip == "" || r.Context().Done() == nil || httptrace.ContextClientTrace(r.Context()) != nil {
@@ -65,7 +63,7 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 				p.ErrorHandler(w, out, err)
 				return true
 			}
-			s.abortCopy(r, err)
+			b.abortCopy(s, r, err)
 		}
 		return true
 	}
@@ -84,7 +82,7 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 
 	defer resp.Body.Close()
 	if err := s.writeResponse(resp); err != nil {
-		s.abortCopy(r, err)
+		b.abortCopy(s, r, err)
 	}
 	return true
 }
@@ -116,16 +114,15 @@ func (s *directRequest) prepareOutRequest(r *http.Request, ip string, director f
 	return out
 }
 
-func (s *directRequest) abortCopy(r *http.Request, err error) {
+func (b *Backend) abortCopy(s *directRequest, r *http.Request, err error) {
 	// Match ReverseProxy: log origin read errors and abort partial
 	// responses only when net/http will recover ErrAbortHandler.
-	if !s.writeFailed && err != context.Canceled {
-		log.Printf("httputil: ReverseProxy read error during body copy: %v", err)
+	if !s.writeFailed && r.Context().Err() == nil {
+		b.logCutResponse(err, r.Host, r.URL.RequestURI())
 	}
 	if r.Context().Value(http.ServerContextKey) != nil {
 		panic(http.ErrAbortHandler)
 	}
-	log.Printf("proxy response copy failed outside net/http: %v", err)
 }
 
 func (s *directRequest) writeResponse(resp *http.Response) error {

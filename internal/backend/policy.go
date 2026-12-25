@@ -34,7 +34,7 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 		zap.L().Debug("mTLS is enabled but policy is nil; returning true always.")
 		return func(u *url.URL) bool {
 			if ce := zap.L().Check(zap.DebugLevel, "mTLSLogic => true"); ce != nil {
-				ce.Write(zap.String("url", u.String()))
+				ce.Write(zap.String("url", logTarget(u.RequestURI())))
 			}
 			return true
 		}
@@ -67,7 +67,7 @@ func buildMTLSLogic(bcfg config.BackendConfig) func(u *url.URL) bool {
 
 		if ce := zap.L().Check(zap.DebugLevel, "mTLS decision"); ce != nil {
 			ce.Write(
-				zap.String("url", u.String()),
+				zap.String("url", logTarget(u.RequestURI())),
 				zap.Bool("requireMTLS", result),
 				zap.Bool("defaultMTLS", defaultMTLS),
 				zap.Bool("matchesException", matchesException),

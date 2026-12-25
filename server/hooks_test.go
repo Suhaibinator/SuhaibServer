@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"github.com/stretchr/testify/require"
@@ -44,4 +45,29 @@ func TestHooksCannotBeAvoided(t *testing.T) {
 		check("other.hook.test", "/api", http.StatusOK) // another name of the same backend
 		check("other.hook.test", "//api", http.StatusOK)
 	}
+}
+
+// Completion hooks outlive their requests, but not the server.
+func TestShutdownEndsCompletionHooks(t *testing.T) {
+	t.Cleanup(hooks.ResetRegistryForTesting)
+	started, canceled := make(chan struct{}), make(chan struct{})
+	require.NoError(t, hooks.Register(hooks.Registration{
+		Name: "slow", Kind: hooks.OnRequestCompleted,
+		Handler: hooks.CompletionHook(func(ctx context.Context, _ hooks.ResponseCtx) error {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return ctx.Err()
+		}),
+	}))
+	p := startPolicyProxy(t, []HookConfig{{Name: "slow", Kind: hooks.OnRequestCompleted}},
+		BackendConfig{Hostname: "slow.test", Hooks: BackendHooks{OnRequestCompleted: []string{"slow"}}})
+	require.Equal(t, http.StatusOK, p.send(t, p.transport(t, "slow.test", "h1"), "slow.test", "GET", "/"))
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err := p.routes.shutdown(ctx, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "slow.test: completion hooks still running")
+	<-canceled
 }

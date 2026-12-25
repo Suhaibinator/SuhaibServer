@@ -258,6 +258,36 @@ func TestExecuteHook_Timeout(t *testing.T) {
 	}
 }
 
+// A hook that ignores its context returns too late. Success must not count then.
+func TestExecuteHook_IgnoredTimeout(t *testing.T) {
+	late := errors.New("late")
+	for _, result := range []error{nil, late} {
+		rh := hooks.ResolvedHook{Timeout: time.Millisecond, Registration: hooks.Registration{
+			Name: "deaf", Kind: hooks.OnRequestReceived,
+			Handler: hooks.RequestHook(func(ctx context.Context, _ hooks.RequestCtx) error {
+				<-ctx.Done() // for as long as it takes
+				return result
+			}),
+		}}
+		err := (&Backend{}).executeHook(t.Context(), rh, hooks.RequestCtx{}, hooks.ResponseCtx{})
+		if result == nil && (err == nil || err.Error() != "hook deaf timed out") {
+			t.Errorf("late success returned %v", err)
+		}
+		if result != nil && !errors.Is(err, result) {
+			t.Errorf("late error returned %v", err)
+		}
+	}
+	// A client that leaves does not make the hook fail.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	rh := hooks.ResolvedHook{Timeout: time.Minute, Registration: hooks.Registration{
+		Kind: hooks.OnRequestReceived, Handler: hooks.RequestHook(func(context.Context, hooks.RequestCtx) error { return nil }),
+	}}
+	if err := (&Backend{}).executeHook(ctx, rh, hooks.RequestCtx{}, hooks.ResponseCtx{}); err != nil {
+		t.Errorf("hook of a canceled request returned %v", err)
+	}
+}
+
 // TestExecuteHook_PanicRecovery verifies that panics in hooks are recovered.
 func TestExecuteHook_PanicRecovery(t *testing.T) {
 	ctx := context.Background()

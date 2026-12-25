@@ -72,7 +72,9 @@ no member is known to be healthy. This is the case after startup or a reload,
 after about ten seconds without requests, and when all members are down.
 
 If a connection to a member cannot be opened or its check fails, the member
-stays unavailable for five seconds. It returns once a later check passes.
+stays unavailable for five seconds. It returns once a later check passes. The
+[log](configuration.md#logging) says when a member has become unavailable and why,
+and when it is back.
 
 If a member accepts the connection but the request then fails without a
 response, the proxy also sets the member aside for five seconds and prefers

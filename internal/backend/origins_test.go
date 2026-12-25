@@ -15,12 +15,14 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
@@ -268,16 +270,18 @@ func TestDeadOriginIsNotSuspect(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
 	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{originAt(t, s.Listener.Addr().String())}})
 	b.SetOriginTransport(&http.Transport{DisableKeepAlives: true})
-	get := func() string {
-		w := httptest.NewRecorder()
-		b.ReverseProxy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
-		return w.Body.String()
+	get := func() error {
+		resp, err := b.origins.RoundTrip(httptest.NewRequest(http.MethodGet, "http://origin/", nil))
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
 	}
-	require.Equal(t, "404 page not found\n", get())
+	require.NoError(t, get())
 	s.Close()
-	require.Contains(t, get(), "dial tcp")
+	require.ErrorIs(t, get(), syscall.ECONNREFUSED)
 	require.False(t, b.origins.fallback.members[0].suspect)
-	require.Equal(t, "no healthy origins\n", get())
+	require.Equal(t, errNoHealthyOrigins, get())
 }
 
 // controlledOrigin is a pool with one member. The test decides how it answers.
@@ -337,7 +341,7 @@ func TestOriginFailureRecovery(t *testing.T) {
 				if tc.wait {
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					checks := c.checks
-					c.fallback.markFailed(c.fallback.members[0], false) // an older request ends
+					c.fallback.markFailed(c.fallback.members[0], io.EOF, false) // an older request ends
 					time.Sleep(healthInterval - 1)
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					require.Equal(t, checks, c.checks, "checked again before its time")
@@ -363,8 +367,8 @@ func TestSuspectOriginSharedCheck(t *testing.T) {
 	}{
 		{"healthy", http.StatusOK, func(*originPool) {}, nil},
 		{"unhealthy", http.StatusServiceUnavailable, func(*originPool) {}, errNoHealthyOrigins},
-		{"older_request_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], false) }, nil},
-		{"dial_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], true) }, errNoHealthyOrigins},
+		{"older_request_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], io.EOF, false) }, nil},
+		{"dial_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], net.ErrClosed, true) }, errNoHealthyOrigins},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -473,7 +477,10 @@ func serveLocalBackend(t *testing.T, b *Backend) (tcp, udp string, roots *x509.C
 			go b.HandleContext(t.Context(), c, "one.test")
 		}
 	}()
-	s := &http3.Server{Handler: b.HTTP3Handler(t.Context()), TLSConfig: http3.ConfigureTLSConfig(b.InboundTLSConfig.Clone())}
+	s := &http3.Server{Handler: b.HTTP3Handler(t.Context()), TLSConfig: http3.ConfigureTLSConfig(b.InboundTLSConfig.Clone()),
+		ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
+			return context.WithValue(ctx, http.ServerContextKey, b) // as the server package does
+		}}
 	go s.Serve(pc)
 	t.Cleanup(func() { s.Close() })
 	pem, err := os.ReadFile(b.TLSCertFile)
@@ -492,10 +499,9 @@ func (b *uploadBody) Close() error { b.closed = true; return nil }
 
 // Transports decide by the body's type and length how to frame and retry a
 // request, so watching the body for errors must not hide either.
-func TestPooledOriginPreservesBody(t *testing.T) {
-	router := warmedOriginRouter(config.OriginConfig{OriginServer: "origin-b", OriginPort: "80"})
+func TestForwardedBody(t *testing.T) {
 	var got *http.Request
-	router.transport = forwardTransport(func(r *http.Request) (*http.Response, error) {
+	b := forwardingBackend(t, func(r *http.Request) (*http.Response, error) {
 		got = r
 		if r.Body != nil {
 			defer r.Body.Close()
@@ -505,26 +511,23 @@ func TestPooledOriginPreservesBody(t *testing.T) {
 		}
 		return &http.Response{Request: r, Body: http.NoBody, StatusCode: http.StatusOK}, nil
 	})
-	for _, body := range []io.ReadCloser{nil, http.NoBody} {
-		for range router.fallback.members {
-			req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
-			req.Body = body
-			_, err := router.RoundTrip(req)
-			require.NoError(t, err)
-			require.Equal(t, body, got.Body)
-		}
-	}
+	w := httptest.NewRecorder()
+	b.serveHTTP(w, httptest.NewRequest(http.MethodPost, "/", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Nil(t, got.Body)
 	for _, length := range []int64{-1, 5} {
 		body := &uploadBody{Reader: io.MultiReader(strings.NewReader("part"), iotest.ErrReader(io.ErrClosedPipe))}
-		req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
 		req.Body, req.ContentLength = body, length
-		_, err := router.RoundTrip(req)
-		require.Equal(t, io.ErrClosedPipe, err, "clients and hooks see the original error")
+		w := httptest.NewRecorder()
+		b.serveHTTP(w, req)
+		require.Equal(t, http.StatusBadGateway, w.Code)
 		require.Equal(t, length, got.ContentLength)
-		require.True(t, body.closed)
-		require.Same(t, body, req.Body)
-		// HTTP/2 transports can also return it later, from the response body.
-		_, err = got.Body.Read(make([]byte, 1))
+		// HTTP/2 transports can also return the error later, from the response body.
+		_, err := req.Body.Read(make([]byte, 1))
+		require.ErrorAs(t, err, new(clientBodyError))
 		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.NoError(t, req.Body.Close())
+		require.True(t, body.closed)
 	}
 }

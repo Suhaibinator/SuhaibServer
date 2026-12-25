@@ -90,7 +90,11 @@ func (r *staticRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) 
 	if http3Done != nil {
 		<-http3Done
 	}
-	for _, b := range r.backends {
+	var result error
+	for host, b := range r.backends {
+		if err := b.FinishHooks(ctx); err != nil {
+			result = errors.Join(result, fmt.Errorf("shutdown backend %s: %w", host, err))
+		}
 		b.StopHealthChecks()
 		b.CloseDirectConnections()
 	}
@@ -98,7 +102,6 @@ func (r *staticRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) 
 		r.transport.CloseIdleConnections()
 	}
 	close(errs)
-	var result error
 	for err := range errs {
 		result = errors.Join(result, err)
 	}
@@ -133,6 +136,7 @@ func redirectHandler(routes routing, httpsPort string) http.Handler {
 func newRedirectServer(routes routing, httpsPort string) *http.Server {
 	return &http.Server{
 		Handler:           redirectHandler(routes, httpsPort),
+		ErrorLog:          backend.HTTPErrorLog,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

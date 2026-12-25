@@ -61,13 +61,14 @@ func (s *directH1Scratch) release() {
 // connection is active (zero allocations per request) and automatically
 // returned to directH1ScratchPool if the connection sits idle.
 type directH1Conn struct {
+	b            *Backend
 	cancelDial   context.CancelFunc
 	tlsConn      *tls.Conn
 	rbuf         []byte
 	originReqBuf []byte
 	outBuf       []byte
 	addedGzip    bool   // the current request asked for gzip on the client's behalf
-	host         []byte // of the current request, in rbuf
+	host, uri    []byte // of the current request, in rbuf
 	trusted      bool   // the client is one of the backend's TrustedProxies
 
 	scratch      atomic.Pointer[directH1Scratch]
@@ -251,7 +252,8 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 				busy := c.handlers > 0
 				if n := c.resetStalledLocked(now); n > 0 {
 					c.unlockQueued()
-					zap.S().Infof("Ending %d stalled responses to %s: no data taken for %v", n, c.remoteAddr, b.ClientStallTimeout)
+					zap.L().Info("Ending stalled responses that take no data", zap.Int("count", n),
+						zap.String("remoteAddr", c.remoteAddr), zap.Duration("limit", b.ClientStallTimeout))
 				} else {
 					c.mu.Unlock()
 				}
@@ -328,7 +330,7 @@ func (b *Backend) canServeDirectH1() bool {
 		p.Rewrite == nil && p.ModifyResponse == nil &&
 		p.ErrorHandler != nil && b.defaultErrorHandlerPtr != 0 &&
 		reflect.ValueOf(p.ErrorHandler).Pointer() == b.defaultErrorHandlerPtr &&
-		p.ErrorLog == nil &&
+		p.ErrorLog == b.defaultErrorLog &&
 		p.BufferPool == &responseBuffers &&
 		p.FlushInterval == 0 &&
 		b.hasNoMTLS() &&
@@ -368,7 +370,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 	tlsConn := tls.Server(cork, tlsCfg)
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	defer cancelDial()
-	h := &directH1Conn{tlsConn: tlsConn, cancelDial: cancelDial}
+	h := &directH1Conn{b: b, tlsConn: tlsConn, cancelDial: cancelDial}
 
 	b.directMu.Lock()
 	if b.draining.Load() {
@@ -405,6 +407,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 		if errors.As(err, &re) && re.Conn != nil && looksLikePlainHTTP(re.RecordHeader) {
 			_, _ = io.WriteString(re.Conn, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
 		}
+		logHandshakeError(conn.RemoteAddr().String(), err)
 		_ = tlsConn.Close()
 		return nil
 	}
@@ -632,6 +635,7 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 	if !validFastRequestURI(uri) {
 		return "", false, false
 	}
+	h.uri = uri
 
 	dst := append(h.originReqBuf[:0], raw[:lineEnd+2]...)
 	hostCount := 0
@@ -982,6 +986,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 				return true
 			}
 			h.discardOrigin(c)
+			h.logCutResponse(rerr)
 			return false
 		}
 	}
@@ -989,10 +994,19 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 	return true
 }
 
+// logCutResponse reports a body that the origin did not finish.
+func (h *directH1Conn) logCutResponse(err error) {
+	if h.canceled.Load() {
+		return // The client has gone, or the server is stopping.
+	}
+	h.b.logCutResponse(err, string(h.host), string(h.uri))
+}
+
 func (h *directH1Conn) writeOriginError(err error, isHEAD bool, altSvcLine []byte) bool {
-	msg := err.Error()
+	h.b.logRequestFailure(err, string(h.host), string(h.uri))
 	out := h.outBuf[:0]
 	status := proxyErrorStatus(err)
+	msg := http.StatusText(status)
 	out = fmt.Appendf(out, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
 	if len(altSvcLine) > 0 {
 		out = append(out, altSvcLine...)
@@ -1150,6 +1164,7 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 					break
 				}
 				h.discardOrigin(c)
+				h.logCutResponse(rerr)
 				return false
 			}
 		}
@@ -1209,6 +1224,7 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 				break
 			}
 			h.discardOrigin(c)
+			h.logCutResponse(rerr)
 			return false
 		}
 	}

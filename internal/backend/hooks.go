@@ -104,6 +104,9 @@ func (b *Backend) executeHook(ctx context.Context, rh hooks.ResolvedHook, reqCtx
 		err = fmt.Errorf("unknown hook kind %s", rh.Registration.Kind)
 	}
 
+	if err == nil && errors.Is(hookCtx.Err(), context.DeadlineExceeded) {
+		err = context.DeadlineExceeded // The handler took no notice.
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("hook %s timed out", rh.Registration.Name)
 	}

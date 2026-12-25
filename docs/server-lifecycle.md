@@ -22,6 +22,7 @@ Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 `server.Run` or `server.RunWithConfigFile` in an embedding application. Both
 listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
+Completion hooks have the rest of this time before their context is cancelled.
 Allow at least this much time before forcing a process exit during deployment.
 
 HTTP/2 downloads can end sooner. On the standard path, Go's HTTP/2 server closes

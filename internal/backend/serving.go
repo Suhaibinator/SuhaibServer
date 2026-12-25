@@ -78,6 +78,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 		s := &backendHTTPServer{
 			server: &http.Server{
 				Handler:           b.limitStalls(b.newHTTPHandler(conn.LocalAddr()), nil),
+				ErrorLog:          HTTPErrorLog,
 				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
@@ -126,6 +127,7 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 		s := &backendHTTPServer{
 			server: &http.Server{
 				Handler:           plainHTTPHandler{next: b.limitStalls(b.newHTTPHandler(tlsConn.LocalAddr()), nil)},
+				ErrorLog:          HTTPErrorLog,
 				ConnContext:       b.plainConnectionContext,
 				ConnState:         b.plainConnState,
 				ReadHeaderTimeout: 10 * time.Second,

@@ -2,6 +2,7 @@ package backend
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -50,6 +51,9 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		refuseMisdirected(w, r)
 		return
 	}
+	if r.ContentLength != 0 {
+		r.Body = clientBody{r.Body} // tells a broken upload from a failed origin
+	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
 	if b.direct != nil && b.hasNoMTLS() && b.metrics == nil &&
@@ -80,7 +84,7 @@ func refuseMisdirected(w http.ResponseWriter, r *http.Request) {
 func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 	logger := zap.L()
 	if ce := logger.Check(zap.DebugLevel, "mTLS check details"); ce != nil {
-		ce.Write(zap.Bool("hasMTLSFunc", b.UseMTLS != nil), zap.String("url", r.URL.String()))
+		ce.Write(zap.Bool("hasMTLSFunc", b.UseMTLS != nil), zap.String("url", logTarget(r.URL.RequestURI())))
 	}
 
 	if b.UseMTLS != nil {
@@ -96,7 +100,7 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 		if requiresMTLS && len(r.TLS.PeerCertificates) == 0 {
 			logger.Warn("No client cert provided; returning 401",
 				zap.String("remoteAddr", r.RemoteAddr),
-				zap.String("url", r.URL.String()),
+				zap.String("url", logTarget(r.URL.RequestURI())),
 			)
 			http.Error(w, "client certificate required", http.StatusUnauthorized)
 			return
@@ -125,8 +129,12 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 
 	if len(b.hookPlan.Request) != 0 {
 		if err := b.runRequestHooks(r.Context(), reqCtx); err != nil {
-			logger.Warn("request hook blocked request", zap.Error(err))
-			http.Error(w, err.Error(), http.StatusForbidden)
+			logger.Warn("request hook blocked request",
+				zap.String("remoteAddr", r.RemoteAddr),
+				zap.String("url", logTarget(r.URL.RequestURI())),
+				zap.Error(err),
+			)
+			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}
 	}
@@ -151,19 +159,17 @@ func (b *Backend) buildReverseProxy() (*httputil.ReverseProxy, error) {
 
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		zap.L().Error("Failed to parse origin URL",
-			zap.String("rawURL", rawURL),
-			zap.Error(err),
-		)
 		return nil, fmt.Errorf("failed to parse origin URL %q: %w", rawURL, err)
 	}
 
 	zap.L().Debug("Creating httputil.NewSingleHostReverseProxy", zap.String("parsedURL", parsed.String()))
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
 	proxy.BufferPool = &responseBuffers
-	proxy.ErrorHandler = writeProxyError
+	proxy.ErrorHandler = b.writeProxyError
+	proxy.ErrorLog = log.New(proxyErrorWriter{b}, "", 0)
 	b.defaultDirectorPtr = reflect.ValueOf(proxy.Director).Pointer()
 	b.defaultErrorHandlerPtr = reflect.ValueOf(proxy.ErrorHandler).Pointer()
+	b.defaultErrorLog = proxy.ErrorLog
 	zap.L().Debug("Exiting buildReverseProxy with success.")
 	return proxy, nil
 }

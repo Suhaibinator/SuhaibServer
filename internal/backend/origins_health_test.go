@@ -273,7 +273,7 @@ func TestTunnelPoolRecovery(t *testing.T) {
 	<-accepted
 	require.Empty(t, accepted, "checked a member that was up")
 
-	pool.markFailed(pool.members[0], true)
+	pool.markFailed(pool.members[0], net.ErrClosed, true)
 	pool.members[0].until = time.Now().Add(time.Hour)
 	for range 4 {
 		require.Equal(t, 1, dial())
@@ -287,7 +287,7 @@ func TestTunnelPoolRecovery(t *testing.T) {
 	eventually(t, "the first member to be used again", func() bool { return dial() == 0 })
 
 	for _, o := range pool.members {
-		pool.markFailed(o, true)
+		pool.markFailed(o, net.ErrClosed, true)
 	}
 	_, err := pool.dial(t.Context())
 	require.ErrorIs(t, err, errNoHealthyOrigins)

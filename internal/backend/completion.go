@@ -1,17 +1,35 @@
 package backend
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"go.uber.org/zap"
 )
 
-func writeProxyError(w http.ResponseWriter, _ *http.Request, err error) {
-	http.Error(w, err.Error(), proxyErrorStatus(err))
+// completionSlots limits the completion hooks that run in the background for
+// one backend. Beyond it, clients wait for them.
+const completionSlots = 1000
+
+// writeProxyError answers a request that the origin did not. The client only
+// learns that, because the reason can name internal addresses.
+func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	var upload clientBodyError
+	switch {
+	case r.Context().Err() != nil: // The client has gone.
+	case errors.As(err, &upload):
+		zap.L().Debug("Could not read the request body", zap.String("remoteAddr", r.RemoteAddr), zap.Error(err))
+	default:
+		b.logRequestFailure(err, r.Host, r.URL.RequestURI())
+	}
+	status := proxyErrorStatus(err)
+	http.Error(w, http.StatusText(status), status)
 }
 
 // proxyErrorStatus tells an origin that took too long from one that failed.
@@ -50,7 +68,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 			b.metrics.httpErrors.Add(1)
 		}
 		result.Status = proxyErrorStatus(err)
-		writeProxyError(w, r, err)
+		b.writeProxyError(w, r, err)
 		if withHooks {
 			result.Headers = w.Header().Clone()
 		}
@@ -69,13 +87,66 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 		if !finished && result.Err == nil {
 			result.Err = http.ErrAbortHandler
 		}
-		b.runCompletionHooks(r.Context(), result)
+		b.completeRequest(r, result)
 	}()
 	if withHooks {
 		w = &observedWriter{w, &result}
 	}
 	proxy.ServeHTTP(w, r)
 	finished = true
+}
+
+// completeRequest runs the completion hooks in the background, because the
+// server only ends a response when its handler returns. The request's context
+// ends then as well, so the hooks get one that lasts.
+func (b *Backend) completeRequest(r *http.Request, result hooks.ResponseCtx) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	stop := context.AfterFunc(b.hookCtx, cancel)
+	if req := result.ReqCtx.Req; req != nil {
+		result.ReqCtx.Req = req.WithContext(ctx)
+	}
+	run := func() {
+		defer cancel()
+		defer stop()
+		b.runCompletionHooks(ctx, result)
+	}
+	select {
+	case b.hookSlots <- struct{}{}:
+		go func() {
+			defer func() { <-b.hookSlots }()
+			run()
+		}()
+	default:
+		run()
+	}
+}
+
+// FinishHooks waits for completion hooks that still run after the last request.
+// Once ctx ends, so does the context of all hooks, even of a request that a
+// forced shutdown interrupts later.
+func (b *Backend) FinishHooks(ctx context.Context) error {
+	if len(b.hookPlan.Completion) == 0 {
+		return nil
+	}
+	defer context.AfterFunc(ctx, b.cancelHooks)
+	held := 0
+	defer func() {
+		for range held {
+			<-b.hookSlots
+		}
+	}()
+	for held < completionSlots { // All are free once no hook is running.
+		select {
+		case b.hookSlots <- struct{}{}:
+			held++
+		case <-ctx.Done():
+			if len(b.hookSlots) == held {
+				continue // None is running.
+			}
+			return fmt.Errorf("completion hooks still running: %w", ctx.Err())
+		}
+	}
+	return nil
 }
 
 // Capture the underlying errors before ReverseProxy replaces them with

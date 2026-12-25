@@ -3,31 +3,12 @@ package server
 import (
 	"context"
 	"fmt"
-	"log"
 	"net"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
-
-// parseLogLevel tries to parse the user-provided level string into a zapcore.Level.
-func parseLogLevel(levelStr string) zapcore.Level {
-	if levelStr == "" {
-		return zapcore.InfoLevel
-	}
-
-	lvl, err := zapcore.ParseLevel(strings.ToLower(levelStr))
-	if err != nil {
-		fmt.Printf("Unknown log level %q; defaulting to INFO\n", levelStr)
-		return zapcore.InfoLevel
-	}
-	log.Printf("Log level set to %s\n", lvl)
-	return lvl
-}
 
 // RunWithConfigFile loads the YAML or JSON configuration from the provided path and starts
 // SuhaibServer. The call blocks until the provided context is cancelled or an error occurs.
@@ -51,6 +32,9 @@ const defaultGrace = 30 * time.Second
 // Run serves until a listener fails or ctx is cancelled. On cancellation it
 // stops accepting traffic, drains requests and tunnels for up to 30 seconds,
 // then closes remaining connections and returns ctx.Err().
+//
+// It logs to zap's global logger. If the application has not set one, the server
+// does while it runs, at cfg.LogLevel.
 func Run(ctx context.Context, cfg *Config) error {
 	return run(ctx, cfg, net.Listen, defaultGrace)
 }
@@ -66,21 +50,15 @@ func runWithReload(ctx context.Context, cfg *Config, listen func(network, addres
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	stopLogging, err := startLogging(parseLogLevel(cfg))
+	if err != nil {
+		return err
+	}
+	defer stopLogging()
 	cfg, backends, err := prepareConfig(cfg)
 	if err != nil {
 		return err
 	}
-
-	lvl := parseLogLevel(cfg.LogLevel)
-	zapCfg := zap.NewProductionConfig()
-	zapCfg.Level = zap.NewAtomicLevelAt(lvl)
-	logger, err := zapCfg.Build()
-	if err != nil {
-		return err
-	}
-	defer logger.Sync()
-	restore := zap.ReplaceGlobals(logger)
-	defer restore()
 
 	// Only public sockets may be shared. Metrics belong to one process.
 	listenPublic := listen

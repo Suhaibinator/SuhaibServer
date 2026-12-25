@@ -3,6 +3,8 @@ package backend
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"strconv"
 	"time"
@@ -68,21 +70,32 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 		if p.metrics != nil {
 			p.metrics.sniffErrors.Add(1)
 		}
-		zap.S().Errorf("Error sniffing SNI from %s: %v", conn.RemoteAddr(), err)
+		// Port checks and scans connect and leave, which is no news.
+		level := zap.InfoLevel
+		var ne net.Error
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &ne) {
+			level = zap.DebugLevel
+		}
+		zap.L().Log(level, "No TLS ClientHello", zap.Stringer("remoteAddr", conn.RemoteAddr()), zap.Error(err))
 		conn.Close()
 		return
 	}
 
-	zap.S().Infof("Connection from %s with SNI=%q", conn.RemoteAddr(), sni)
+	// Constant messages let zap sample entries that clients cause at will.
+	fields := []zap.Field{
+		zap.Stringer("remoteAddr", conn.RemoteAddr()),
+		zap.String("sni", clip(sni, config.MaxHostnameLen)),
+	}
+	zap.L().Info("New connection", fields...)
 
 	// Look up the matching backend
 	chosenBackend := p.LookupSNI(sni)
 	if chosenBackend == nil {
 		if p.defaultBck != nil {
 			chosenBackend = p.defaultBck
-			zap.S().Infof("No direct match for SNI=%q, using default backend", sni)
+			zap.L().Info("No direct match for SNI, using default backend", fields...)
 		} else {
-			zap.S().Warnf("No route for SNI=%q; closing connection.", sni)
+			zap.L().Warn("No route for SNI; closing connection", fields...)
 			conn.Close()
 			return
 		}
@@ -100,7 +113,11 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 	}
 
 	if err := chosenBackend.HandleContext(ctx, pconn, sni); err != nil {
-		zap.S().Errorf("Error handling backend for SNI=%q: %v", sni, err)
+		if isDialError(err) && ctx.Err() == nil {
+			chosenBackend.logOriginFailure("Connection to the origin failed", err, fields...)
+		} else {
+			zap.L().Info("Connection ended with an error", append(fields, zap.Error(err))...)
+		}
 		pconn.Close()
 	}
 }

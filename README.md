@@ -249,6 +249,12 @@ Backends:
 
 `RequestCtx.ClientIP` is the address of the connection, which can be a proxy in front. `X-Real-IP` and the other [client address headers](docs/configuration.md#client-address-headers) in `RequestCtx.Req` are already those for the origin, not what the client sent, and a request hook can change them. `X-Forwarded-For` still lacks the address of the connection, which the proxy adds last.
 
+If a request hook returns an error, the client gets status 403 with the text `Forbidden`. The error itself only goes to the [log](docs/configuration.md#logging).
+
+`timeout` sets when the hook's `ctx` ends. The proxy cannot stop a hook, so pass `ctx` to everything that takes time and return when it ends. A request hook that takes longer has failed, even if it returns no error in the end.
+
+Completion hooks run in the background, so clients do not wait for them. Hooks of several requests can run at the same time. Their `ctx` does not end when the client leaves. At shutdown, the server waits for them like for active requests. To limit slow hooks, a backend runs those of at most 1000 requests in the background. Beyond that, clients wait again.
+
 If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
 
 ### Minimal Go Entrypoint

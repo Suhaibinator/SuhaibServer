@@ -51,8 +51,7 @@ type RequestCtx struct {
 //
 // Status and Headers reflect the response sent by the proxy, including a 502
 // for an origin failure before headers. After headers, an interrupted transfer
-// keeps the original status and reports the failure in Err. A cancelled client
-// request can also leave the hook's context cancelled.
+// keeps the original status and reports the failure in Err.
 type ResponseCtx struct {
 	ReqCtx  RequestCtx
 	Status  int
@@ -61,8 +60,14 @@ type ResponseCtx struct {
 	Latency time.Duration
 }
 
+// RequestHook runs before a request is forwarded. If it returns an error, the
+// client gets status 403 and the error is logged.
 type RequestHook func(ctx context.Context, rc RequestCtx) error
 
+// CompletionHook runs in the background after the request, so that the client
+// does not wait, and possibly at the same time as those of other requests. Its
+// context and that of ReqCtx.Req do not end with the request. They only end early
+// if the hook still runs 30 seconds after a shutdown or reload.
 type CompletionHook func(ctx context.Context, rc ResponseCtx) error
 
 type Registration struct {
@@ -113,6 +118,9 @@ func (m Matcher) Matches(rc RequestCtx) bool {
 	return true
 }
 
+// ResolvedHook is a hook as configured for a backend. Its context ends after
+// Timeout, if set. A handler has to return then, because nothing else can stop
+// it. A result without an error that comes later counts as a timeout.
 type ResolvedHook struct {
 	Registration Registration
 	Matcher      Matcher
