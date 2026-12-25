@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -50,6 +52,11 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 	}
 	d.Duration = parsed
 	return nil
+}
+
+// MarshalText writes the form that the unmarshalers read, for JSON and YAML.
+func (d Duration) MarshalText() ([]byte, error) {
+	return []byte(d.String()), nil
 }
 
 // Config can be unmarshaled from both YAML and JSON.
@@ -140,7 +147,8 @@ type BackendConfig struct {
 	// requests to this backend's single HTTP origin. Zero disables direct reuse.
 	DirectHTTPMaxIdle int `yaml:"DirectHTTPMaxIdle" json:"DirectHTTPMaxIdle"`
 
-	Origins []OriginConfig `yaml:"Origins" json:"Origins"`
+	// An empty list is an error, so do not write one for a single origin.
+	Origins []OriginConfig `yaml:"Origins,omitempty" json:"Origins"`
 	Routes  []RouteConfig  `yaml:"Routes" json:"Routes"`
 
 	Hooks BackendHooks `yaml:"Hooks" json:"Hooks"`
@@ -149,11 +157,15 @@ type BackendConfig struct {
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read config file: %w", err)
+		return nil, fmt.Errorf("failed to read config file: %w", ExplainPermission(err, NeedsRead))
 	}
 
-	// YAML also accepts JSON. Use one strict decoder for both to enforce
-	// exact field names and reject duplicate keys in either format.
+	// YAML also accepts JSON, except for some strings. Use one strict decoder for
+	// both to enforce exact field names and reject duplicate keys in either format.
+	data = bytes.TrimPrefix(data, []byte("\uFEFF"))
+	if json.Valid(data) && utf8.Valid(data) {
+		data = jsonToYAML(data)
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	var cfg Config
@@ -167,6 +179,36 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: expected one configuration document", path)
 	}
 	return cfg.Prepared()
+}
+
+// jsonToYAML rewrites what the YAML decoder rejects in valid JSON: "\/" and
+// surrogate pairs in strings, a tab before the document and a line break before
+// a colon. Other lines keep their numbers for error messages.
+func jsonToYAML(data []byte) []byte {
+	out := make([]byte, 0, len(data))
+	for len(data) > 0 {
+		switch data[0] {
+		case '\t':
+			out, data = append(out, ' '), data[1:]
+		default:
+			out, data = append(out, data[0]), data[1:]
+		case '"':
+			end := 1
+			for data[end] != '"' {
+				if data[end] == '\\' {
+					end++
+				}
+				end++
+			}
+			var s string
+			_ = json.Unmarshal(data[:end+1], &s) // The document is valid.
+			out, data = strconv.AppendQuoteToASCII(out, s), data[end+1:]
+			if rest := bytes.TrimLeft(data, " \t\r\n"); bytes.HasPrefix(rest, []byte(":")) {
+				data = rest
+			}
+		}
+	}
+	return out
 }
 
 // resolveCertPaths updates each BackendConfig so that if the user-provided

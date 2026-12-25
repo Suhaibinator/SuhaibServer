@@ -85,9 +85,22 @@ jobs:
       - name: Scan for known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
+  # Builds the image without publishing it and checks how it runs.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build
+        run: docker build --tag suhaibserver:check .
+
+      - name: Check user, ports and file access
+        run: .github/check-image.sh suhaibserver:check
+
   publish:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [ test, image ]
     # Only run 'publish' if this is a push event to the main branch
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     permissions:

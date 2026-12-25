@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/backend"
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/internal/proxy_router"
 	"go.uber.org/zap"
 )
@@ -26,6 +27,7 @@ type routing interface {
 
 type staticRoutes struct {
 	*backend.Proxy
+	cfg       *Config
 	backends  map[string]*backend.Backend
 	transport *http.Transport
 	http3     bool
@@ -39,6 +41,7 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 	}
 	routes := &staticRoutes{
 		Proxy:     backend.NewProxy(sniffer, backends, nil),
+		cfg:       cfg,
 		backends:  backends,
 		http3:     cfg.HTTP3,
 		reusePort: cfg.ReusePort,
@@ -164,7 +167,7 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 	if err != nil {
 		_ = httpLn.Close()
 		_ = httpsLn.Close()
-		return fmt.Errorf("listen HTTP/3 on UDP port %s: %w", httpsPort, err)
+		return fmt.Errorf("listen HTTP/3 on UDP port %s: %w", httpsPort, config.ExplainPermission(err, config.NeedsPort))
 	}
 	if h3 != nil {
 		defer h3.close()
@@ -218,7 +221,18 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 		workers.Go(func() {
 			defer close(http3Done)
 			_ = h3.listener.Close()
-			if err := h3.server.Shutdown(grace); err != nil {
+			done := make(chan error, 1)
+			go func() { done <- h3.server.Shutdown(grace) }()
+			// When the grace period ends, quic-go closes all connections and then
+			// waits for their handlers. That is quick, unless a hook ignores its
+			// context.
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(gracePeriod + time.Second):
+				err = errors.New("requests still running")
+			}
+			if err != nil {
 				zap.S().Warnf("Closing HTTP/3 connections: %v", err)
 			}
 		})

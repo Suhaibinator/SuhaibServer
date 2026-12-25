@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -181,4 +183,94 @@ func TestReusePortRequiresRestart(t *testing.T) {
 			t.Fatal("changed ReusePort without restart")
 		}
 	}
+}
+
+// Clients can resume their TLS sessions after a reload, unless it changes what
+// was checked when a session began.
+func TestReloadTLSSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		change       func(t *testing.T, cfg *Config, dir string)
+		mtls, direct bool // whether sessions with these hosts survive
+	}{
+		{"nothing", func(*testing.T, *Config, string) {}, true, true},
+		{"other setting", func(_ *testing.T, cfg *Config, _ string) { cfg.Backends[0].OriginServer = "localhost" }, true, true},
+		{"policy", func(_ *testing.T, cfg *Config, _ string) {
+			cfg.Backends[0].MTLSPolicy = &MTLSPolicy{Paths: []string{"/admin", "/private"}}
+		}, false, true},
+		{"mTLS off", func(_ *testing.T, cfg *Config, _ string) {
+			b := &cfg.Backends[0]
+			b.MTLSEnabled, b.MTLSPolicy, b.RootCAFile = false, nil, ""
+		}, false, true},
+		{"client CA", func(t *testing.T, _ *Config, dir string) {
+			testIdentity(t, dir, "other.test", x509.ExtKeyUsageClientAuth)
+			extra, err := os.ReadFile(filepath.Join(dir, "other.test.crt"))
+			require.NoError(t, err)
+			old, err := os.ReadFile(filepath.Join(dir, "client.test.crt"))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "client.test.crt"), append(old, extra...), 0600))
+		}, false, true},
+		{"certificates", func(t *testing.T, _ *Config, dir string) {
+			testIdentity(t, dir, "mtls.test", x509.ExtKeyUsageServerAuth)
+			testIdentity(t, dir, "direct.test", x509.ExtKeyUsageServerAuth)
+		}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startConfigProxy(t, &Config{Backends: []BackendConfig{
+				{Hostname: "mtls.test", MTLSPolicy: &MTLSPolicy{Paths: []string{"/admin"}}},
+				{Hostname: "direct.test", DirectHTTPMaxIdle: 4},
+			}})
+			// resumed asks for a path that needs the client certificate, which a
+			// resumed session has to bring along.
+			resumed := func(cfg *tls.Config) bool {
+				t.Helper()
+				conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", p.secure, cfg)
+				require.NoError(t, err)
+				defer conn.Close()
+				require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+				_, err = fmt.Fprintf(conn, "GET /admin HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", cfg.ServerName)
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				_, err = io.Copy(io.Discard, resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				return conn.ConnectionState().DidResume
+			}
+			clients := map[*tls.Config]bool{}
+			for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+				for host, want := range map[string]bool{"mtls.test": tc.mtls, "direct.test": tc.direct} {
+					cfg := &tls.Config{
+						// The certificates are self-signed, and one case replaces them.
+						InsecureSkipVerify: true, ServerName: host, MaxVersion: version,
+						Certificates: []tls.Certificate{p.client}, ClientSessionCache: tls.NewLRUClientSessionCache(1),
+					}
+					clients[cfg] = want
+					require.False(t, resumed(cfg))
+					require.True(t, resumed(cfg))
+				}
+			}
+
+			cfg := *p.cfg
+			cfg.Backends = slices.Clone(cfg.Backends)
+			tc.change(t, &cfg, cfg.CertsPath)
+			data, err := json.Marshal(cfg)
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, data, 0600))
+			require.NoError(t, p.routes.reload(p.cfg, path))
+			for cfg, want := range clients {
+				require.Equal(t, want, resumed(cfg), "%s with TLS %x", cfg.ServerName, cfg.MaxVersion)
+			}
+		})
+	}
+}
+
+func TestReloadWithSameLogLevel(t *testing.T) {
+	for _, level := range []string{"info", "INFO"} {
+		require.NoError(t, checkRestartRequired(&Config{}, &Config{LogLevel: level}))
+		require.NoError(t, checkRestartRequired(&Config{LogLevel: level}, &Config{}))
+	}
+	require.ErrorContains(t, checkRestartRequired(&Config{}, &Config{LogLevel: "warn"}), "LogLevel")
 }

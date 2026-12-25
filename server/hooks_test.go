@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,4 +71,39 @@ func TestShutdownEndsCompletionHooks(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "slow.test: completion hooks still running")
 	<-canceled
+}
+
+// quic-go waits for its handlers, so a hook that ignores its context could keep
+// the server from stopping. Clients still learn that their connection is closed.
+func TestShutdownDoesNotWaitForHTTP3Hooks(t *testing.T) {
+	t.Cleanup(hooks.ResetRegistryForTesting)
+	started, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) }) // after the proxy has stopped
+	require.NoError(t, hooks.Register(hooks.Registration{
+		Name: "stuck", Kind: hooks.OnRequestReceived,
+		Handler: hooks.RequestHook(func(context.Context, hooks.RequestCtx) error {
+			close(started)
+			<-release
+			return nil
+		}),
+	}))
+	p := startPolicyProxy(t, []HookConfig{{Name: "stuck", Kind: hooks.OnRequestReceived}},
+		BackendConfig{Hostname: "stuck.test", Hooks: BackendHooks{OnRequestReceived: []string{"stuck"}}})
+	tr := p.transport(t, "stuck.test", "h3")
+	req, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+p.secure, nil)
+	require.NoError(t, err)
+	req.Host = "stuck.test"
+	failed := make(chan error, 1)
+	go func() {
+		_, err := tr.RoundTrip(req)
+		failed <- err
+	}()
+	select {
+	case <-started:
+	case err := <-failed:
+		t.Fatalf("the request ended before its hook: %v", err)
+	}
+	require.NoError(t, p.stop())
+	var closed *quic.ApplicationError
+	require.ErrorAs(t, <-failed, &closed)
 }

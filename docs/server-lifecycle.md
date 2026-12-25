@@ -2,6 +2,9 @@
 
 The server binds the HTTP and HTTPS ports before accepting traffic. If either
 port is unavailable, startup releases any port it opened and returns an error.
+If only root may use ports below 1024 on your system, see
+[ports in a container](docker.md#ports-80-and-443) or, with systemd, set
+`AmbientCapabilities=CAP_NET_BIND_SERVICE`.
 If a listener fails later, the server shuts down the other listener and returns
 the serving error to the caller.
 
@@ -23,7 +26,14 @@ Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
 Completion hooks have the rest of this time before their context is cancelled.
+A request hook that ignores its context can delay the exit by one more second if
+the request came over HTTP/3.
+
 Allow at least this much time before forcing a process exit during deployment.
+Docker and Compose kill a container after 10 seconds by default. Use
+`docker run --stop-timeout 35` or `stop_grace_period: 35s`, as in
+[docker-compose.yaml](../docker-compose.yaml). To stop the CLI without waiting any
+longer, send SIGINT or SIGTERM again.
 
 HTTP/2 downloads can end sooner. On the standard path, Go's HTTP/2 server closes
 a connection one second after it has passed the last data to the operating

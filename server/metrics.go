@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/backend"
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"go.uber.org/zap"
 )
 
@@ -17,7 +18,7 @@ func startMetrics(addr string, listen func(string, string) (net.Listener, error)
 	}
 	ln, err := listen("tcp", addr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listening for metrics on %s: %w", addr, err)
+		return nil, nil, fmt.Errorf("listening for metrics on %s: %w", addr, config.ExplainPermission(err, config.NeedsPort))
 	}
 	m := &backend.Metrics{}
 	mux := http.NewServeMux()

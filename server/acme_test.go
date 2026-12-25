@@ -2,7 +2,9 @@ package server
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,7 +22,8 @@ func TestReloadPreservesACME(t *testing.T) {
 	original := backends["app.example.com"]
 	defer original.StopACME()
 	// A sentinel proves subsequent generations delegate to the original manager.
-	sentinel := &tls.Certificate{}
+	identity := testIdentity(t, dir, "app.example.com", x509.ExtKeyUsageServerAuth)
+	sentinel := &identity
 	original.InboundTLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return sentinel, nil }
 	routes := newReloadableRoutes(newStaticRoutes(cfg, backends))
 	defer routes.shutdown(t.Context(), nil)
@@ -51,4 +54,24 @@ func TestReloadPreservesACME(t *testing.T) {
 	cert, err := next.InboundTLSConfig.GetCertificate(&tls.ClientHelloInfo{})
 	require.NoError(t, err)
 	require.Same(t, sentinel, cert)
+
+	// The certificate comes from the same source, so clients can resume sessions.
+	sessions := tls.NewLRUClientSessionCache(1)
+	resumed := func(cfg *tls.Config) bool {
+		t.Helper()
+		near, far := net.Pipe()
+		defer near.Close()
+		defer far.Close()
+		go tls.Server(far, cfg).Write([]byte("x"))
+		client := tls.Client(near, &tls.Config{InsecureSkipVerify: true, ServerName: "app.example.com", ClientSessionCache: sessions})
+		_, err := client.Read(make([]byte, 1)) // the ticket comes before the data
+		require.NoError(t, err)
+		return client.ConnectionState().DidResume
+	}
+	before := next.InboundTLSConfig
+	require.False(t, resumed(before))
+	require.NoError(t, routes.reload(cfg, path))
+	after := routes.GetBackend("app.example.com").InboundTLSConfig
+	require.NotSame(t, before, after)
+	require.True(t, resumed(after))
 }
