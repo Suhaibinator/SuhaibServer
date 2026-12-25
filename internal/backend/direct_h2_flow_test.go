@@ -394,7 +394,7 @@ func TestDirectH2CreditWakesFewStreams(t *testing.T) {
 			eventually(t, "all streams to wait for credit", func() bool {
 				sc.mu.Lock()
 				defer sc.mu.Unlock()
-				return len(sc.windowWait)+len(sc.creditWait[0])+len(sc.creditWait[1]) == waiting && !sc.flushing
+				return len(sc.windowWait)+len(creditWaiters(sc)) == waiting && !sc.flushing
 			})
 			total := func() (n int) {
 				for _, r := range c.resps {
@@ -526,7 +526,7 @@ func TestDirectH2CreditInAnyOrder(t *testing.T) {
 		eventually(t, "every stream to end, canceled ones too", func() bool {
 			sc.mu.Lock()
 			defer sc.mu.Unlock()
-			return sc.handlers == 0 && len(sc.creditWait[0])+len(sc.creditWait[1])+len(roomWaiters(sc))+len(sc.windowWait) == 0
+			return sc.handlers == 0 && len(creditWaiters(sc))+len(roomWaiters(sc))+len(sc.windowWait) == 0
 		})
 		_ = c.conn.Close()
 		eventually(t, "the connection to end", func() bool { return len(h2Conns(b)) == 0 })
@@ -662,7 +662,7 @@ func (c *creditTest) eventually(what string, f func(sc *directH2Conn) bool) {
 func (c *creditTest) waiting(short, others int) {
 	c.t.Helper()
 	c.eventually("the streams to wait for credit", func(sc *directH2Conn) bool {
-		return sc.connSendWindow == 0 && len(sc.creditWait[0]) == short && len(sc.creditWait[1]) == others
+		return sc.connSendWindow == 0 && len(sc.creditWait[h2Short]) == short && len(creditWaiters(sc)) == short+others
 	})
 }
 
@@ -699,11 +699,11 @@ func TestDirectH2SmallResponsesGetCreditFirst(t *testing.T) {
 
 	small := []uint32{c.get("/"), c.get("/", [2]string{"te", "trailers"}), 2001}
 	c.write(2001, 500, c.once)
-	c.waiting(len(small), large)
-	c.grant(500 * len(small))
-	for i, id := range small {
-		require.Len(t, c.resp(id).body, 500, "small response %d waits behind large ones", i)
-		require.True(t, c.resp(id).done)
+	c.write(2003, 10_000, c.once)
+	c.waiting(len(small), large+1)
+	c.grant(500*len(small) + 10_000)
+	for i, id := range append(small, 2003) {
+		require.True(t, c.resp(id).done, "small response %d waits behind large ones", i)
 	}
 	c.waiting(0, large)
 }
@@ -713,9 +713,9 @@ func TestDirectH2CreditWithoutOthersIsFree(t *testing.T) {
 	c := newCreditTest(t, echoRequest)
 	const size = 1000
 	c.write(2001, size, c.endless)
-	for range 2 {
+	for range 6 {
 		c.waiting(1, 0)
-		c.grant((h2MaxCreditAhead/size + 1) * size) // whole pieces
+		c.grant(64 * size) // whole pieces
 	}
 	c.waiting(1, 0)
 	c.write(1001, h2DataChunk, c.endless)
@@ -726,32 +726,48 @@ func TestDirectH2CreditWithoutOthersIsFree(t *testing.T) {
 	require.Len(t, c.resp(2001).body, before+size)
 }
 
-// Short pieces go first, but only so far. However many there are, longer ones then
-// get their share of the credit, and the other way round.
+// Small responses and messages go first, but only so far, also if there have been
+// none for long. However many streams there are of each kind, all then get their
+// share of the credit.
 func TestDirectH2CreditIsShared(t *testing.T) {
 	c := newCreditTest(t, echoRequest)
-	const large, short, credit = 3, 80, h2MaxCreditAhead
-	for i := range large {
-		c.write(uint32(1001+2*i), h2LargeFrames*h2DataChunk, c.endless)
+	kinds := [h2Kinds]struct{ streams, size, share int }{
+		h2Short: {80, 1000, 2}, h2Part: {20, 10_000, 1}, h2Full: {3, h2LargeFrames * h2DataChunk, 1},
 	}
-	for i := range short {
-		c.write(uint32(2001+2*i), 1000, c.endless)
+	start := func(kind int) {
+		for i := range kinds[kind].streams {
+			c.write(uint32(1001+1000*kind+2*i), kinds[kind].size, c.endless)
+		}
 	}
-	before := 0
-	for round := range 10 {
-		c.waiting(short, large)
-		c.grant(credit)
-		all := 0
-		for i := range large {
-			all += len(c.resp(uint32(1001 + 2*i)).body)
+	// grant returns how much more each kind has sent after so many round trips.
+	grant := func(rounds, short, others int) (sent [h2Kinds]int) {
+		add := func(sign int) {
+			for id, r := range c.resps {
+				if id > 1000 {
+					sent[id/1000-1] += sign * len(r.body)
+				}
+			}
 		}
-		if round == 0 {
-			require.Zero(t, all)
-			continue
+		add(-1)
+		for range rounds {
+			c.waiting(short, others)
+			c.grant(64 << 10)
 		}
-		require.Greater(t, all-before, credit/5)
-		require.Less(t, all-before, credit*4/5)
-		before = all
+		add(1)
+		return sent
+	}
+	start(h2Full)
+	grant(8, 0, kinds[h2Full].streams)
+	start(h2Short)
+	start(h2Part)
+	const rounds = 20
+	short, others := kinds[h2Short].streams, kinds[h2Part].streams+kinds[h2Full].streams
+	sent := grant(1, short, others)
+	require.Zero(t, sent[h2Full])
+	require.Greater(t, sent[h2Short], sent[h2Part])
+	sent = grant(rounds, short, others)
+	for kind, n := range sent {
+		require.InDelta(t, rounds*(64<<10)*kinds[kind].share/4, n, 100_000, "kind %d", kind)
 	}
 }
 
@@ -759,26 +775,47 @@ func TestDirectH2CreditIsShared(t *testing.T) {
 // client splits up its credit. After 32 KiB, two frames and a few bytes, the third
 // stream must not wait for another round.
 func TestDirectH2CreditTurnIsWorthAFrame(t *testing.T) {
-	c := newCreditTest(t, echoRequest)
-	c.write(1001, 5000, c.endless)
-	c.waiting(0, 1)
-	c.write(1003, h2DataChunk, c.endless)
-	c.waiting(0, 2)
-	for range 3 {
-		first, second := len(c.resp(1001).body), len(c.resp(1003).body)
-		for _, credit := range []int{35, 4965, 5000, 5000, 5000} {
-			c.grant(credit)
-			first += credit
-			require.Len(t, c.resp(1001).body, first)
-			c.waiting(0, 2)
+	for _, sizes := range [][]int{{5000, 8000}, {h2DataChunk, h2LargeFrames * h2DataChunk}} {
+		c := newCreditTest(t, echoRequest)
+		for i, size := range sizes {
+			c.write(uint32(1001+2*i), size, c.endless)
+			c.waiting(0, i+1)
 		}
-		for _, credit := range []int{35, h2DataChunk - 35} {
-			c.grant(credit)
-			second += credit
-			require.Len(t, c.resp(1003).body, second)
-			c.waiting(0, 2)
+		for range 3 {
+			for i, size := range sizes {
+				r := c.resp(uint32(1001 + 2*i))
+				size = min(size, h2DataChunk)
+				before, sent := len(r.body), 0
+				for credit := 35; sent < h2DataChunk; credit = size - sent%size {
+					c.grant(credit)
+					sent += credit
+					require.Len(t, r.body, before+sent)
+					c.waiting(0, len(sizes))
+				}
+			}
 		}
 	}
+}
+
+// If a stream need not wait because there is a lot of credit, that can make it the
+// turn of another one than the one that has been woken.
+func TestDirectH2CreditTurnCanChange(t *testing.T) {
+	c := newCreditTest(t, echoRequest)
+	const size = h2LargeFrames * h2DataChunk
+	c.write(1001, 20_000, func(st *h2Stream, b []byte) bool {
+		st.sent = 0 // the start of a response
+		return c.once(st, b)
+	})
+	c.write(1003, size, c.once)
+	c.waiting(1, 1)
+	c.sc.mu.Lock()
+	c.sc.creditUsed = [h2Kinds]int{h2Short: -200, h2Full: -300}
+	c.sc.connSendWindow = 2*size + 500 // The next one has not run since.
+	c.sc.wakeCreditLocked()
+	n := c.sc.takeCreditLocked(addTestStreamLocked(c.sc, 1005), 500)
+	c.sc.mu.Unlock()
+	require.Equal(t, 500, n)
+	c.readAll(20_000 + size)
 }
 
 // A stream does not take the credit that one before it is about to take, whatever
@@ -801,7 +838,7 @@ func TestDirectH2CreditGoesToWhoWaits(t *testing.T) {
 			t.Run(test.name+", plenty="+strconv.FormatBool(plenty), func(t *testing.T) {
 				c := newCreditTest(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(make([]byte, 500)) })
 				c.write(1001, test.size, c.once)
-				c.eventually("the first to wait", func(sc *directH2Conn) bool { return len(sc.creditWait[0])+len(sc.creditWait[1]) == 1 })
+				c.eventually("the first to wait", func(sc *directH2Conn) bool { return len(creditWaiters(sc)) == 1 })
 				credit := test.size
 				if plenty {
 					credit = 1 << 20
@@ -811,7 +848,7 @@ func TestDirectH2CreditGoesToWhoWaits(t *testing.T) {
 				c.sc.mu.Unlock()
 				id := test.send(c)
 				c.eventually("the second to wait or to be sent", func(sc *directH2Conn) bool {
-					return len(sc.creditWait[0])+len(sc.creditWait[1]) == 2 || sc.connSendWindow < int64(credit)
+					return len(creditWaiters(sc)) == 2 || sc.connSendWindow < int64(credit)
 				})
 				if !plenty {
 					c.sc.mu.Lock()
@@ -867,9 +904,9 @@ func TestDirectH2CreditTurnWithoutRoom(t *testing.T) {
 			t.Run(name+"/"+strconv.Itoa(size), func(t *testing.T) {
 				c := newCreditTest(t, echoRequest)
 				first := c.write(1001, size, c.once)
-				c.eventually("the first to wait", func(sc *directH2Conn) bool { return len(sc.creditWait[0])+len(sc.creditWait[1]) == 1 })
+				c.eventually("the first to wait", func(sc *directH2Conn) bool { return len(creditWaiters(sc)) == 1 })
 				second := c.write(1003, h2DataChunk, c.once)
-				c.eventually("both to wait", func(sc *directH2Conn) bool { return len(sc.creditWait[0])+len(sc.creditWait[1]) == 2 })
+				c.eventually("both to wait", func(sc *directH2Conn) bool { return len(creditWaiters(sc)) == 2 })
 				hasNoRoom := func(st *h2Stream) func(sc *directH2Conn) bool {
 					return func(sc *directH2Conn) bool { return slices.Equal(roomWaiters(sc), []*h2Stream{st}) }
 				}

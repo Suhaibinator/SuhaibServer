@@ -35,9 +35,9 @@ import (
 // this coalesces frames from many streams into large writes. When the buffer is
 // full, streams wait for their turn before they add to it. There is separate room
 // for those that have little to send, so that small responses and messages need
-// not wait for large responses. They also go first when the client grants little
-// connection-level credit. A stream with a large body that finds no write in
-// progress becomes the flusher and sends its DATA frames from its own buffer,
+// not wait for large responses. If the client grants little connection-level
+// credit, they are the first to get it. A stream with a large body that finds no
+// write in progress becomes the flusher and sends its DATA frames from its own buffer,
 // after the pending ones. Either way, the TLS records of one pass share a socket
 // write (see corkConn). The reader never writes to or waits for the socket
 // itself: a client may finish sending before it reads, so blocking the reader on
@@ -69,11 +69,9 @@ const (
 	h2MaxPendingWrite = 64 << 10
 	// All that a stream sends is short until it has sent h2StartBytes. Later, pieces
 	// of up to h2ShortPiece are, such as the messages of an event stream.
-	h2StartBytes = 64 << 10
-	h2ShortPiece = 4 << 10
-	// How much more of the connection's flow-control credit short pieces may get.
-	h2MaxCreditAhead = 64 << 10
-	h2ReadBufSize    = h2MinMaxFrameSize + h2FrameHeaderLen + 4096
+	h2StartBytes  = 64 << 10
+	h2ShortPiece  = 4 << 10
+	h2ReadBufSize = h2MinMaxFrameSize + h2FrameHeaderLen + 4096
 	// DATA payload per frame so a frame fills exactly one 16 KiB TLS record.
 	h2DataChunk = h2MinMaxFrameSize - h2FrameHeaderLen
 	// Bodies longer than one frame are read from the origin and sent several
@@ -196,10 +194,10 @@ type directH2Conn struct {
 	pending           []*h2Stream
 	headerBytes       int // sum over handlers and pending
 	connSendWindow    int64
-	maxSendWindow     int64          // highest connSendWindow so far
-	creditWait        [2]h2WaitQueue // for connSendWindow: h2Short, and all others
-	creditAhead       int            // how much more of it short pieces have had, up to h2MaxCreditAhead
-	windowWait        h2WaitQueue    // for their own window, which has not grown since
+	maxSendWindow     int64                // highest connSendWindow so far
+	creditWait        [h2Kinds]h2WaitQueue // for connSendWindow
+	creditUsed        [h2Kinds]int         // compared to the kind that has had most of it lately
+	windowWait        h2WaitQueue          // for their own window, which has not grown since
 	peerInitWindow    int64
 	maxSendDelta      int64 // at least the highest sendDelta of any stream
 	peerMaxFrame      int
@@ -1327,6 +1325,10 @@ const (
 	h2Kinds
 )
 
+// h2CreditLead is how much of the connection's flow-control credit a kind of
+// output that has used none lately can use before others get their next turn.
+var h2CreditLead = [h2Kinds]int{h2Short: 64 << 10, h2Part: 64 << 10, h2Full: h2DataChunk}
+
 // kind returns the kind of what st writes next.
 func (st *h2Stream) kind() int {
 	switch {
@@ -1387,29 +1389,41 @@ func (c *directH2Conn) waitRoomLocked(st *h2Stream) error {
 // spareCreditLocked returns how much of the connection's credit is left if each
 // stream that waits for it takes as much as one can send at a time.
 func (c *directH2Conn) spareCreditLocked() int64 {
-	waiting := len(c.creditWait[0]) + len(c.creditWait[1])
-	return c.connSendWindow - int64(waiting*h2LargeFrames*h2DataChunk)
+	spare := c.connSendWindow
+	for _, queue := range c.creditWait {
+		spare -= int64(len(queue) * h2LargeFrames * h2DataChunk)
+	}
+	return spare
+}
+
+// nextCreditLocked returns the stream whose turn it is to take credit of the
+// connection, if any wait. Streams of the same kind take turns, and the next turn
+// goes to the kind that has used the least.
+func (c *directH2Conn) nextCreditLocked() (next *h2Stream) {
+	least := 0
+	for kind, queue := range c.creditWait {
+		if len(queue) > 0 && (next == nil || c.creditUsed[kind] < least) {
+			next, least = queue[0], c.creditUsed[kind]
+		}
+	}
+	return next
 }
 
 // hasCreditLocked reports whether st, which wants to send up to want bytes, may
 // take credit of the connection now. Many clients grant little of it, 64 KiB for
-// all streams together. If there is not enough for all, streams take turns. Short
-// pieces go first, but only up to h2MaxCreditAhead ahead of the others.
+// all streams together. If there is not enough for all, it must be its turn.
 func (c *directH2Conn) hasCreditLocked(st *h2Stream, want int) bool {
 	if c.spareCreditLocked() >= int64(want) {
 		return true
 	}
-	kind := min(st.kind(), 1)
-	same, other := c.creditWait[kind], c.creditWait[1-kind]
-	return c.connSendWindow > 0 && (len(same) == 0 || same[0] == st) &&
-		(len(other) == 0 || (kind == h2Short) == (c.creditAhead < h2MaxCreditAhead))
+	next := c.nextCreditLocked()
+	return c.connSendWindow > 0 && (next == nil || next == st)
 }
 
-// wakeCreditLocked wakes the streams of which one may take credit now.
+// wakeCreditLocked wakes the stream whose turn it is, if there is credit.
 func (c *directH2Conn) wakeCreditLocked() {
-	if c.connSendWindow > 0 {
-		c.creditWait[0].wakeFirst()
-		c.creditWait[1].wakeFirst()
+	if next := c.nextCreditLocked(); next != nil && c.connSendWindow > 0 {
+		next.cond.Broadcast()
 	}
 }
 
@@ -1420,11 +1434,6 @@ func (c *directH2Conn) takeCreditLocked(st *h2Stream, want int) int {
 	if n <= 0 || !c.hasCreditLocked(st, want) {
 		return 0
 	}
-	if st.kind() == h2Short {
-		c.creditAhead = min(c.creditAhead+n, h2MaxCreditAhead)
-	} else {
-		c.creditAhead = max(c.creditAhead-n, 0)
-	}
 	c.useCreditLocked(st, n)
 	return n
 }
@@ -1433,6 +1442,15 @@ func (c *directH2Conn) takeCreditLocked(st *h2Stream, want int) int {
 func (c *directH2Conn) useCreditLocked(st *h2Stream, n int) {
 	st.sendDelta -= int64(n)
 	c.connSendWindow -= int64(n)
+	used := n
+	if st.kind() == h2Short {
+		used = (n + 1) / 2 // so that short pieces get twice as much as others
+	}
+	c.creditUsed[st.kind()] += used
+	most := slices.Max(c.creditUsed[:])
+	for kind, used := range c.creditUsed {
+		c.creditUsed[kind] = max(used-most, -h2CreditLead[kind])
+	}
 	if st.turn += n; st.turn >= h2DataChunk {
 		st.turn = 0
 	}
@@ -1480,7 +1498,7 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 			c.windowWait.remove(st)
 		} else {
 			if queue == nil {
-				queue = &c.creditWait[min(st.kind(), 1)]
+				queue = &c.creditWait[st.kind()]
 				if st.turn > 0 {
 					*queue = slices.Insert(*queue, 0, st)
 				} else {
@@ -1488,6 +1506,7 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 				}
 			}
 			for !c.hasCreditLocked(st, want) && c.sendErrLocked(st) == nil {
+				c.wakeCreditLocked() // It can be the turn of another one meanwhile.
 				st.cond.Wait()
 			}
 		}
