@@ -126,17 +126,23 @@ func TestPolicyEntries(t *testing.T) {
 	check(backend(MTLSPolicy{}), "MtlsPolicy")
 	check(backend(MTLSPolicy{Default: true}), "")
 
-	hook := func(prefix string) Config {
+	hook := func(match HookMatchConfig) Config {
 		return Config{
 			Backends: []BackendConfig{{Hostname: "example.com", OriginServer: "localhost", OriginPort: "443"}},
-			Hooks:    []HookConfig{{Name: "audit", Kind: hooks.OnRequestReceived, Match: HookMatchConfig{PathPrefix: prefix}}},
+			Hooks:    []HookConfig{{Name: "audit", Kind: hooks.OnRequestReceived, Match: match}},
 		}
 	}
 	for _, p := range badPaths[1:] {
-		check(hook(p), "Hooks[0].match.path_prefix")
+		check(hook(HookMatchConfig{PathPrefix: p}), "Hooks[0].match.path_prefix")
 	}
 	for _, p := range append(goodPaths, "") {
-		check(hook(p), "")
+		check(hook(HookMatchConfig{PathPrefix: p}), "")
+	}
+	for _, h := range []string{"*.example.com", "https://example.com", "example.com/api", " example.com", ":443", "[::1]", "my_app.example.com"} {
+		check(hook(HookMatchConfig{Host: h}), "Hooks[0].match.host")
+	}
+	for _, h := range []string{"example.com", "WWW.Example.com.", "example.com:8443"} {
+		check(hook(HookMatchConfig{Host: h}), "")
 	}
 }
 

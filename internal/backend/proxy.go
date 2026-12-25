@@ -1,10 +1,10 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
@@ -20,7 +20,8 @@ type Proxy struct {
 	defaultBck *Backend // optional fallback
 }
 
-// NewProxy builds an immutable lookup table from validated backend names.
+// NewProxy builds an immutable lookup table from validated backend names. The
+// backends use it as well, so each can belong to only one Proxy.
 func NewProxy(sniffer proxy_router.SniSniffer, backends map[string]*Backend, defaultBackend *Backend) *Proxy {
 	routes := make(map[string]*Backend, len(backends))
 	for pattern, backend := range backends {
@@ -29,11 +30,18 @@ func NewProxy(sniffer proxy_router.SniSniffer, backends map[string]*Backend, def
 			routes[name] = backend
 		}
 	}
-	return &Proxy{
+	p := &Proxy{
 		sniffer:    sniffer,
 		backends:   routes,
 		defaultBck: defaultBackend,
 	}
+	for _, backend := range routes {
+		backend.proxy = p
+	}
+	if defaultBackend != nil {
+		defaultBackend.proxy = p
+	}
+	return p
 }
 
 func (p *Proxy) HandleConnection(conn net.Conn) {
@@ -107,27 +115,66 @@ func (b *Backend) replayConn(conn net.Conn, prefix []byte) net.Conn {
 
 // GetBackend resolves an HTTP host, which may include an explicit port.
 func (p *Proxy) GetBackend(host string) *Backend {
-	name, port, hasPort := strings.Cut(host, ":")
+	return p.lookupHost([]byte(host))
+}
+
+func (p *Proxy) lookupHost(host []byte) *Backend {
+	name, port, hasPort := bytes.Cut(host, []byte(":"))
 	if hasPort {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		if _, err := strconv.ParseUint(string(port), 10, 16); err != nil {
 			return nil
 		}
 	}
-	return p.LookupSNI(name)
+	return p.lookup(name)
 }
 
 // LookupSNI matches SNI and HTTP using the same DNS rules. Only the
 // leftmost label can be replaced, so there is at most one wildcard candidate.
 func (p *Proxy) LookupSNI(host string) *Backend {
-	name, ok := config.NormalizeHostname(host)
+	return p.lookup([]byte(host))
+}
+
+// lookup does not allocate, because the direct path calls it for each request.
+func (p *Proxy) lookup(host []byte) *Backend {
+	var buf [config.MaxHostnameLen]byte
+	name, ok := config.AppendHostname(buf[:0], host)
 	if !ok {
 		return nil
 	}
-	if exact := p.backends[name]; exact != nil {
+	if exact := p.backends[string(name)]; exact != nil {
 		return exact
 	}
-	if _, suffix, found := strings.Cut(name, "."); found {
-		return p.backends["*."+suffix]
+	if dot := bytes.IndexByte(name, '.'); dot > 0 {
+		name[dot-1] = '*' // turns www.example.com into ww*.example.com
+		return p.backends[string(name[dot-1:])]
 	}
 	return nil
+}
+
+// servesHost reports whether a request for host belongs on a connection to b.
+// TLS SNI chose b, and with it the client certificate policy and the hooks,
+// but an origin may serve several hosts and go by the request's. The backends
+// are compared instead of the names, because a client may use one connection
+// for all hosts of a wildcard backend.
+func (b *Backend) servesHost(host []byte) bool {
+	if b.proxy == nil {
+		// Only tests serve requests without NewProxy. There is no other
+		// backend that the request could be for.
+		return true
+	}
+	owner := b.proxy.lookupHost(host)
+	if owner == nil {
+		owner = b.proxy.defaultBck
+	}
+	return owner == b
+}
+
+// servesHostString is servesHost for a string, without the allocation that
+// converting a long one takes. It is not inlined, because serveHTTP needs a
+// small stack frame.
+//
+//go:noinline
+func (b *Backend) servesHostString(host string) bool {
+	var buf [config.MaxHostnameLen + len(".:65535")]byte
+	return b.servesHost(append(buf[:0], host...))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -24,6 +25,11 @@ type ClientCert struct {
 	Fingerprint string
 }
 
+// RequestCtx describes one request. Host and Path are what the client sent.
+//
+// The proxy only runs hooks for a host that the backend serves, but Host can
+// include a port and a trailing dot and is in the client's case. Path is
+// decoded and can have empty or dot segments, which the origin may resolve.
 type RequestCtx struct {
 	Req        *http.Request
 	Host       string
@@ -62,14 +68,29 @@ type Registration struct {
 	Priority int
 }
 
+// Matcher selects requests. An empty field matches all of them. Host ignores
+// case, a port and a trailing dot on either side. PathPrefix is compared with
+// Path as it is. The proxy also runs a hook with a PathPrefix if the origin
+// could read the path differently, for example "//admin" as "/admin".
 type Matcher struct {
 	Host       string
 	PathPrefix string
 	Methods    []string
 }
 
+// hostname removes a port, the brackets of an IPv6 address and a trailing dot,
+// which do not change the host.
+func hostname(host string) string {
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	} else if strings.HasPrefix(host, "[") {
+		host = strings.TrimSuffix(host[1:], "]")
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
 func (m Matcher) Matches(rc RequestCtx) bool {
-	if m.Host != "" && !strings.EqualFold(m.Host, rc.Host) {
+	if m.Host != "" && !strings.EqualFold(hostname(m.Host), hostname(rc.Host)) {
 		return false
 	}
 	if m.PathPrefix != "" && !strings.HasPrefix(rc.Path, m.PathPrefix) {

@@ -64,7 +64,8 @@ type directH1Conn struct {
 	rbuf         []byte
 	originReqBuf []byte
 	outBuf       []byte
-	addedGzip    bool // the current request asked for gzip on the client's behalf
+	addedGzip    bool   // the current request asked for gzip on the client's behalf
+	host         []byte // of the current request, in rbuf
 
 	scratch      atomic.Pointer[directH1Scratch]
 	idle         atomic.Bool
@@ -528,7 +529,7 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 		h.outBuf = sc.outBuf[:0]
 
 		method, isHEAD, eligible := h.parseAndStageOriginReq(h.rbuf[:hdrEnd+4], fwdSuffix, dt.base.DisableCompression)
-		if !eligible {
+		if !eligible || !b.servesHost(h.host) {
 			sc.originReqBuf = h.originReqBuf[:0]
 			sc.outBuf = h.outBuf[:0]
 			sc.release()
@@ -649,6 +650,7 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 				if hostCount > 1 || !validFastHostBytes(val) {
 					return "", false, false
 				}
+				h.host = val
 				dst = append(dst, "Host: "...)
 				dst = append(dst, val...)
 				dst = append(dst, '\r', '\n')

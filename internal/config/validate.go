@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -129,6 +130,9 @@ func (c *Config) validate() error {
 		}
 		if h.Timeout.Duration < 0 {
 			return fmt.Errorf("Hooks[%d].timeout must not be negative", i)
+		}
+		if u := (url.URL{Host: h.Match.Host}); u.Host != "" && !validHost(u.Hostname()) {
+			return fmt.Errorf("Hooks[%d].match.host: %q must be a single hostname, which cannot have a wildcard", i, u.Host)
 		}
 		if h.Match.PathPrefix != "" {
 			if err := checkPathPrefix(h.Match.PathPrefix); err != nil {

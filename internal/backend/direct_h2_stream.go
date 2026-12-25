@@ -296,6 +296,7 @@ func (st *h2Stream) fastEligible() bool {
 	}
 	if string(st.pseudoBytes(h2PseudoScheme)) != "https" ||
 		!validFastHostBytes(st.pseudoBytes(h2PseudoAuthority)) ||
+		!st.c.b.servesHost(st.pseudoBytes(h2PseudoAuthority)) ||
 		!validFastRequestURI(st.pseudoBytes(h2PseudoPath)) {
 		return false
 	}

@@ -1,6 +1,6 @@
 # HTTP versions
 
-For a backend with `TerminateTLS: true`, the proxy chooses the backend from TLS SNI. A client must send a matching SNI name even if it also supplies an HTTP host. The proxy applies mTLS policy and hooks to individual requests, including requests on a reused connection.
+For a backend with `TerminateTLS: true`, the proxy chooses the backend from TLS SNI. The host of each request must belong to the same backend, as described [below](#request-host). The proxy applies mTLS policy and hooks to individual requests, including requests on a reused connection.
 
 | Client protocol | How to connect | Connection behavior |
 | --- | --- | --- |
@@ -11,7 +11,20 @@ For a backend with `TerminateTLS: true`, the proxy chooses the backend from TLS 
 
 A request must name a path such as `/a?b=1`, a full `http` or `https` URL, or `*` with `OPTIONS`. The proxy and the plaintext HTTP listener refuse anything else before mTLS policy, hooks and routing, including `CONNECT host:port` and a query with an unencoded space. The client gets status 400 or, for an invalid `:path` over HTTP/2 or HTTP/3, a stream error.
 
+After an upgrade, for example to WebSocket, the proxy only copies bytes. It therefore ignores requests to upgrade to another form of HTTP, such as HTTP/2 without TLS (`h2c`) or HTTP over TLS (`TLS/1.2`). Otherwise the client could send the origin requests that mTLS policy and hooks do not see. The origin does not receive the `Upgrade` header, and the client continues with HTTP/1.1.
+
 The plaintext HTTP listener redirects recognized hosts to HTTPS. It needs a host for this lookup because there is no TLS handshake. It does not serve cleartext HTTP/2 (`h2c`).
+
+## Request host
+
+The TLS name decides which client certificates and hooks apply, but the origin sees the host of the request, from `Host`, `:authority` or a full URL. If that host does not belong to the backend of the connection, the client gets status 421 (Misdirected Request). The mTLS policy, hooks and origin do not see such a request.
+
+- The backends are compared, not the names. A connection to a wildcard backend can carry requests for all its hostnames, except those that have a backend of their own.
+- Case, a port and one trailing dot make no difference.
+- A host without a backend, such as an IP address, gets 421 as well.
+- Browsers may reuse an HTTP/2 or HTTP/3 connection for another hostname that the certificate covers. After a 421, they repeat the request on a new connection.
+- A load balancer or another proxy in front that opens its own TLS connections must send the requested host as the SNI name.
+- With `TerminateTLS: false`, the proxy does not see the request. If the origin of such a backend also serves protected hosts, it has to make this check itself.
 
 ## Origin connections
 

@@ -55,6 +55,7 @@ func startDirectH1Backend(t *testing.T, handler http.HandlerFunc, advertiseH3 bo
 		DirectHTTPMaxIdle: 8,
 	}, config.BackendHookPlan{})
 	require.NoError(t, err)
+	routeOneTest(b)
 	b.AdvertiseHTTP3 = advertiseH3
 	tr := &http.Transport{DialContext: dialLoopback}
 	b.SetOriginTransport(tr)

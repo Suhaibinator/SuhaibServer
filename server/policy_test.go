@@ -22,12 +22,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// policyProxy serves one origin that records the target it was last asked for.
+// policyProxy serves one origin that records the host and target it was last
+// asked for.
 type policyProxy struct {
 	plain, secure string // listener addresses
 	roots         *x509.CertPool
 	client        tls.Certificate
-	target        atomic.Value
+	host, target  atomic.Value
+	cfg           *Config
+	routes        *reloadableRoutes
 }
 
 // startPolicyProxy runs backends that differ only in what is set in them.
@@ -37,6 +40,7 @@ func startPolicyProxy(t *testing.T, hookList []HookConfig, backends ...BackendCo
 	p := &policyProxy{roots: x509.NewCertPool()}
 	p.client = testIdentity(t, dir, "client.test", x509.ExtKeyUsageClientAuth)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.host.Store(r.Host)
 		p.target.Store(r.RequestURI)
 	}))
 	t.Cleanup(origin.Close)
@@ -53,11 +57,12 @@ func startPolicyProxy(t *testing.T, hookList []HookConfig, backends ...BackendCo
 	}
 	cfg, built, err := prepareConfig(&Config{CertsPath: dir, HTTP3: true, Hooks: hookList, Backends: backends})
 	require.NoError(t, err)
+	p.cfg, p.routes = cfg, newReloadableRoutes(newStaticRoutes(cfg, built))
 	plain, secure := lifecycleListener(t), lifecycleListener(t)
 	p.plain, p.secure = plain.Addr().String(), secure.Addr().String()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, plain, secure, newStaticRoutes(cfg, built), time.Second) }()
+	go func() { done <- serve(ctx, plain, secure, p.routes, time.Second) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -114,12 +119,18 @@ func (p *policyProxy) send(t *testing.T, tr http.RoundTripper, host, method, tar
 // sendRaw does the same with a request line that Go's clients cannot send.
 func (p *policyProxy) sendRaw(t *testing.T, host, line string) int {
 	t.Helper()
+	return p.sendHeader(t, host, fmt.Sprintf("%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", line, host))
+}
+
+// sendHeader sends a complete HTTP/1 request header on a connection to host.
+func (p *policyProxy) sendHeader(t *testing.T, host, header string) int {
+	t.Helper()
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", p.secure,
 		&tls.Config{RootCAs: p.roots, ServerName: host, NextProtos: []string{"http/1.1"}})
 	require.NoError(t, err)
 	defer conn.Close()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err = fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", line, host)
+	_, err = io.WriteString(conn, header)
 	require.NoError(t, err)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err)

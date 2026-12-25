@@ -23,12 +23,14 @@ uses the shared origin and `api.example.com` uses the dedicated one.
 Add separate entries for `example.com` and deeper patterns such as
 `*.eu.example.com` if needed.
 
-TLS SNI and HTTP redirects use the same lookup rules. Matching ignores ASCII
-case and a single trailing dot. HTTP lookup also ignores the port. Use ASCII
+TLS SNI, the [host of each request](http-versions.md#request-host) and HTTP
+redirects use the same lookup rules. Matching ignores ASCII case and a single
+trailing dot. HTTP lookup also ignores the port. Use ASCII
 DNS names, including punycode for internationalized names. Duplicate names
 after normalization, partial wildcards such as `app*.example.com` and multiple
 wildcards such as `*.*.example.com` are rejected at startup.
 
 Wildcard routing works with TLS termination and pass-through. The endpoint
 terminating TLS must present a certificate covering the requested name.
-Backend patterns do not change the SDK's separate hook host matching rules.
+A hook's `match.host` is a single hostname, not a pattern. Omit it to run the
+hook for every hostname of a wildcard backend.

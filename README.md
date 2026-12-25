@@ -173,6 +173,8 @@ The origin receives the path and query as the client wrote them and may understa
 
 Other backends forward such requests unchanged. The proxy does not know the origin's own rules, such as a rewrite or an alias that serves a protected page under another path. Where you can, use `Default: true` and list the public paths, so that a path you did not think of needs a certificate.
 
+A client cannot avoid the policy by connecting to one hostname and asking for another. Such a request gets [status 421](docs/http-versions.md#request-host), even if both hostnames share an origin. This does not cover [TCP pass-through](docs/configuration.md#tcp-pass-through), where the proxy does not see requests.
+
 ## Embedding SuhaibServer
 
 ### Registering Hooks
@@ -235,9 +237,12 @@ Backends:
       on_request_received: [audit]
       on_request_completed: [metrics]
 ```
-If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
 
-`path_prefix` is compared with the decoded path as the client wrote it. `//api`, `/x/../api` and `/API` do not match `/api`, although the origin may serve the same page for them. Do not rely on it to protect a path. Leave it out for a hook that decides on access, and let the hook handle such spellings.
+`host` is a single hostname. Case, a port and a trailing dot in the request make no difference. Omit it to run the hook for all hostnames of a wildcard backend.
+
+`path_prefix` is compared like an entry in [`Paths`](#mtls-policies). The hook also runs for paths that the origin may read differently, such as `//api` or `/API`, so that clients cannot avoid it. Some of these have nothing to do with the prefix, such as `//other`. `RequestCtx.Host` and `RequestCtx.Path` contain what the client sent, with the path decoded. Normalize them before you compare them in a hook.
+
+If the client presents a certificate, request hooks receive it in `RequestCtx.ClientCert` (including a SHA-256 fingerprint) so you can identify the caller.
 
 ### Minimal Go Entrypoint
 

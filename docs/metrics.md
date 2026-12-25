@@ -27,4 +27,4 @@ Use `curl http://127.0.0.1:9091/metrics` to inspect the same data. Each running 
 | `suhaibserver_http_requests_total{status_class}` | Completed proxied requests grouped by `1xx` through `5xx` or `other`. |
 | `suhaibserver_http_request_duration_seconds` | Histogram measured at the same point as the completion hook, including response streaming. |
 
-The HTTP counters and histogram exclude redirects, requests rejected before proxying, and metrics scrapes. In TCP pass-through the origin handles TLS and HTTP, so those handshake results and HTTP responses are unavailable. Labels have a fixed set of values. Hostnames, paths, queries, client identities and error strings are omitted.
+The HTTP counters and histogram exclude redirects, requests that the proxy itself refuses, for example with status 401, 403 or 421, and metrics scrapes. In TCP pass-through the origin handles TLS and HTTP, so those handshake results and HTTP responses are unavailable. Labels have a fixed set of values. Hostnames, paths, queries, client identities and error strings are omitted.

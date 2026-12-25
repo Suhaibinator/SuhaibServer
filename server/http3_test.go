@@ -109,9 +109,15 @@ Backends:
 	roots := x509.NewCertPool()
 	roots.AddCert(cert.Leaf)
 	roots.AddCert(other.Leaf)
+	get := func(c *http.Client, host, p string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodGet, "https://"+addr+p, nil)
+		require.NoError(t, err)
+		req.Host = host
+		return c.Do(req)
+	}
 	tcp := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "api.test"}, ForceAttemptHTTP2: true}
 	t.Cleanup(tcp.CloseIdleConnections)
-	res, err := (&http.Client{Transport: tcp, Timeout: 3 * time.Second}).Get("https://" + addr + "/")
+	res, err := get(&http.Client{Transport: tcp, Timeout: 3 * time.Second}, "api.test", "/")
 	require.NoError(t, err)
 	res.Body.Close()
 	tcp.CloseIdleConnections()
@@ -125,9 +131,9 @@ Backends:
 		t.Cleanup(func() { tr.Close() })
 		return &http.Client{Transport: tr, Timeout: 3 * time.Second}
 	}
-	check := func(c *http.Client, p string, status int) {
+	check := func(c *http.Client, host, p string, status int) {
 		t.Helper()
-		res, err := c.Get("https://" + addr + p)
+		res, err := get(c, host, p)
 		require.NoError(t, err)
 		defer res.Body.Close()
 		data, err := io.ReadAll(res.Body)
@@ -151,16 +157,16 @@ Backends:
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.CloseWithError(0, "") })
 	anon := &http.Client{Transport: (&http3.Transport{}).NewClientConn(conn), Timeout: 3 * time.Second}
-	check(anon, "/public", 200)
-	check(anon, "/admin", 401)
-	partial, err := anon.Get("https://" + addr + "/abort")
+	check(anon, "api.test", "/public", 200)
+	check(anon, "api.test", "/admin", 401)
+	partial, err := get(anon, "api.test", "/abort")
 	if err == nil {
 		_, err = io.ReadAll(partial.Body)
 		partial.Body.Close()
 	}
 	require.Error(t, err, "an interrupted body must reset the HTTP/3 stream")
 	require.NotErrorIs(t, err, context.DeadlineExceeded)
-	check(client("api.test", identity), "/admin", 200)
+	check(client("api.test", identity), "api.test", "/admin", 200)
 	select {
 	case result := <-completed:
 		require.Equal(t, 3, result.ReqCtx.Req.ProtoMajor)
@@ -168,7 +174,7 @@ Backends:
 	case <-time.After(time.Second):
 		t.Fatal("missing completion hook")
 	}
-	check(client("other.test"), "/public", 200)
+	check(client("other.test"), "other.test", "/public", 200)
 	for _, name := range []string{"pass.test", "unknown.test"} {
 		_, err := client(name).Get("https://" + addr + "/")
 		require.Error(t, err)
@@ -180,8 +186,8 @@ Backends:
 	writeConfig("/public")
 	require.NoError(t, routes.reload(cfg, path))
 	fresh := client("api.test")
-	check(fresh, "/public", 401)
-	check(anon, "/public", 200)
+	check(fresh, "api.test", "/public", 401)
+	check(anon, "api.test", "/public", 200)
 	require.NoError(t, conn.CloseWithError(0, ""))
 	for _, c := range previous {
 		require.NoError(t, c.Close())
@@ -266,9 +272,12 @@ func TestHTTP3Shutdown(t *testing.T) {
 			tr := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "api.test"}}
 			defer tr.Close()
 			client := &http.Client{Transport: tr, Timeout: 4 * time.Second}
+			req, err := http.NewRequest(http.MethodGet, "https://"+secure.Addr().String(), nil)
+			require.NoError(t, err)
+			req.Host = "api.test"
 			result := make(chan error, 1)
 			go func() {
-				r, err := client.Get("https://" + secure.Addr().String())
+				r, err := client.Do(req)
 				if err == nil {
 					defer r.Body.Close()
 					var data []byte

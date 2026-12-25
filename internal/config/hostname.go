@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 )
@@ -8,22 +9,38 @@ import (
 // NormalizeHostname accepts concrete ASCII DNS hostnames. Internationalized
 // names must already be in their DNS (punycode) form.
 func NormalizeHostname(host string) (string, bool) {
-	host = strings.TrimSuffix(host, ".")
-	if len(host) == 0 || len(host) > 253 {
-		return "", false
+	name, ok := AppendHostname(nil, []byte(host))
+	return string(name), ok
+}
+
+// MaxHostnameLen is the length of the longest name that AppendHostname appends.
+const MaxHostnameLen = 253
+
+// AppendHostname appends the name that NormalizeHostname returns for host to
+// dst. The direct path looks up hosts with it, without allocating.
+func AppendHostname(dst, host []byte) ([]byte, bool) {
+	host = bytes.TrimSuffix(host, []byte("."))
+	if len(host) == 0 || len(host) > MaxHostnameLen {
+		return dst, false
 	}
-	for label := range strings.SplitSeq(host, ".") {
+	for label, rest, more := []byte(nil), host, true; more; {
+		label, rest, more = bytes.Cut(rest, []byte("."))
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return "", false
+			return dst, false
 		}
-		for i := range len(label) {
-			c := label[i]
+		for _, c := range label {
 			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
-				return "", false
+				return dst, false
 			}
 		}
 	}
-	return strings.ToLower(host), true
+	for _, c := range host {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst, true
 }
 
 // NormalizeBackendHostname additionally permits one leading wildcard label.
@@ -33,7 +50,7 @@ func NormalizeBackendHostname(pattern string) (string, error) {
 	if wildcard {
 		name = "*." + name
 	}
-	if !ok || len(name) > 253 {
+	if !ok || len(name) > MaxHostnameLen {
 		return "", fmt.Errorf("expected a DNS hostname or a single leading wildcard such as *.example.com, got %q", pattern)
 	}
 	return name, nil

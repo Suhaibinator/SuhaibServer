@@ -67,6 +67,7 @@ func startH2BackendOptions(t *testing.T, host, port string, o h2BackendOptions) 
 	}
 	b, err := NewBackendFromConfig(cfg, policy.hooks)
 	require.NoError(t, err)
+	routeOneTest(b)
 	if o.dial == nil {
 		o.dial = dialLoopback
 	}
