@@ -1374,6 +1374,7 @@ func TestDirectH2WaiterWakesWhenBufferIsTaken(t *testing.T) {
 
 	sc.mu.Lock()
 	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)
+	sc.pendingOutput = h2NoRoom
 	sc.flushing = true // a flusher is about to start
 	sc.mu.Unlock()
 	done := make(chan error, 1)
