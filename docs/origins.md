@@ -86,6 +86,7 @@ cause it, or an idle connection that the origin closed just as it was reused.
 So if no other member is available, the next request checks this one again at
 once and uses it if the check passes. An upload that fails because of the
 client, such as one with a malformed chunk, does not count against the origin.
+Neither does one that a request hook ends, for example by limiting its size.
 
 The affected request can still receive a 502, or a 504 if the member took too
 long. Once dispatched, the proxy never replays the request against another
