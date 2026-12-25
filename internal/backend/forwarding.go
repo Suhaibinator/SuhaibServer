@@ -78,7 +78,7 @@ func (b *Backend) setForwardingHeaders(r *http.Request, remoteIP string) {
 	for _, v := range [...][2]string{
 		{"X-Real-Ip", remoteIP}, {"X-Forwarded-Host", r.Host}, {"X-Forwarded-Proto", "https"},
 	} {
-		if h.Get(v[0]) == "" {
+		if len(h[v[0]]) == 0 { // Not Get: a proxy can add its line after an empty one of its client.
 			h.Set(v[0], v[1])
 		}
 	}

@@ -232,9 +232,17 @@ func TestTrustedProxies(t *testing.T) {
 		require.Equal(t, forwarded(host), p.ask(t, tr, host, method, http.Header{
 			"Forwarded": {""}, "X-Forwarded-For": {"", ""}, "X-Real-Ip": {""}, "X-Forwarded-Host": {""}, "X-Forwarded-Proto": {""},
 		}))
-		// Here, the empty line can be from the client of the trusted proxy.
-		added := p.ask(t, tr, host, method, http.Header{"X-Forwarded-For": {"", "203.0.113.7"}})
-		require.Equal(t, []string{", 203.0.113.7, 127.0.0.1"}, added["X-Forwarded-For"])
+		// Here, the empty lines can be from the client of the trusted proxy.
+		added := http.Header{
+			"Forwarded":         {"", "for=203.0.113.7;host=www.test"},
+			"X-Forwarded-Host":  {"", "www.test"},
+			"X-Forwarded-Proto": {"", "http"},
+			"X-Real-Ip":         {"", "203.0.113.7"},
+		}
+		kept := with(forwarded(host), added)
+		added["X-Forwarded-For"] = []string{"", "203.0.113.7"}
+		kept.Set("X-Forwarded-For", ", 203.0.113.7, 127.0.0.1")
+		require.Equal(t, kept, p.ask(t, tr, host, method, added))
 
 		sent := http.Header{
 			"Forwarded":         {"for=203.0.113.7;host=www.test"},
