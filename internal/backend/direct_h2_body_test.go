@@ -204,8 +204,8 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 	defer sc.mu.Unlock()
 	sc.connSendWindow = 1 << 20
 	// Another stream waits for credit, but there is enough for both.
-	sc.creditWait[1] = h2WaitQueue{{c: sc}}
-	defer func() { sc.creditWait[1] = nil }()
+	sc.creditWait[h2Full] = h2WaitQueue{{c: sc}}
+	defer func() { sc.creditWait[h2Full] = nil }()
 	before := wc.writes.Load()
 	require.NoError(t, sc.appendHeadersLocked(st, []byte{0x88}, false))
 	require.NoError(t, sc.sendBodyLocked(st, buf, false))
@@ -230,6 +230,11 @@ var h2NoRoom = [h2Kinds]int{h2MaxPendingWrite, h2MaxPendingWrite, h2MaxPendingWr
 // roomWaiters returns the streams that wait for room in the pending output.
 func roomWaiters(sc *directH2Conn) []*h2Stream {
 	return slices.Concat(sc.roomWait[:]...)
+}
+
+// creditWaiters returns the streams that wait for credit of the connection.
+func creditWaiters(sc *directH2Conn) []*h2Stream {
+	return slices.Concat(sc.creditWait[:]...)
 }
 
 // While the client does not read, streams wait instead of queuing output, and a
