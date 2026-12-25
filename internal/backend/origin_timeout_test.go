@@ -22,12 +22,16 @@ const testResponseTimeout = time.Minute
 // off the direct path.
 func limitResponses(t *testing.T, b *Backend, d time.Duration) {
 	t.Helper()
-	direct := b.canServeDirectH1()
 	tr := b.ReverseProxy.Transport.(*http.Transport)
 	tr.ResponseHeaderTimeout = d
 	b.SetOriginTransport(tr)
-	require.Equal(t, direct, b.canServeDirectH1())
+	require.Equal(t, b.directMaxIdle > 0, b.canServeDirectH1())
 }
+
+// Only net/http parses a GET with a Content-Length, even an empty one. Where
+// direct forwarding is on, its handler sends such a request to the origin
+// directly, but with other code than for requests that stay out of net/http.
+var viaNetHTTP = [2]string{"content-length", "0"}
 
 func TestOriginResponseTimeout(t *testing.T) {
 	origin := func(w http.ResponseWriter, r *http.Request) {
@@ -51,38 +55,56 @@ func TestOriginResponseTimeout(t *testing.T) {
 	}
 	eachPath(t, func(t *testing.T, directIdle int) {
 		p := startBubbleProxy(t, directIdle, origin)
-		p.b.metrics = &Metrics{}
+		if directIdle == 0 {
+			p.b.metrics = &Metrics{} // Backends with metrics do not use the direct path.
+		}
 		limitResponses(t, p.b, testResponseTimeout)
 		h1 := p.dial(t, "http/1.1")
 		br := bufio.NewReader(h1)
 		h2 := newRawH2ClientOn(t, p.dial(t, "h2"))
-		for _, tc := range []struct {
-			method, path string
-			infos        int
-		}{{"GET", "/silent", 0}, {"HEAD", "/silent", 0}, {"POST", "/silent", 0}, {"GET", "/partial", 0}, {"GET", "/early", 3}} {
-			start := time.Now()
-			fmt.Fprintf(h1, "%s %s HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\nContent-Length: 0\r\n\r\n", tc.method, tc.path)
-			infos := 0
-			resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
-			for ; err == nil && resp.StatusCode < 200; infos++ {
-				resp, err = http.ReadResponse(br, &http.Request{Method: tc.method})
-			}
-			require.NoError(t, err)
-			require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "%+v", tc)
-			require.Equal(t, tc.infos, infos, "%+v", tc)
-			require.Equal(t, testResponseTimeout, time.Since(start), "%+v", tc)
-			// The client's connection stays in use.
-			_, err = io.Copy(io.Discard, resp.Body)
-			require.NoError(t, err)
+		requests := 0
+		for _, headers := range [][][2]string{{ae}, {ae, viaNetHTTP}} {
+			for _, tc := range []struct {
+				method, path string
+				infos        int
+			}{
+				{"GET", "/silent", 0},
+				{"HEAD", "/silent", 0},
+				{"GET", "/partial", 0},
+				{"GET", "/early", 3},
+				{"POST", "/silent", 0}, // last, because net/http takes over the HTTP/1.1 connection
+			} {
+				start := time.Now()
+				fmt.Fprintf(h1, "%s %s HTTP/1.1\r\nHost: one.test\r\n", tc.method, tc.path)
+				for _, h := range headers {
+					fmt.Fprintf(h1, "%s: %s\r\n", h[0], h[1])
+				}
+				_, _ = io.WriteString(h1, "\r\n")
+				infos := 0
+				resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+				for ; err == nil && resp.StatusCode < 200; infos++ {
+					resp, err = http.ReadResponse(br, &http.Request{Method: tc.method})
+				}
+				require.NoError(t, err)
+				require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "%+v %v", tc, headers)
+				require.Equal(t, tc.infos, infos, "%+v %v", tc, headers)
+				require.Equal(t, testResponseTimeout, time.Since(start), "%+v %v", tc, headers)
+				// The client's connection stays in use.
+				_, err = io.Copy(io.Discard, resp.Body)
+				require.NoError(t, err)
 
-			start = time.Now()
-			r := h2.wait(h2.send(h2Req(tc.method, tc.path, ae), true))
-			require.False(t, r.rst, "%+v", tc)
-			require.Equal(t, http.StatusGatewayTimeout, r.status, "%+v", tc)
-			require.Len(t, r.infos, tc.infos, "%+v", tc)
-			require.Equal(t, testResponseTimeout, time.Since(start), "%+v", tc)
+				start = time.Now()
+				r := h2.wait(h2.send(h2Req(tc.method, tc.path, headers...), true))
+				require.False(t, r.rst, "%+v %v", tc, headers)
+				require.Equal(t, http.StatusGatewayTimeout, r.status, "%+v %v", tc, headers)
+				require.Len(t, r.infos, tc.infos, "%+v %v", tc, headers)
+				require.Equal(t, testResponseTimeout, time.Since(start), "%+v %v", tc, headers)
+				requests += 2
+			}
 		}
-		require.Equal(t, uint64(10), p.b.metrics.httpErrors.Load())
+		if directIdle == 0 {
+			require.Equal(t, uint64(requests), p.b.metrics.httpErrors.Load())
+		}
 	})
 }
 
@@ -118,23 +140,29 @@ func TestOriginResponseTimeoutLeavesStreams(t *testing.T) {
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			require.Equal(t, "event\nevent\nevent\n", string(body))
 		}
-		for _, path := range []string{"/length", "/chunked"} {
-			fmt.Fprintf(h1, rawGet, path)
-			response()
+		get := func() {
+			for _, path := range []string{"/length", "/chunked"} {
+				fmt.Fprintf(h1, rawGet, path)
+				response()
+			}
 		}
+		get()
 		_, _ = io.WriteString(h1, "POST /length HTTP/1.1\r\nHost: one.test\r\nContent-Length: 2\r\n\r\na")
 		time.Sleep(pause)
 		_, _ = io.WriteString(h1, "b")
 		response()
+		get() // net/http has the connection since the upload.
 
 		conn := p.dial(t, "h2")
 		require.NoError(t, conn.SetReadDeadline(time.Time{}))
 		h2 := newRawH2ClientOn(t, conn)
 		for _, path := range []string{"/length", "/chunked"} {
-			r := h2.wait(h2.get(path))
-			require.False(t, r.rst)
-			require.Equal(t, http.StatusOK, r.status)
-			require.Equal(t, "event\nevent\nevent\n", string(r.body))
+			for _, fields := range [][][2]string{h2Req("GET", path, ae), h2Req("GET", path, ae, viaNetHTTP)} {
+				r := h2.wait(h2.send(fields, true))
+				require.False(t, r.rst)
+				require.Equal(t, http.StatusOK, r.status)
+				require.Equal(t, "event\nevent\nevent\n", string(r.body))
+			}
 		}
 		id := h2.send(h2Req("POST", "/length", ae), false)
 		require.NoError(t, h2.fr.WriteData(id, false, []byte("a")))

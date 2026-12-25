@@ -191,6 +191,62 @@ func TestHealthIsCheckedAfterPause(t *testing.T) {
 	})
 }
 
+// If members go down one after another, some member of a larger pool is always
+// being checked. Clients must get their error all the same.
+func TestAllMembersDown(t *testing.T) {
+	for _, tunnel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tunnel=%v", tunnel), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var members []*fakeMember
+				for range 4 {
+					members = append(members, &fakeMember{checkTime: time.Hour})
+				}
+				p := newFakePool(t, members...)
+				pool := p.origins.fallback
+				pool.tunnel = tunnel
+				for _, o := range pool.members {
+					time.Sleep((healthInterval + healthTimeout) / 4) // spread evenly over one cycle
+					pool.markFailed(o, net.ErrClosed, true)
+				}
+				for range 100 {
+					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+					start := time.Now()
+					var err error
+					if tunnel {
+						_, err = pool.dial(ctx)
+					} else {
+						_, err = p.origins.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "http://0:80/", nil))
+					}
+					cancel()
+					require.ErrorIs(t, err, errNoHealthyOrigins, "after %v", time.Since(start))
+					require.LessOrEqual(t, time.Since(start), 2*healthTimeout)
+					time.Sleep(100 * time.Millisecond)
+				}
+			})
+		})
+	}
+}
+
+// A check does not count if a request fails on the member in the meantime. Other
+// clients then wait for a second one, however long healthy checks take.
+func TestFailureDuringSlowCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slow = healthTimeout - time.Millisecond
+		p := newFakePool(t, &fakeMember{checkTime: slow})
+		_, err := p.get()
+		require.NoError(t, err)
+		time.Sleep(healthInterval)
+		_, err = p.get() // starts the next check
+		require.NoError(t, err)
+		require.Equal(t, 1, p.state(0).running)
+		p.origins.fallback.markFailed(p.origins.fallback.members[0], net.ErrClosed, false)
+		took, err := p.get()
+		require.NoError(t, err)
+		require.Equal(t, 2*slow, took)
+		require.Equal(t, 3, p.state(0).checks)
+	})
+}
+
 // A retired backend must not go on with its checks.
 func TestStopHealthChecks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -211,6 +267,27 @@ func TestStopHealthChecks(t *testing.T) {
 		require.Equal(t, 1, p.state(0).checks)
 	})
 	(&Backend{}).StopHealthChecks() // without a pool
+}
+
+// The transport of an application can panic. The checks run outside of requests,
+// where nothing else recovers from that.
+func TestPanickingHealthCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newFakePool(t, &fakeMember{}, &fakeMember{})
+		transport := p.origins.transport
+		p.origins.transport = forwardTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/ready" && r.URL.Hostname() == "0" {
+				panic("broken transport")
+			}
+			return transport.RoundTrip(r)
+		})
+		for range 4 {
+			_, err := p.get()
+			require.NoError(t, err)
+		}
+		require.Zero(t, p.state(0).requests)
+		require.Equal(t, 4, p.state(1).requests)
+	})
 }
 
 // A client that leaves while it waits for a check neither ends the check nor

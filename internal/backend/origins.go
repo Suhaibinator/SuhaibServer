@@ -373,8 +373,12 @@ func (o *origin) log(err error) {
 }
 
 // pick returns the first available member, counting from start. A request only
-// waits for a health check if no member is known to be healthy.
+// waits for a health check if no member is known to be healthy. The wait needs a
+// limit, because in a larger pool that is down, some check may always be running.
+// It allows for two checks, as the first does not count if a request fails on the
+// member in the meantime.
 func (pool *originPool) pick(ctx context.Context, start int) (*origin, error) {
+	var limit <-chan time.Time
 	for {
 		pool.mu.Lock()
 		o, wait := pool.pickLocked(start)
@@ -386,9 +390,14 @@ func (pool *originPool) pick(ctx context.Context, start int) (*origin, error) {
 		if !wait {
 			return nil, errNoHealthyOrigins
 		}
+		if limit == nil {
+			limit = time.After(2 * healthTimeout)
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-limit:
+			return nil, errNoHealthyOrigins
 		case <-checked:
 		}
 	}
@@ -459,9 +468,17 @@ func (pool *originPool) checkLocked(o *origin) {
 }
 
 // probe returns why the member cannot be used, if so.
-func (o *origin) probe(parent context.Context, transport http.RoundTripper) error {
+func (o *origin) probe(parent context.Context, transport http.RoundTripper) (err error) {
 	ctx, cancel := context.WithTimeout(parent, healthTimeout)
 	defer cancel()
+	// An embedding application's transport can panic. During a request, net/http
+	// recovers from this. Here it would end the process.
+	defer func() {
+		if e := recover(); e != nil {
+			zap.L().Error("Health check panicked", zap.String("origin", o.target.Host), zap.Any("panic", e), zap.Stack("stack"))
+			err = fmt.Errorf("health check panicked: %v", e)
+		}
+	}()
 	if o.healthPath == "" {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", o.target.Host)
 		if err != nil {
