@@ -195,6 +195,12 @@ func (c *directH2Conn) streamContext(st *h2Stream) (context.Context, context.Can
 
 func (c *directH2Conn) serveSlow(st *h2Stream) {
 	st.noPool = true
+	if st.truncated {
+		// There may be no request to build: :path can be what is missing.
+		isHEAD := string(st.pseudoBytes(h2PseudoMethod)) == http.MethodHead
+		c.runHandler(st, &h2ResponseWriter{c: c, st: st, isHEAD: isHEAD}, nil, handleH2HeaderListTooLong)
+		return
+	}
 	ctx, cancel := c.streamContext(st)
 	defer cancel()
 	req := c.buildRequest(st, ctx)
@@ -203,9 +209,7 @@ func (c *directH2Conn) serveSlow(st *h2Stream) {
 		return
 	}
 	handler := c.handler.ServeHTTP
-	if st.truncated {
-		handler = handleH2HeaderListTooLong
-	} else if err := checkValidH2RequestHeaders(req.Header); err != nil {
+	if err := checkValidH2RequestHeaders(req.Header); err != nil {
 		handler = func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}

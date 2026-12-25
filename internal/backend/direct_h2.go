@@ -193,7 +193,7 @@ type directH2Conn struct {
 	connRecvUnsent    int64
 	goAwaySent        bool
 	lingering         bool // output finished; reading until the client closes
-	lingerLong        bool // for up to h2MaxLinger
+	lingerUnsent      bool // until the client has acknowledged all output
 	closed            bool
 	sentTableUpdate   bool
 	wbuf              []byte
@@ -316,7 +316,7 @@ func (c *directH2Conn) serve() bool {
 			if !c.isLingering() {
 				return false
 			}
-			c.drainInput()
+			c.drainInput(true)
 			return true
 		}
 		if first {
@@ -333,7 +333,7 @@ func (c *directH2Conn) serve() bool {
 		}
 		if stop, graceful := c.shouldStop(); stop {
 			if graceful {
-				c.drainInput()
+				c.drainInput(true)
 			}
 			return graceful
 		}
@@ -370,12 +370,13 @@ func (c *directH2Conn) isLingering() bool {
 }
 
 // drainInput discards input until the client closes the connection or the
-// read deadline set by finishOutput passes. With lingerLong, it goes on while
-// the client still seems to be receiving: the kernel has output that the client
-// has not acknowledged, or the client sends something, such as WINDOW_UPDATE.
-func (c *directH2Conn) drainInput() {
+// read deadline set by finishOutput passes. After a graceful end, it goes on
+// while the client still seems to be receiving: the client sends something, such
+// as WINDOW_UPDATE, or the kernel has output that it has not acknowledged. Not
+// every system can tell the latter.
+func (c *directH2Conn) drainInput(graceful bool) {
 	c.mu.Lock()
-	long := c.lingerLong
+	unsent := c.lingerUnsent
 	c.mu.Unlock()
 	start, active := time.Now(), false
 	for {
@@ -384,8 +385,8 @@ func (c *directH2Conn) drainInput() {
 		if err == nil {
 			continue
 		}
-		if !long || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) >= h2MaxLinger ||
-			!active && unsentBytes(c.tlsConn.NetConn()) == 0 {
+		if !graceful || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) >= h2MaxLinger ||
+			!active && (!unsent || unsentBytes(c.tlsConn.NetConn()) == 0) {
 			return
 		}
 		active = false
@@ -560,9 +561,8 @@ func (c *directH2Conn) processSettings(flags byte, sid uint32, p []byte) error {
 		return h2ConnError{h2ErrFrameSize, "bad SETTINGS length"}
 	}
 	if len(p)/6 > h2MaxSettings {
-		// Not in the RFC, but like net/http limit how much per-stream work
-		// one frame can ask for. Repeated parameters are valid and apply in
-		// order.
+		// Not in the RFC, but the same limit as in net/http. Repeated parameters
+		// are valid and apply in order.
 		return h2ConnError{h2ErrProtocol, "oversized SETTINGS"}
 	}
 	c.mu.Lock()
@@ -1022,7 +1022,6 @@ func (c *directH2Conn) goAway(code h2ErrCode) {
 		return
 	}
 	c.goAwaySent = true
-	c.lingerLong = false
 	// The client may have stopped reading. Do not wait for it for long.
 	_ = c.tlsConn.SetWriteDeadline(time.Now().Add(h2LingerTimeout))
 	for _, st := range c.streams {
@@ -1031,7 +1030,7 @@ func (c *directH2Conn) goAway(code h2ErrCode) {
 	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, code)
 	c.mu.Unlock()
 	c.finishOutput()
-	c.drainInput()
+	c.drainInput(false)
 }
 
 // startGracefulShutdown sends GOAWAY(NO_ERROR) and lets in-flight streams
@@ -1045,8 +1044,9 @@ func (c *directH2Conn) startGracefulShutdown() {
 	c.goAwaySent = true
 	idle := c.handlers == 0 && len(c.pending) == 0
 	// An idle client that has received everything need not hold up a shutdown,
-	// even if it does not react. Ask before GOAWAY adds to the output.
-	c.lingerLong = !idle || c.flushing || len(c.wbuf) > 0 || unsentBytes(c.tlsConn.NetConn()) > 0
+	// even if it is gone and never acknowledges GOAWAY. So ask before that adds
+	// to the output.
+	c.lingerUnsent = !idle || c.flushing || len(c.wbuf) > 0 || unsentBytes(c.tlsConn.NetConn()) > 0
 	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, h2ErrNo)
 	c.unlockFlush()
 	if idle {
