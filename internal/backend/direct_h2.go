@@ -1788,6 +1788,7 @@ func (c *directH2Conn) sendBodyLocked(st *h2Stream, b []byte, endStream bool) er
 			b = b[n:]
 			continue
 		}
+		st.next = rest // so that the credit counts for the right kind of output
 		c.useCreditLocked(st, n)
 		st.sent += int64(n)
 		fin := endStream && n == rest

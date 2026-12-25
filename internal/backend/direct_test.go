@@ -288,6 +288,35 @@ func TestDirectClosedDuringDial(t *testing.T) {
 	})
 }
 
+// The connection to the origin arrives after the client has reset its stream. It
+// is kept for the next request, and the one that was reset must not use it.
+func TestDirectH2ResetDuringDial(t *testing.T) {
+	dialed, release := make(chan struct{}), make(chan struct{})
+	d := newDirectTest(t, backendOptions{transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dialLoopback(context.WithoutCancel(ctx), network, addr)
+		close(dialed)
+		<-release
+		return c, err
+	}}})
+	client := &directH2Client{rawH2Client: newRawH2Client(t, d.addr, d.roots)}
+	client.get("/reset")
+	<-dialed
+	origin := d.accept()
+	client.leave()
+	close(release)
+	sc := onlyH2Conn(t, d.b)
+	eventually(t, "the stream to end", func() bool {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		return sc.handlers == 0
+	})
+	client.get("/second")
+	origin.serve("/second", okReply)
+	body, err := client.finish()
+	require.NoError(t, err)
+	require.Equal(t, "ok", body)
+}
+
 // The proxy must not send another request after a response that it could not
 // read to its end, or that had more data behind it.
 func TestDirectDropsConnectionInUnknownState(t *testing.T) {
@@ -358,6 +387,28 @@ func TestDirectClosesFailedConnection(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The limit is for each header by itself, and not for the body.
+func TestDirectHeaderLimitIsPerHeader(t *testing.T) {
+	field := "X-A: " + strings.Repeat("a", 12000) + "\r\n\r\n"
+	body := strings.Repeat("x", 64<<10)
+	tr := &http.Transport{DialContext: dialLoopback, MaxResponseHeaderBytes: 20000}
+	eachDirectClient(t, backendOptions{transport: tr}, func(t *testing.T, d *directTest, dial func() directClient) {
+		client := dial()
+		client.get("/x")
+		d.accept().serve("/x", "HTTP/1.1 103 Early Hints\r\n"+field+"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"+field+
+			"10000\r\n"+body+"\r\n0\r\n\r\n")
+		if h1, ok := client.(*directH1Client); ok {
+			h1.body()
+			require.Equal(t, http.StatusEarlyHints, h1.resp.StatusCode)
+			h1.resp = nil
+		}
+		got, err := client.finish()
+		require.NoError(t, err)
+		require.Equal(t, len(body), len(got))
+		d.waitIdle()
+	})
 }
 
 // A finished request no longer owns the connection that it used.

@@ -19,8 +19,8 @@ services:
       # - acme:/var/lib/suhaibserver/acme
     # The server runs as UID and GID 65532, not as root, and has to be able to
     # read the private keys. Do not make them readable by everyone. On the host:
-    #   chgrp 65532 /etc/nginx/ssl/*.key
-    #   chmod 640 /etc/nginx/ssl/*.key
+    #   chgrp 65532 /etc/nginx/ssl/example.com.key
+    #   chmod 640 /etc/nginx/ssl/example.com.key
     # If a group can already read them, add its number here instead.
     # group_add: ["115"]
     # When the server stops, connections have 30 seconds to finish.
