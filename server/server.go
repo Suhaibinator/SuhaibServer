@@ -88,18 +88,19 @@ func runWithReload(ctx context.Context, cfg *Config, listen func(network, addres
 		return err
 	}
 	defer stopMetrics()
-	for _, b := range cfg.Backends {
-		if b.ACME != nil {
-			defer backends[b.Hostname].StopACME()
+	stopACME := func() {
+		for _, b := range backends {
+			b.StopACME()
 		}
 	}
+	defer stopACME()
 	routes := newStaticRoutes(cfg, backends)
 	routes.SetMetrics(metrics)
 	if reload != nil {
 		manager := newReloadableRoutes(routes)
 		stop := manager.watch(ctx, cfg, path, reload)
 		defer stop()
-		return serve(ctx, httpLn, httpsLn, manager, gracePeriod)
+		return serve(ctx, httpLn, httpsLn, manager, gracePeriod, stopACME)
 	}
-	return serve(ctx, httpLn, httpsLn, routes, gracePeriod)
+	return serve(ctx, httpLn, httpsLn, routes, gracePeriod, stopACME)
 }

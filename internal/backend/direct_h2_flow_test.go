@@ -1138,6 +1138,12 @@ func TestDirectH2OutputBufferIsKept(t *testing.T) {
 // While short pieces wait, others have room for only one frame. Once the last one
 // has its place, they must learn that they have all of their room again.
 func TestDirectH2RoomAfterShortPieces(t *testing.T) {
+	for name, size := range map[string]int{"parts": 6000, "frames": h2DataChunk} {
+		t.Run(name, func(t *testing.T) { testRoomAfterShortPieces(t, size) })
+	}
+}
+
+func testRoomAfterShortPieces(t *testing.T, size int) {
 	sc := newTestWriter(t)
 	sc.mu.Lock()
 	sc.flushing = true // The test writes.
@@ -1170,10 +1176,14 @@ func TestDirectH2RoomAfterShortPieces(t *testing.T) {
 		})
 	}
 	const large = 6
-	for i := range uint32(large) {
-		write(1001+2*i, h2DataChunk, false)
+	kind := h2Full
+	if size < h2DataChunk {
+		kind = h2Part
 	}
-	waiting(h2Full, large)
+	for i := range uint32(large) {
+		write(1001+2*i, size, false)
+	}
+	waiting(kind, large)
 	for i := range uint32(20) {
 		sc.mu.Lock()
 		sc.pendingOutput[h2Short] = h2MaxPendingWrite
@@ -1186,7 +1196,7 @@ func TestDirectH2RoomAfterShortPieces(t *testing.T) {
 		eventually(t, "large pieces to use all of their room", func() bool {
 			sc.mu.Lock()
 			defer sc.mu.Unlock()
-			return sc.pendingOutput[h2Full] >= h2MaxPendingWrite
+			return sc.pendingOutput[kind] >= h2MaxPendingWrite
 		})
 	}
 }

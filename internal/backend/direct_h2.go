@@ -1089,7 +1089,7 @@ func (c *directH2Conn) finishOutput() {
 }
 
 // reclaimIdleBuffers drops oversized write buffers on a connection that
-// has been idle, so idle connections do not pin up to 2x256 KiB each.
+// has been idle, so idle connections do not pin up to 2x320 KiB each.
 func (c *directH2Conn) reclaimIdleBuffers() {
 	c.mu.Lock()
 	if !c.flushing && len(c.wbuf) == 0 {

@@ -185,7 +185,7 @@ func TestCompletionHooksGetSentHeader(t *testing.T) {
 		"/trailer":     {page + "Trailer: X-T\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: 1\r\n\r\n", http.Header{"Alt-Svc": {alt}, "X-A": {"1"}, "Trailer": {"X-T"}}},
 		"/alternative": {page + "Alt-Svc: a\r\nContent-Length: 0\r\n\r\n", http.Header{"X-A": {"1"}, "Alt-Svc": {alt, "a"}, "Content-Length": {"0"}}},
 		"/bad":         {"nonsense\r\n\r\n", http.Header{"Alt-Svc": {alt}, "Content-Type": {"text/plain; charset=utf-8"}, "X-Content-Type-Options": {"nosniff"}}},
-		"/upgrade":     {"HTTP/1.1 101 Switching Protocols\r\nX-A: 1\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n", http.Header{"Alt-Svc": {alt}, "X-A": {"1"}, "Connection": {"Upgrade"}, "Upgrade": {"x"}}},
+		"/upgrade":     {"HTTP/1.1 101 Switching Protocols\r\nX-A: 1\r\nContent-Length: 5\r\nTrailer: X-T\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n", http.Header{"Alt-Svc": {alt}, "X-A": {"1"}, "Connection": {"Upgrade"}, "Upgrade": {"x"}}},
 	}
 	_, host, port := startRawOrigin(t, func(req string) string { return tests[strings.Fields(req)[1]].reply })
 	b := localHTTPBackend(t, config.BackendConfig{Hostname: "one.test", OriginServer: host, OriginPort: port})

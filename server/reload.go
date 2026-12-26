@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"reflect"
-	"strings"
 	"sync"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/backend"
@@ -143,12 +142,15 @@ func (r *reloadableRoutes) reload(initial *Config, path string) error {
 	}
 	next.SetMetrics(old.Metrics())
 	reuseACME(cfg, old, next)
+	// The same name can be written in several ways.
 	before := make(map[string]*backend.Backend, len(old.backends))
 	for host, b := range old.backends {
-		before[strings.ToLower(host)] = b
+		name, _ := config.NormalizeBackendHostname(host)
+		before[name] = b
 	}
 	for host, b := range next.backends {
-		if same := before[strings.ToLower(host)]; same != nil {
+		name, _ := config.NormalizeBackendHostname(host)
+		if same := before[name]; same != nil {
 			b.ReuseTicketKeys(same)
 		}
 	}
