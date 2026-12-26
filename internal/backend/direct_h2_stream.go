@@ -53,8 +53,14 @@ type h2Stream struct {
 	numTrailer int
 	noPool     bool // referenced by an http.Request; leave it to the GC
 
+	cond sync.Cond // with c.mu: something the stream waits for may have changed
+
 	// Guarded by c.mu.
 	sendDelta    int64 // send window less the connection's peerInitWindow
+	sent         int64 // bytes of the response queued or written so far
+	next         int   // size of the piece that it writes, or wrote last
+	turn         int   // connection credit used in its turn, which is worth a frame
+	turnKind     int   // the kind of output that the turn is for
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
@@ -62,7 +68,6 @@ type h2Stream struct {
 	reset        bool
 	body         *h2Body
 	sentFinal    bool // final response headers queued
-	sentAny      bool // response headers queued, final or informational
 	headerBytes  int  // decoded request header and trailer fields
 	declBodyLen  int64
 	bodyBytes    int64
@@ -607,7 +612,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	if rem == 0 {
 		st.releaseOrigin(oc, dt)
 		c.mu.Lock()
-		if c.appendHeadersLocked(st, blk, true) == nil {
+		if c.sendHeadersLocked(st, blk, true) == nil {
 			_ = c.flushSmallLocked()
 		}
 		c.mu.Unlock()
@@ -615,16 +620,14 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	}
 
 	// Small body already buffered: one HEADERS and one DATA frame in a
-	// single write when flow control allows.
+	// single write when flow control and pending output allow.
 	if rem <= int64(oc.br.Buffered()) && rem <= h2DataChunk {
 		body, _ := oc.br.Peek(int(rem))
 		c.mu.Lock()
-		if !st.reset && st.sendWindow() >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
+		if !st.reset && c.hasRoomLocked(st) && c.hasCreditLocked(st, int(rem)) && min(st.sendWindow(), c.connSendWindow, int64(c.peerMaxFrame)) >= rem {
 			if c.appendHeadersLocked(st, blk, false) == nil {
-				c.useCreditLocked(st, rem)
-				c.wbuf = appendH2FrameHeader(c.wbuf, int(rem), h2FrameData, h2FlagEndStream, st.id)
-				c.wbuf = append(c.wbuf, body...)
-				c.localEndLocked(st)
+				c.takeCreditLocked(st, int(rem))
+				c.appendDataLocked(st, body, true)
 				_, _ = oc.br.Discard(int(rem))
 				st.releaseOrigin(oc, dt)
 				_ = c.flushSmallLocked()
@@ -636,10 +639,19 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 			return
 		}
 		c.mu.Unlock()
+		// The client has to take other data first. Do not keep the origin
+		// connection for as long as that takes.
+		st.out = append(st.out[:0], body...)
+		_, _ = oc.br.Discard(int(rem))
+		st.releaseOrigin(oc, dt)
+		c.mu.Lock()
+		_ = c.sendResponseLocked(st, blk, st.out, true)
+		c.mu.Unlock()
+		return
 	}
 
 	c.mu.Lock()
-	err := c.appendHeadersLocked(st, blk, false)
+	err := c.sendHeadersLocked(st, blk, false)
 	c.mu.Unlock()
 	if err != nil {
 		st.discardOrigin(oc)
@@ -769,18 +781,12 @@ func (c *directH2Conn) writeOriginError(st *h2Stream, err error, isHEAD bool) {
 	d := cachedDateHeader()
 	blk = appendHpackField(blk, h2NameDate, d[6:len(d)-2])
 	st.block = blk
-
+	body := st.out[:0]
+	if !isHEAD {
+		body = append(append(body, msg...), '\n')
+		st.out = body
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.appendHeadersLocked(st, blk, isHEAD) != nil {
-		return
-	}
-	if isHEAD {
-		_ = c.flushLocked()
-		return
-	}
-	body := append(st.out[:0], msg...)
-	body = append(body, '\n')
-	st.out = body
-	_ = c.writeDataLocked(st, body, true)
+	_ = c.sendResponseLocked(st, blk, body, true)
 }

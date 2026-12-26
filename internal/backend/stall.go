@@ -472,6 +472,9 @@ func (c *directH2Conn) resetStalledLocked(now time.Time) int {
 		if st.blockedSince.IsZero() {
 			continue
 		}
+		if st.sendWindow() > 0 && c.connSendWindow > 0 {
+			st.blockedSince = now // It has credit, but waits for its turn.
+		}
 		if now.Before(c.stallDueLocked(st)) {
 			c.scheduleStallLocked(st)
 			continue
