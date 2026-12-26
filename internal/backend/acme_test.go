@@ -88,8 +88,9 @@ func TestACMECacheMustWork(t *testing.T) {
 		{"account", func(dir string) error { return os.MkdirAll(dir+"/cache/"+host+"/acme_account+key", 0700) }, "is a directory"},
 		{"old account", func(dir string) error { return os.MkdirAll(dir+"/cache/"+host+"/acme_account.key", 0700) }, "is a directory"},
 		{"unused old account", func(dir string) error {
-			return errors.Join(os.MkdirAll(dir+"/cache/"+host+"/acme_account.key", 0700),
-				os.WriteFile(dir+"/cache/"+host+"/acme_account+key", nil, 0600))
+			_, key, err := generateSelfSignedCert()
+			return errors.Join(err, os.MkdirAll(dir+"/cache/"+host+"/acme_account.key", 0700),
+				os.WriteFile(dir+"/cache/"+host+"/acme_account+key", key, 0600))
 		}, ""},
 		{"certificate", func(dir string) error { return os.MkdirAll(dir+"/cache/"+host+"/"+host, 0700) }, "is a directory"},
 	} {

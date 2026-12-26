@@ -197,6 +197,7 @@ func TestReloadTLSSessions(t *testing.T) {
 		{"case of the hostname", func(_ *testing.T, cfg *Config, _ string) {
 			cfg.Backends[0].Hostname, cfg.Backends[1].Hostname = "MTLS.test", "Direct.Test"
 		}, true, true},
+		{"dot after the hostname", func(_ *testing.T, cfg *Config, _ string) { cfg.Backends[0].Hostname += "." }, true, true},
 		{"other setting", func(_ *testing.T, cfg *Config, _ string) { cfg.Backends[0].OriginServer = "localhost" }, true, true},
 		{"policy", func(_ *testing.T, cfg *Config, _ string) {
 			cfg.Backends[0].MTLSPolicy = &MTLSPolicy{Paths: []string{"/admin", "/private"}}
