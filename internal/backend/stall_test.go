@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -122,12 +121,7 @@ type bubbleProxy struct {
 // startBubbleProxy runs the proxy and its origin within a synctest bubble.
 func startBubbleProxy(t *testing.T, directIdle int, origin http.HandlerFunc) *bubbleProxy {
 	t.Helper()
-	certPEM, keyPEM, err := generateSelfSignedCert()
-	require.NoError(t, err)
-	dir := t.TempDir()
-	certFile, keyFile := filepath.Join(dir, "edge.crt"), filepath.Join(dir, "edge.key")
-	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
+	certFile, keyFile, roots := writeTestCert(t)
 	b, err := NewBackendFromConfig(config.BackendConfig{
 		Hostname: "one.test", TerminateTLS: true, TLSCertFile: certFile, TLSKeyFile: keyFile,
 		OriginServer: "127.0.0.1", OriginPort: "80", DirectHTTPMaxIdle: directIdle,
@@ -149,7 +143,7 @@ func startBubbleProxy(t *testing.T, directIdle int, origin http.HandlerFunc) *bu
 		}
 	}}
 	b.SetOriginTransport(tr)
-	require.Equal(t, directIdle > 0, b.canServeDirectH1())
+	require.Equal(t, directIdle > 0, b.servesDirectly())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
@@ -159,8 +153,7 @@ func startBubbleProxy(t *testing.T, directIdle int, origin http.HandlerFunc) *bu
 		tr.CloseIdleConnections()
 		_ = srv.Close()
 	})
-	p := &bubbleProxy{b: b, ctx: ctx, roots: x509.NewCertPool()}
-	p.roots.AppendCertsFromPEM(certPEM)
+	p := &bubbleProxy{b: b, ctx: ctx, roots: roots}
 	p.Proxy = NewProxy(proxy_router.SniSniffer{MaxReadSize: 16 << 10, Timeout: 5 * time.Second}, map[string]*Backend{"one.test": b}, nil)
 	return p
 }

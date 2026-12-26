@@ -46,10 +46,6 @@ func NewProxy(sniffer proxy_router.SniSniffer, backends map[string]*Backend, def
 	return p
 }
 
-func (p *Proxy) HandleConnection(conn net.Conn) {
-	p.HandleConnectionContext(context.Background(), conn)
-}
-
 // HandleConnectionContext routes a connection. Cancel ctx to interrupt a stalled
 // handshake or force a connection to close after the shutdown grace period.
 func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {

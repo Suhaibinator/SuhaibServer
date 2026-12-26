@@ -356,7 +356,7 @@ func TestShutdownWaitsForHooksOfUpgradedConnections(t *testing.T) {
 	require.Eventually(t, func() bool {
 		client, server := net.Pipe()
 		client.Close()
-		return errors.Is(routes.backends["audit.test"].Handle(server, "audit.test"), http.ErrServerClosed)
+		return errors.Is(routes.backends["audit.test"].HandleContext(t.Context(), server, "audit.test"), http.ErrServerClosed)
 	}, 5*time.Second, time.Millisecond)
 	conn.Close()
 	require.NoError(t, <-stopped)

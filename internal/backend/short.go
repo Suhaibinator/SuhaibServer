@@ -1,13 +1,13 @@
 package backend
 
 import (
+	"context"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
-	"reflect"
 	"strings"
 	"sync"
 )
@@ -17,9 +17,7 @@ import (
 func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip string) bool {
 	p := b.ReverseProxy
 	dt := b.direct
-	if dt == nil || p.Transport != dt.base || p.Director == nil || p.Rewrite != nil || p.ModifyResponse != nil ||
-		p.ErrorHandler == nil || p.ErrorLog != b.defaultErrorLog || p.BufferPool != &responseBuffers || p.FlushInterval != 0 ||
-		(r.Method != http.MethodGet && r.Method != http.MethodHead) || r.ContentLength != 0 ||
+	if dt == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.ContentLength != 0 ||
 		r.Trailer != nil || r.TransferEncoding != nil || r.Form != nil || r.PostForm != nil || r.MultipartForm != nil ||
 		r.Header == nil || ip == "" || r.Context().Done() == nil || httptrace.ContextClientTrace(r.Context()) != nil {
 		return false
@@ -60,15 +58,13 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 	// Transport can retain references after RoundTrip, e.g. on cancellation.
 	s := directRequests.Get().(*directRequest)
 	defer s.release()
-	s.w = w
+	s.w, s.r, s.ip, s.director = w, r, ip, p.Director
 
-	defaultDirector := b.defaultDirectorPtr != 0 && reflect.ValueOf(p.Director).Pointer() == b.defaultDirectorPtr
-	handled, resp, err, wroteHeaders := dt.forwardBodyless(s, r, ip, defaultDirector, p.Director)
+	handled, resp, err, wroteHeaders := dt.forwardBodyless(s)
 	if handled {
 		if err != nil {
 			if !wroteHeaders {
-				out := s.prepareOutRequest(r, ip, p.Director)
-				p.ErrorHandler(w, out, err)
+				p.ErrorHandler(w, s.outRequest(), err)
 				return true
 			}
 			b.abortCopy(s, r, err)
@@ -95,8 +91,13 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 	return true
 }
 
-func (s *directRequest) prepareOutRequest(r *http.Request, ip string, director func(*http.Request)) *http.Request {
-	out := &s.request
+// outRequest returns the request as ReverseProxy would send it, for what
+// writeBodylessOriginRequest declines.
+func (s *directRequest) outRequest() *http.Request {
+	r, out := s.r, &s.request
+	if out.URL != nil {
+		return out // from an earlier call
+	}
 	*out = *r
 	out.Header = s.header
 	clear(out.Header)
@@ -107,14 +108,14 @@ func (s *directRequest) prepareOutRequest(r *http.Request, ip string, director f
 		}
 	}
 	s.target = *r.URL
-	s.values = [4]string{ip, "https", r.Host, ""}
+	s.values = [4]string{s.ip, "https", r.Host, ""}
 	out.Body, out.Close = nil, false
 	out.URL = &s.target
 	out.Header["X-Original-Remote-Ip"] = s.values[:1:1]
 	out.Header["X-Real-Ip"] = s.values[:1:1]
 	out.Header["X-Forwarded-Proto"] = s.values[1:2:2]
 	out.Header["X-Forwarded-Host"] = s.values[2:3:3]
-	director(out)
+	s.director(out)
 	delete(out.Header, "Connection")
 	delete(out.Header, "Keep-Alive")
 	out.Header["X-Forwarded-For"] = s.values[:1:1]
@@ -123,6 +124,37 @@ func (s *directRequest) prepareOutRequest(r *http.Request, ip string, director f
 	}
 	return out
 }
+
+func (s *directRequest) dialOrigin(p *directTransport) (*directConn, error) {
+	return p.dialDirect(s.r.Context(), p.originAddr)
+}
+
+func (s *directRequest) attachOrigin(c *directConn, dt *directTransport) bool {
+	if s.clientGone() {
+		dt.put(c) // Nothing has been sent on it.
+		return false
+	}
+	s.stop = context.AfterFunc(s.r.Context(), c.interrupt)
+	return true
+}
+
+func (s *directRequest) writeOrigin(c *directConn) error {
+	wrote, err := writeBodylessOriginRequest(c.bw, s.r, s.ip, s.kvs[:0], &s.fwdVals)
+	if !wrote && err == nil {
+		err = writeOriginRequest(c.bw, s.outRequest(), s.kvs[:0])
+	}
+	if err != nil {
+		return err
+	}
+	return c.bw.Flush()
+}
+
+func (s *directRequest) discardOrigin(c *directConn) {
+	s.stop()
+	_ = c.Close()
+}
+
+func (s *directRequest) clientGone() bool { return s.r.Context().Err() != nil }
 
 func (b *Backend) abortCopy(s *directRequest, r *http.Request, err error) {
 	// Match ReverseProxy: log origin read errors and abort partial
@@ -192,7 +224,12 @@ type receivedResponse struct{ resp *http.Response }
 
 func (r receivedResponse) RoundTrip(*http.Request) (*http.Response, error) { return r.resp, nil }
 
+// directRequest is the originExchange of a request that comes as an http.Request.
 type directRequest struct {
+	r           *http.Request // as received
+	ip          string
+	director    func(*http.Request)
+	stop        func() bool // detaches the origin connection from r's context
 	request     http.Request
 	header      http.Header
 	target      url.URL
@@ -229,7 +266,7 @@ func (s *directRequest) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// The borrowed header slices are read-only until send returns. Always drop
+// The borrowed header slices are read-only while s is in use. Always drop
 // request and connection references, and avoid retaining oversized maps.
 var directRequests = sync.Pool{New: func() any {
 	return &directRequest{

@@ -55,25 +55,58 @@ func (p *directTransport) dialDirect(ctx context.Context, addr string) (*directC
 	return c, nil
 }
 
-// send owns the request synchronously. It never passes request data to an
-// asynchronous transport, even when retrying after an idle connection closes.
-func (p *directTransport) send(r *http.Request, notify func(int, textproto.MIMEHeader) error) (*http.Response, error) {
-	if err := r.Context().Err(); err != nil {
-		return nil, err
+// headerLimit is how much of a response header may be read from the origin.
+func (p *directTransport) headerLimit() int64 {
+	if n := p.base.MaxResponseHeaderBytes; n > 0 {
+		return n
 	}
-	// Retry once on a fresh connection if an idle peer disappeared. Never
-	// replay after reading even one response byte, including a 1xx response.
-	if c := p.takeLive(); c != nil {
-		if resp, retry, err := p.exchange(c, r, notify); !retry {
-			return resp, err
+	return 10 << 20 // http.Transport's default
+}
+
+// originExchange is one bodyless request on its way to the origin. Each kind of
+// client connection writes the request and notices a client that leaves in its
+// own way.
+type originExchange interface {
+	dialOrigin(*directTransport) (*directConn, error)
+	// attachOrigin has the connection closed when the client leaves. It returns
+	// false, and has disposed of the connection, if that has happened already.
+	attachOrigin(*directConn, *directTransport) bool
+	writeOrigin(*directConn) error
+	discardOrigin(*directConn)
+	clientGone() bool
+}
+
+// exchange sends x to the origin and waits for the response to begin. x then
+// owns the connection. If an idle connection turns out to be dead, exchange
+// repeats the request once on a new one, but never after any part of a response,
+// 1xx included.
+func (p *directTransport) exchange(x originExchange) (*directConn, error) {
+	c := p.takeLive()
+	for {
+		reused := c != nil
+		if !reused {
+			var err error
+			if c, err = x.dialOrigin(p); err != nil {
+				return nil, err
+			}
 		}
+		if !x.attachOrigin(c, p) {
+			return nil, context.Canceled
+		}
+		c.in.N = p.headerLimit()
+		err := x.writeOrigin(c)
+		if err == nil {
+			err = c.awaitResponse()
+		}
+		if err == nil {
+			return c, nil
+		}
+		x.discardOrigin(c)
+		if !reused || !canRetry(err) || x.clientGone() {
+			return nil, err
+		}
+		c = nil
 	}
-	c, err := p.dialDirect(r.Context(), r.URL.Host)
-	if err != nil {
-		return nil, err
-	}
-	resp, _, err := p.exchange(c, r, notify)
-	return resp, err
 }
 
 // awaitResponse waits for the first byte of the response to a request that was
@@ -122,59 +155,24 @@ func bufferSize(size int) int {
 	return 4096
 }
 
-func (p *directTransport) exchange(c *directConn, r *http.Request, notify func(int, textproto.MIMEHeader) error) (*http.Response, bool, error) {
-	// Reuse the socket's close callback. Each request still owns its own
-	// cancellation registration, which must stop before the next checkout.
-	stop := context.AfterFunc(r.Context(), c.interrupt)
-	res, retry, err := c.request(r, p.base.MaxResponseHeaderBytes, notify)
-	if err != nil {
-		stop()
-		_ = c.Close()
-		if ctxErr := r.Context().Err(); ctxErr != nil {
-			return nil, false, ctxErr
-		}
-		return nil, retry, err
-	}
-	res.Body = &directBody{ReadCloser: res.Body, ctx: r.Context(), c: c, stop: stop, keep: !res.Close}
-	return res, false, nil
-}
-
-func (c *directConn) request(r *http.Request, limit int64, notify func(int, textproto.MIMEHeader) error) (*http.Response, bool, error) {
-	if limit <= 0 {
-		limit = 10 << 20 // Match http.Transport's default.
-	}
-	c.in.N = limit
-	if err := writeOriginRequest(c.bw, r); err != nil {
-		return nil, true, err
-	}
-	if err := c.bw.Flush(); err != nil {
-		return nil, true, err
-	}
-	if _, err := c.br.Peek(1); err != nil {
-		return nil, true, err
-	}
-	return c.readStandardResponse(r, limit, notify)
-}
-
-func (c *directConn) readStandardResponse(r *http.Request, limit int64, notify func(int, textproto.MIMEHeader) error) (*http.Response, bool, error) {
+// readStandardResponse reads the final response to r and passes on those before it.
+func (c *directConn) readStandardResponse(r *http.Request, limit int64, notify func(int, textproto.MIMEHeader) error) (*http.Response, error) {
 	for {
 		resp, err := c.readResponse(r)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if resp.StatusCode >= 200 {
 			c.headerDone()
-			return resp, false, nil
+			return resp, nil
 		}
 		if resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode < 100 {
-			return nil, false, errors.New("unexpected HTTP response")
+			return nil, errors.New("unexpected HTTP response")
 		}
-		if notify != nil {
-			if err := notify(resp.StatusCode, textproto.MIMEHeader(resp.Header)); err != nil {
-				return nil, false, err
-			}
-			c.in.N = limit // Start a fresh header budget after each forwarded 1xx.
+		if err := notify(resp.StatusCode, textproto.MIMEHeader(resp.Header)); err != nil {
+			return nil, err
 		}
+		c.in.N = limit // Start a fresh header budget after each forwarded 1xx.
 	}
 }
 
@@ -184,132 +182,63 @@ func (c *directConn) readStandardResponse(r *http.Request, limit int64, notify f
 // replies with an unusual response (1xx, chunked, hop-by-hop, Connection: close,
 // SSE, trailers, or split headers), it falls back to http.ReadResponse without
 // replaying the request and returns (false, resp, nil, false).
-func (p *directTransport) forwardBodyless(
-	s *directRequest,
-	r *http.Request,
-	ip string,
-	defaultDirector bool,
-	director func(*http.Request),
-) (handled bool, fallbackResp *http.Response, err error, wroteHeaders bool) {
-	ctx := r.Context()
+func (p *directTransport) forwardBodyless(s *directRequest) (handled bool, fallbackResp *http.Response, err error, wroteHeaders bool) {
+	ctx := s.r.Context()
 	if err := ctx.Err(); err != nil {
 		return true, nil, err, false
 	}
-
-	limit := p.base.MaxResponseHeaderBytes
-	if limit <= 0 {
-		limit = 10 << 20
+	c, err := p.exchange(s)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return true, nil, ctxErr, false
+		}
+		return true, nil, err, false
 	}
 
-	var out *http.Request
-	getOut := func() *http.Request {
-		if out == nil {
-			out = s.prepareOutRequest(r, ip, director)
-		}
-		return out
-	}
-
-	originAddr := p.originAddr
-	if !defaultDirector || originAddr == "" {
-		originAddr = getOut().URL.Host
-	}
-
-	for attempt := range 2 {
-		var c *directConn
-		var reused bool
-		if attempt == 0 {
-			c = p.takeLive()
-			reused = c != nil
-		}
-		if c == nil {
-			var dialErr error
-			c, dialErr = p.dialDirect(ctx, originAddr)
-			if dialErr != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return true, nil, ctxErr, false
-				}
-				return true, nil, dialErr, false
-			}
-		}
-
-		stop := context.AfterFunc(ctx, c.interrupt)
-		c.in.N = limit
-
-		var writeErr error
-		wroteFast := false
-		if defaultDirector {
-			wroteFast, writeErr = writeBodylessOriginRequest(c.bw, r, ip, s.kvs[:0], &s.fwdVals)
-		}
-		if !wroteFast && writeErr == nil {
-			writeErr = writeOriginRequestWithScratch(c.bw, getOut(), s.kvs[:0])
-		}
-		if writeErr == nil {
-			writeErr = c.bw.Flush()
-		}
-		if writeErr == nil {
-			writeErr = c.awaitResponse()
-		}
-		if writeErr != nil {
-			stop()
-			_ = c.Close()
+	// Try the zero-alloc in-place response parser on the buffered bytes.
+	limit := p.headerLimit()
+	buffered, _ := c.br.Peek(c.br.Buffered())
+	parsed, fields, ok := parseOriginResponseHeader(buffered, s.r.Method == http.MethodHead, s.respFields[:0])
+	if !ok || int64(parsed.headerEnd+4) > limit {
+		res, readErr := c.readStandardResponse(s.outRequest(), limit, s.informational)
+		if readErr != nil {
+			s.discardOrigin(c)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return true, nil, ctxErr, false
 			}
-			if reused && attempt == 0 && canRetry(writeErr) {
-				continue
-			}
-			return true, nil, writeErr, false
+			return true, nil, readErr, false
 		}
-
-		// Try the zero-alloc in-place response parser on the buffered bytes.
-		buffered, _ := c.br.Peek(c.br.Buffered())
-		parsed, fields, ok := parseOriginResponseHeader(buffered, r.Method == http.MethodHead, s.respFields[:0])
-		if !ok || int64(parsed.headerEnd+4) > limit {
-			res, _, readErr := c.readStandardResponse(getOut(), limit, s.informational)
-			if readErr != nil {
-				stop()
-				_ = c.Close()
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return true, nil, ctxErr, false
-				}
-				return true, nil, readErr, false
-			}
-			res.Body = &directBody{ReadCloser: res.Body, ctx: ctx, c: c, stop: stop, keep: !res.Close}
-			return false, res, nil, false
-		}
-
-		// Populate client response headers directly without an intermediate http.Header map.
-		h := s.w.Header()
-		if len(fields) > 0 {
-			vals := make([]string, len(fields))
-			for i, f := range fields {
-				k := canonicalHeaderKey(f.name)
-				vals[i] = internHeaderValue(k, f.val)
-				if prior := h[k]; len(prior) == 0 {
-					h[k] = vals[i : i+1 : i+1]
-				} else {
-					h[k] = append(prior, vals[i])
-				}
-			}
-		}
-
-		_, _ = c.br.Discard(parsed.headerEnd + 4)
-		c.headerDone()
-		s.WriteHeader(parsed.statusCode)
-
-		eof, copyErr := streamFixedBody(s, c, parsed.bodyLen)
-		stopped := stop()
-		if copyErr != nil || eof || !stopped || c.br.Buffered() != 0 {
-			_ = c.Close()
-			if copyErr != nil {
-				return true, nil, copyErr, true
-			}
-			return true, nil, nil, true
-		}
-		p.put(c)
-		return true, nil, nil, true
+		res.Body = &directBody{ReadCloser: res.Body, ctx: ctx, c: c, stop: s.stop, keep: !res.Close}
+		return false, res, nil, false
 	}
-	return true, nil, io.ErrUnexpectedEOF, false
+
+	// Populate client response headers directly without an intermediate http.Header map.
+	h := s.w.Header()
+	if len(fields) > 0 {
+		vals := make([]string, len(fields))
+		for i, f := range fields {
+			k := canonicalHeaderKey(f.name)
+			vals[i] = internHeaderValue(k, f.val)
+			if prior := h[k]; len(prior) == 0 {
+				h[k] = vals[i : i+1 : i+1]
+			} else {
+				h[k] = append(prior, vals[i])
+			}
+		}
+	}
+
+	_, _ = c.br.Discard(parsed.headerEnd + 4)
+	c.headerDone()
+	s.WriteHeader(parsed.statusCode)
+
+	eof, copyErr := streamFixedBody(s, c, parsed.bodyLen)
+	stopped := s.stop()
+	if copyErr != nil || eof || !stopped || c.br.Buffered() != 0 {
+		_ = c.Close()
+		return true, nil, copyErr, true
+	}
+	p.put(c)
+	return true, nil, nil, true
 }
 
 // streamFixedBody copies exactly rem bytes from c (draining c.br first, then

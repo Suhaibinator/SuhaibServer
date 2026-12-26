@@ -107,7 +107,7 @@ func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *t
 		b.SetOriginTransport(tr)
 		t.Cleanup(tr.CloseIdleConnections)
 		t.Cleanup(b.CloseDirectConnections)
-		require.Equal(t, name == "direct", b.canServeDirectH1())
+		require.Equal(t, name == "direct", b.servesDirectly())
 		b.hookPlan.Request = requestHooks
 		if b.origins != nil {
 			t.Cleanup(b.StopHealthChecks)
@@ -476,8 +476,8 @@ func TestDialEndedByProxyIsNotAnOriginFailure(t *testing.T) {
 		cancel()
 		client, server := net.Pipe()
 		client.Close()
-		h := &directH1Conn{b: b, tlsConn: tls.Server(server, b.InboundTLSConfig)}
-		require.False(t, h.exchangeAndWrite(ctx, b.direct, http.MethodGet, false, nil))
+		h := &directH1Conn{b: b, tlsConn: tls.Server(server, b.InboundTLSConfig), dialCtx: ctx}
+		require.False(t, h.exchangeAndWrite(b.direct, http.MethodGet, false, nil))
 		<-dialing
 		require.Empty(t, logs.All())
 	})
@@ -669,7 +669,7 @@ func TestFailedHandshakeIsLogged(t *testing.T) {
 	defer log.SetOutput(os.Stderr)
 	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
 		t.Run(name, func(t *testing.T) {
-			_, addr, _ := startTLSBackendMode(t, nil, directIdle, false)
+			_, addr, _ := startBackendFor(t, nil, backendOptions{standard: directIdle == 0})
 			logs := captureLogs(t, zap.InfoLevel)
 			conn, err := dialLoopback(t.Context(), "tcp", addr)
 			require.NoError(t, err)
@@ -705,7 +705,7 @@ func TestHTTPErrorLog(t *testing.T) {
 func TestPanicIsLogged(t *testing.T) {
 	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
 		t.Run(name, func(t *testing.T) {
-			b, addr, roots := startTLSBackendMode(t, nil, directIdle, false)
+			b, addr, roots := startBackendFor(t, nil, backendOptions{standard: directIdle == 0})
 			if directIdle == 0 {
 				b.SetOriginTransport(forwardTransport(func(*http.Request) (*http.Response, error) { panic("broken transport") }))
 			} else {

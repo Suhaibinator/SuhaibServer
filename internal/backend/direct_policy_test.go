@@ -54,7 +54,7 @@ func TestDirectPathNeverSkipsPolicy(t *testing.T) {
 			t.Run(tc.name+"/"+proto, func(t *testing.T) {
 				reached.Store(0)
 				hookStatus.Store(0)
-				b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{policy: tc.policy})
+				b, addr, roots := startBackend(t, host, port, backendOptions{policy: tc.policy})
 				require.NotNil(t, b.direct)
 
 				var status int

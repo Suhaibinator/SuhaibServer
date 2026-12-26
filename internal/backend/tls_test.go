@@ -2,7 +2,6 @@ package backend
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -21,9 +20,6 @@ import (
 // It expects valid cert/key files. For demonstration, we generate them on-the-fly
 // in code, but you could load them from testdata if you prefer.
 func TestBuildInboundTLSConfig(t *testing.T) {
-	_, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	// Generate a temporary self-signed cert/key
 	certPem, keyPem, err := generateSelfSignedCert()
 	if err != nil {
