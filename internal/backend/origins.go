@@ -29,6 +29,7 @@ var errNoHealthyOrigins = errors.New("no healthy origins")
 // Only requests start health checks, so nothing runs when a backend is idle.
 type originRouter struct {
 	transport http.RoundTripper
+	checks    *http.Transport // for health checks, or nil if they use transport
 	fallback  *originPool
 	routes    map[string]*originPool
 	longest   int // length of the longest prefix in routes
@@ -93,7 +94,13 @@ func (router *originRouter) newPool(origins []config.OriginConfig, tunnel bool) 
 // The router still selects the destination for each request.
 func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
 	if b.origins != nil {
-		b.origins.transport = transport
+		b.origins.transport, b.origins.checks = transport, nil
+		if t, ok := transport.(*http.Transport); ok && t.ResponseHeaderTimeout > 0 && t.ResponseHeaderTimeout < healthTimeout {
+			// This limit suits the application. A check that takes longer would
+			// fail each time and set aside all members, although they work.
+			b.origins.checks = t.Clone()
+			b.origins.checks.ResponseHeaderTimeout = 0
+		}
 	} else {
 		b.ReverseProxy.Transport = transport
 		b.direct = nil
@@ -148,6 +155,9 @@ func (b *Backend) CloseDirectConnections() {
 func (b *Backend) StopHealthChecks() {
 	if b.origins != nil {
 		b.origins.stop()
+		if b.origins.checks != nil {
+			b.origins.checks.CloseIdleConnections()
+		}
 	}
 }
 
@@ -250,14 +260,34 @@ func (b originBody) Read(p []byte) (int, error) {
 // them in the same way as errors from the origin.
 type clientBody struct {
 	io.ReadCloser
+	length  int64                           // as in http.Request.ContentLength
+	read    int64                           // used by Read
 	failure atomic.Pointer[clientBodyError] // the last one, or nil
 	closed  atomic.Bool
+	reading sync.Mutex
 }
 
 type clientBodyError struct{ error }
 
 func (b *clientBody) Read(p []byte) (int, error) {
+	b.reading.Lock()
+	defer b.reading.Unlock()
+	if b.closed.Load() {
+		if failure := b.failure.Load(); failure != nil {
+			return 0, *failure
+		}
+		return 0, http.ErrBodyReadAfterClose
+	}
 	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	if b.length >= 0 {
+		// The servers check this, but a request hook can have replaced the body.
+		if err == io.EOF && b.read < b.length {
+			err = io.ErrUnexpectedEOF
+		} else if b.read > b.length {
+			err = http.ErrContentLength
+		}
+	}
 	// A transport also ends a Read by closing the body when the origin fails.
 	if err == nil || err == io.EOF || b.closed.Load() && b.failure.Load() == nil {
 		return n, err
@@ -272,6 +302,15 @@ func (b *clientBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+// finished reports whether nothing reads the client's request any longer.
+func (b *clientBody) finished() bool {
+	if !b.closed.Load() || !b.reading.TryLock() {
+		return false
+	}
+	b.reading.Unlock()
+	return true
+}
+
 func (e clientBodyError) Unwrap() error { return e.error }
 
 // markUpload tells a broken upload from a failed origin. An application's request
@@ -279,7 +318,7 @@ func (e clientBodyError) Unwrap() error { return e.error }
 // reader are not the origin's either. So this must come after the hooks.
 func markUpload(r *http.Request) {
 	if r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody {
-		r.Body = &clientBody{ReadCloser: r.Body}
+		r.Body = &clientBody{ReadCloser: r.Body, length: r.ContentLength}
 	}
 }
 
@@ -444,7 +483,11 @@ func (pool *originPool) checkLocked(o *origin) {
 	o.checking = true
 	suspect := o.suspect
 	go func() {
-		err := o.probe(pool.router.ctx, pool.router.transport)
+		transport := pool.router.transport
+		if checks := pool.router.checks; checks != nil {
+			transport = checks
+		}
+		err := o.probe(pool.router.ctx, transport)
 
 		pool.mu.Lock()
 		report := false

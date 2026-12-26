@@ -141,9 +141,10 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 	b.setForwardingHeaders(r, remoteIP)
 
 	// Only hooks consume request metadata, including certificate fingerprints.
-	var reqCtx hooks.RequestCtx
+	var reqCtx, sent hooks.RequestCtx
 	if len(b.hookPlan.Request) != 0 || len(b.hookPlan.Completion) != 0 {
 		reqCtx = b.buildRequestContext(r, remoteIP, r.TLS.PeerCertificates)
+		sent = asSent(reqCtx)
 	}
 
 	var start time.Time
@@ -152,6 +153,12 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(b.hookPlan.Request) != 0 {
+		// A hook can parse a form. The HTTP/3 server does not delete its files.
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		if err := b.runRequestHooks(r.Context(), reqCtx); err != nil {
 			logger.Warn("request hook blocked request",
 				zap.String("remoteAddr", r.RemoteAddr),
@@ -168,7 +175,7 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 		b.forward(originWriter{w}, r)
 		return
 	}
-	b.serveProxy(w, r, reqCtx, start)
+	b.serveProxy(w, r, sent, reqCtx, start)
 }
 
 // forward passes on a request that nothing observes.
