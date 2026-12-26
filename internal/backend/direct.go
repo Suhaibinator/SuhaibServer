@@ -23,6 +23,7 @@ type directConn struct {
 	br        *bufio.Reader
 	bw        *bufio.Writer
 	used      time.Time
+	due       time.Time // when the response header is, if there is a limit
 }
 
 func (p *directTransport) takeLive() *directConn {
@@ -81,12 +82,23 @@ func (p *directTransport) send(r *http.Request, notify func(int, textproto.MIMEH
 // deadline stays in force until headerDone.
 func (c *directConn) awaitResponse() error {
 	if d := c.owner.base.ResponseHeaderTimeout; d > 0 {
-		if err := c.Conn.SetReadDeadline(time.Now().Add(d)); err != nil {
+		c.due = time.Now().Add(d)
+		if err := c.Conn.SetReadDeadline(c.due); err != nil {
 			return err
 		}
 	}
 	_, err := c.br.Peek(1)
 	return err
+}
+
+// readResponse is http.ReadResponse, but that reports a line as malformed if only a
+// part of it has arrived when the origin runs out of time.
+func (c *directConn) readResponse(r *http.Request) (*http.Response, error) {
+	resp, err := http.ReadResponse(c.br, r)
+	if err != nil && !c.due.IsZero() && !time.Now().Before(c.due) {
+		err = os.ErrDeadlineExceeded
+	}
+	return resp, err
 }
 
 // headerDone ends the limits on the response header. The body has none.
@@ -146,7 +158,7 @@ func (c *directConn) request(r *http.Request, limit int64, notify func(int, text
 
 func (c *directConn) readStandardResponse(r *http.Request, limit int64, notify func(int, textproto.MIMEHeader) error) (*http.Response, bool, error) {
 	for {
-		resp, err := http.ReadResponse(c.br, r)
+		resp, err := c.readResponse(r)
 		if err != nil {
 			return nil, false, err
 		}

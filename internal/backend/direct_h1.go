@@ -993,7 +993,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 func (h *directH1Conn) writeOriginError(err error, isHEAD bool, altSvcLine []byte) bool {
 	msg := err.Error()
 	out := h.outBuf[:0]
-	status := proxyErrorStatus(err)
+	status := proxyErrorStatus(nil, err)
 	out = fmt.Appendf(out, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
 	if len(altSvcLine) > 0 {
 		out = append(out, altSvcLine...)
@@ -1034,7 +1034,7 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 	var resp *http.Response
 	for {
 		var err error
-		resp, err = http.ReadResponse(c.br, dummyReq)
+		resp, err = c.readResponse(dummyReq)
 		if err != nil {
 			h.discardOrigin(c)
 			if h.canceled.Load() {

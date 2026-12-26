@@ -755,7 +755,7 @@ func (c *directH2Conn) resetStream(st *h2Stream, code h2ErrCode) {
 // net/http's HTTP/2 server would send it, including Content-Length on HEAD.
 func (c *directH2Conn) writeOriginError(st *h2Stream, err error, isHEAD bool) {
 	msg := err.Error()
-	blk := appendHpackStatus(st.block[:0], proxyErrorStatus(err))
+	blk := appendHpackStatus(st.block[:0], proxyErrorStatus(nil, err))
 	if len(c.altSvc) > 0 {
 		blk = appendHpackField(blk, h2NameAltSvc, c.altSvc)
 	}
