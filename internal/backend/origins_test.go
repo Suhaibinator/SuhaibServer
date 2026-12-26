@@ -550,7 +550,7 @@ func uploadPaths(t *testing.T, origin config.OriginConfig) map[string]*Backend {
 			continue
 		}
 		b := localHTTPBackend(t, cfg)
-		tr := &http.Transport{DialContext: dialLoopback}
+		tr := &http.Transport{DialContext: dialLoopback, DisableCompression: true}
 		b.SetOriginTransport(tr)
 		require.Equal(t, path == "direct", b.direct != nil)
 		t.Cleanup(tr.CloseIdleConnections)

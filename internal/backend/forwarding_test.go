@@ -66,7 +66,7 @@ func TestDirectForwardingHeadersDoNotAllocate(t *testing.T) {
 	suffix := []byte("X-Real-Ip: 192.0.2.1\r\n\r\n")
 	h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
 	require.Zero(t, testing.AllocsPerRun(1000, func() {
-		if _, _, ok := h.parseAndStageOriginReq(request, suffix, false); !ok {
+		if _, _, ok := h.parseAndStageOriginReq(request, suffix); !ok {
 			t.Fatal("not eligible")
 		}
 	}))

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -312,4 +313,32 @@ Backends:
 		require.NoError(t, p.routes.reload(p.cfg, write(`127.0.0.2, "::1"`)))
 		check(forwarded("www.test"), connect())
 	}
+}
+
+// The proxy must not ask for compression that the client did not ask for.
+func TestAcceptEncodingIsTheClients(t *testing.T) {
+	p := startConfigProxy(t, forwardingBackends(t, func(hooks.RequestCtx) {}))
+	eachForwardingPath(t, p, func(t *testing.T, tr http.RoundTripper, host, method string) {
+		// Go's clients would add their own.
+		switch tr := tr.(type) {
+		case *http.Transport:
+			tr.DisableCompression = true
+		case *http3.Transport:
+			tr.DisableCompression = true
+		}
+		for _, want := range [][]string{nil, {""}, {"identity"}, {"br, gzip;q=0.5"}} {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, method, "https://"+p.secure+"/", nil)
+			require.NoError(t, err)
+			req.Host = host
+			if want != nil {
+				req.Header["Accept-Encoding"] = want
+			}
+			resp, err := tr.RoundTrip(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			require.Equal(t, want, p.header.Load().(http.Header)["Accept-Encoding"])
+		}
+	})
 }

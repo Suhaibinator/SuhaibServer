@@ -3,7 +3,9 @@ package backend
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -141,8 +143,77 @@ func TestDirectH2ParallelUploads(t *testing.T) {
 	eventually(t, "all credit to be returned", func() bool {
 		sc.mu.Lock()
 		defer sc.mu.Unlock()
-		return sc.handlers == 0 && sc.connRecvAvail == h2ConnRecvWindow
+		return sc.handlers == 0 && sc.connRecvAvail == h2MinRecvWindow
 	})
+}
+
+// recvWindows reads how much the server allows the client to send at first, on
+// the connection and on each stream.
+func (c *rawH2Client) recvWindows() (conn, stream int) {
+	c.t.Helper()
+	for {
+		f, err := c.fr.ReadFrame()
+		require.NoError(c.t, err)
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if window, ok := f.Value(http2.SettingInitialWindowSize); ok {
+				stream = int(window)
+			}
+		case *http2.WindowUpdateFrame:
+			require.Zero(c.t, f.StreamID)
+			return h2DefaultWindow + int(f.Increment), stream
+		}
+	}
+}
+
+// An origin that does not take an upload must not hold up the others on the
+// connection.
+func TestHTTP2UploadWindow(t *testing.T) {
+	host, port := startHTTPOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, strconv.FormatInt(n, 10))
+	})
+	for _, tc := range []struct{ setting, conn, stream int }{
+		{0, 1 << 20, 1 << 20}, // like Go's server
+		{2 << 20, 2 << 20, 1 << 20},
+		{4 << 20, 4 << 20, 1 << 20},
+		{16 << 20, 16 << 20, 4 << 20},
+		{math.MaxInt32, math.MaxInt32, math.MaxInt32 / 4},
+	} {
+		for name, standard := range map[string]bool{"standard": true, "direct": false} {
+			t.Run(fmt.Sprintf("%s/%d", name, tc.setting), func(t *testing.T) {
+				d := &hangingDialer{release: make(chan struct{})}
+				defer close(d.release)
+				d.hang.Store(true) // so that nothing takes the first uploads
+				_, addr, roots := startBackend(t, host, port, backendOptions{
+					standard: standard, window: tc.setting, transport: &http.Transport{DialContext: d.dial},
+				})
+				c := newRawH2Client(t, addr, roots)
+				conn, stream := c.recvWindows()
+				require.Equal(t, tc.conn, conn)
+				require.Equal(t, tc.stream, stream)
+				if stream > 4<<20 {
+					return // too much to send
+				}
+
+				frame := make([]byte, h2MinMaxFrameSize)
+				stalled := int32(conn/stream - 1)
+				for range stalled {
+					id := c.send(h2Req("POST", "/"), false)
+					for range stream / len(frame) {
+						require.NoError(t, c.fr.WriteData(id, false, frame))
+					}
+				}
+				eventually(t, "the origin to stall", func() bool { return d.active.Load() == stalled })
+				d.hang.Store(false)
+				id := c.send(h2Req("POST", "/"), false)
+				for left := stream; left > 0; left -= len(frame) {
+					require.NoError(t, c.fr.WriteData(id, left == len(frame), frame))
+				}
+				require.Equal(t, strconv.Itoa(stream), string(c.wait(id).body))
+			})
+		}
+	}
 }
 
 // unevenReader returns data in pieces of many sizes, each of which becomes a
@@ -237,7 +308,7 @@ func TestDirectH2TransferAllocations(t *testing.T) {
 	upload := func(size int) {
 		id := c.send(h2Req("POST", "/"), false)
 		frame := make([]byte, h2MinMaxFrameSize)
-		conn, stream := h2ConnRecvWindow, h2StreamRecvWindow
+		conn, stream := h2MinRecvWindow, h2MinRecvWindow
 		for sent, done := 0, false; !done; {
 			for sent < size && conn >= len(frame) && stream >= len(frame) {
 				sent += len(frame)

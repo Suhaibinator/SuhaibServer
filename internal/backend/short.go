@@ -22,9 +22,9 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 		r.Header == nil || ip == "" || r.Context().Done() == nil || httptrace.ContextClientTrace(r.Context()) != nil {
 		return false
 	}
-	// Check implicit gzip negotiation, what a trusted proxy says about the
-	// client, and hop-by-hop headers in one pass over r.Header.
-	hasAcceptEncoding, trusted := false, b.trusts(ip)
+	// Check what a trusted proxy says about the client and hop-by-hop headers
+	// in one pass over r.Header.
+	trusted := b.trusts(ip)
 	for name, values := range r.Header {
 		switch name {
 		case "Connection":
@@ -38,10 +38,6 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 		case "Proxy-Connection", "Proxy-Authenticate",
 			"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
 			return false
-		case "Accept-Encoding":
-			if len(values) > 0 && values[0] != "" {
-				hasAcceptEncoding = true
-			}
 		default:
 			if trusted {
 				if _, exact := forwardingHeader(name); exact {
@@ -49,9 +45,6 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 				}
 			}
 		}
-	}
-	if r.Method == http.MethodGet && !hasAcceptEncoding && !dt.base.DisableCompression {
-		return false
 	}
 
 	// Only this synchronous transport borrows request storage. Go's regular

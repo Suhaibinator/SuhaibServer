@@ -391,7 +391,7 @@ func TestDirectH2FramesAfterGoAway(t *testing.T) {
 		require.Equal(t, accepted, c.goAwayLast)
 
 		late := c.send(h2Req("POST", "/", [2]string{"trailer", "x-t"}), false)
-		for range 2 * h2ConnRecvWindow / 16384 { // The connection's window must be refunded.
+		for range 2 * h2MinRecvWindow / 16384 { // The connection's window must be refunded.
 			require.NoError(t, c.fr.WriteData(late, false, make([]byte, 16384)))
 			c.ping()
 		}

@@ -103,7 +103,7 @@ func eachForwardingPath(t *testing.T, origin config.OriginConfig, test func(t *t
 		cfg.Hostname = "one.test"
 		b := localHTTPBackend(t, cfg)
 		routeOneTest(b)
-		tr := &http.Transport{DialContext: dialLoopback}
+		tr := &http.Transport{DialContext: dialLoopback, DisableCompression: true}
 		b.SetOriginTransport(tr)
 		t.Cleanup(tr.CloseIdleConnections)
 		t.Cleanup(b.CloseDirectConnections)
@@ -465,7 +465,7 @@ func TestDialEndedByProxyIsNotAnOriginFailure(t *testing.T) {
 	}
 	b := localHTTPBackend(t, config.BackendConfig{Hostname: "one.test", OriginServer: "127.0.0.1", OriginPort: "9", DirectHTTPMaxIdle: 8})
 	dialing := make(chan struct{}, 1)
-	b.SetOriginTransport(&http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	b.SetOriginTransport(&http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		dialing <- struct{}{}
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -709,7 +709,7 @@ func TestPanicIsLogged(t *testing.T) {
 			if directIdle == 0 {
 				b.SetOriginTransport(forwardTransport(func(*http.Request) (*http.Response, error) { panic("broken transport") }))
 			} else {
-				b.SetOriginTransport(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { panic("broken transport") }})
+				b.SetOriginTransport(&http.Transport{DisableCompression: true, DialContext: func(context.Context, string, string) (net.Conn, error) { panic("broken transport") }})
 			}
 			logs := captureLogs(t, zap.WarnLevel)
 			check := func(proto string) {

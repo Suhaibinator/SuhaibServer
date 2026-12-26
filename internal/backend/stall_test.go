@@ -132,7 +132,7 @@ func startBubbleProxy(t *testing.T, directIdle int, origin http.HandlerFunc) *bu
 	ln := newConnectionListener(&net.TCPAddr{})
 	srv := &http.Server{Handler: origin}
 	go func() { _ = srv.Serve(ln) }()
-	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	tr := &http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		client, server := pipePair()
 		select {
 		case ln.incoming <- server:
