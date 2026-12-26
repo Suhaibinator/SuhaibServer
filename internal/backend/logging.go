@@ -103,8 +103,8 @@ func logTarget(target string) string {
 	for query != "" && len(out) < limit {
 		var param string
 		param, query, _ = strings.Cut(query, "&")
-		name, _, named := strings.Cut(param, "=")
-		if !named {
+		name, value, _ := strings.Cut(param, "=")
+		if strings.Trim(value, "=") == "" { // Base64 can end with "=".
 			name = ""
 		}
 		out += sep + clip(name, limit) + "=***"
