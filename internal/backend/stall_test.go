@@ -1026,6 +1026,7 @@ func TestStallTimeoutAllowsForPrioritiesAtEnd(t *testing.T) {
 					require.True(t, h2.readFrame())
 				}
 			}
+			synctest.Wait() // until both have more to send
 			id := h2.get("/", [2]string{"priority", "u=5"})
 			small := h2.resp(id)
 			for start := time.Now(); time.Since(start) < long; time.Sleep(testStallTimeout / 1000) {
