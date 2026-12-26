@@ -1,12 +1,15 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -68,7 +71,8 @@ func TestCompletionWaitsForStream(t *testing.T) {
 	b, results := completionBackend(t, origin)
 	start := time.Now()
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b.serveProxy(w, r, b.buildRequestContext(r, "", nil), start)
+		rc := b.buildRequestContext(r, "", nil)
+		b.serveProxy(w, r, rc, rc, start)
 	}))
 	defer proxy.Close()
 	client := proxy.Client()
@@ -143,7 +147,7 @@ func TestCompletionReportsInterruptedTransfers(t *testing.T) {
 						t.Fatalf("expected proxy abort, got %v", got)
 					}
 				}()
-				b.serveProxy(w, req, hooks.RequestCtx{}, time.Now())
+				b.serveProxy(w, req, hooks.RequestCtx{}, hooks.RequestCtx{}, time.Now())
 			}()
 			finishHooks(t, b)
 			if len(results) != 1 {
@@ -168,7 +172,7 @@ func TestCompletionReportsOriginErrorsAndCancellation(t *testing.T) {
 		}
 		req := httptest.NewRequestWithContext(ctx, "GET", "/", nil)
 		w := httptest.NewRecorder()
-		b.serveProxy(w, req, hooks.RequestCtx{}, time.Now())
+		b.serveProxy(w, req, hooks.RequestCtx{}, hooks.RequestCtx{}, time.Now())
 		cancel()
 		finishHooks(t, b)
 		if len(results) != 1 {
@@ -199,7 +203,7 @@ func TestCompletionAfterProtocolUpgrade(t *testing.T) {
 	b, results := completionBackend(t, origin)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		markUpload(r)
-		b.serveProxy(w, r, hooks.RequestCtx{}, time.Now())
+		b.serveProxy(w, r, hooks.RequestCtx{}, hooks.RequestCtx{}, time.Now())
 	}))
 	defer proxy.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -308,6 +312,131 @@ func TestCompletionHooksInBackgroundAreLimited(t *testing.T) {
 	})
 }
 
+// lateTrailer is an upload that ends just as the proxy is done with the request.
+// Over HTTP/3, reading the end then writes to the request.
+type lateTrailer struct {
+	r               *http.Request
+	reading, closed chan struct{}
+}
+
+func (b *lateTrailer) Read([]byte) (int, error) {
+	close(b.reading)
+	<-b.closed
+	b.r.Trailer = http.Header{"X-Sum": {"1"}}
+	return 0, io.EOF
+}
+
+func (b *lateTrailer) Close() error {
+	close(b.closed)
+	return nil
+}
+
+func TestCompletionHooksShareNoRequest(t *testing.T) { // for the race detector
+	reading := make(chan struct{})
+	b := forwardingBackend(t, func(r *http.Request) (*http.Response, error) {
+		go func() { _, _ = io.Copy(io.Discard, r.Body) }()
+		<-reading
+		return &http.Response{Header: make(http.Header), StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	})
+	b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestCompleted,
+		Handler: hooks.CompletionHook(func(_ context.Context, rc hooks.ResponseCtx) error {
+			_ = rc.ReqCtx.Req.Clone(t.Context())
+			return nil
+		})}}}
+	r := httptest.NewRequest(http.MethodPost, "https://one.test/", nil)
+	r.Body, r.ContentLength = &lateTrailer{r, reading, make(chan struct{})}, -1
+	b.serveHTTP(httptest.NewRecorder(), r)
+	finishHooks(t, b)
+}
+
+func TestCompletionHookSeesTrailers(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) }))
+	defer origin.Close()
+	b, completed := completionBackend(t, origin)
+	proxy := httptest.NewTLSServer(http.HandlerFunc(b.serveHTTP))
+	defer proxy.Close()
+	r, err := http.NewRequest(http.MethodPost, proxy.URL, io.MultiReader(strings.NewReader("body")))
+	require.NoError(t, err)
+	r.Trailer = http.Header{"X-Sum": {"1"}}
+	resp, err := proxy.Client().Do(r)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.Header{"X-Sum": {"1"}}, (<-completed).ReqCtx.Req.Trailer)
+}
+
+// A request hook can parse a form. Its files stay until the completion hooks have
+// ended, although the server deletes them after the request.
+func TestCompletionHookReadsUploadedFile(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) }))
+	defer origin.Close()
+	b, _ := completionBackend(t, origin)
+	b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestReceived,
+		Handler: hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
+			body, err := io.ReadAll(rc.Req.Body)
+			if err != nil {
+				return err
+			}
+			rc.Req.Body = io.NopCloser(bytes.NewReader(body))
+			if err := rc.Req.ParseMultipartForm(0); err != nil {
+				return err
+			}
+			rc.Req.Body = io.NopCloser(bytes.NewReader(body))
+			return nil
+		})}}}
+	answered, files := make(chan struct{}), make(chan string, 1)
+	b.hookPlan.Completion[0].Registration.Handler = hooks.CompletionHook(func(_ context.Context, rc hooks.ResponseCtx) error {
+		<-answered
+		f, err := rc.ReqCtx.Req.MultipartForm.File["file"][0].Open()
+		if err != nil {
+			t.Error(err)
+			files <- ""
+			return nil
+		}
+		defer f.Close()
+		content, err := io.ReadAll(f)
+		if err != nil || string(content) != "content" {
+			t.Errorf("read %q, %v", content, err)
+		}
+		files <- f.(*os.File).Name()
+		return nil
+	})
+	proxy := httptest.NewTLSServer(http.HandlerFunc(b.serveHTTP))
+	defer proxy.Close()
+	var form, sent bytes.Buffer
+	mw := multipart.NewWriter(&form)
+	part, err := mw.CreateFormFile("file", "name")
+	require.NoError(t, err)
+	_, err = io.WriteString(part, "content")
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+	resp, err := proxy.Client().Post(proxy.URL, mw.FormDataContentType(), io.TeeReader(&form, &sent))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	resp.Body.Close()
+	proxy.CloseClientConnections() // The server has finished the request then.
+	time.Sleep(50 * time.Millisecond)
+	close(answered)
+	name := <-files
+	finishHooks(t, b)
+	require.NoFileExists(t, name)
+
+	// Without completion hooks, they go with the request. The recorder has no
+	// server that would do it, and the one for HTTP/3 does not.
+	b.hookPlan.Completion = nil
+	r := httptest.NewRequest(http.MethodPost, "https://one.test/", &sent)
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	var open multipart.File
+	parse := b.hookPlan.Request[0].Registration.Handler.(hooks.RequestHook)
+	b.hookPlan.Request[0].Registration.Handler = hooks.RequestHook(func(ctx context.Context, rc hooks.RequestCtx) error {
+		require.NoError(t, parse(ctx, rc))
+		open, err = rc.Req.MultipartForm.File["file"][0].Open()
+		return err
+	})
+	b.serveHTTP(httptest.NewRecorder(), r)
+	defer open.Close()
+	require.NoFileExists(t, open.(*os.File).Name())
+}
+
 // It is the server's last chance to wait for hooks. Neither of the ones that
 // have started nor of the ones to come may be lost, unless time runs out.
 func TestFinishHooks(t *testing.T) {
@@ -332,8 +461,10 @@ func TestFinishHooks(t *testing.T) {
 				b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestReceived,
 					Handler: hooks.RequestHook(func(context.Context, hooks.RequestCtx) error { time.Sleep(tc.request / 2); return nil })}}}
 				var took time.Duration
+				var ended bool // when the hook started
 				b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestCompleted,
 					Handler: hooks.CompletionHook(func(ctx context.Context, _ hooks.ResponseCtx) error {
+						ended = ctx.Err() != nil
 						start := time.Now()
 						select {
 						case <-time.After(tc.hook):
@@ -345,9 +476,9 @@ func TestFinishHooks(t *testing.T) {
 				send := func() {
 					b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/", nil))
 				}
-				ended, cancel := context.WithCancel(t.Context())
+				late, cancel := context.WithCancel(t.Context())
 				cancel()
-				require.NoError(t, b.FinishHooks(ended), "nothing to wait for")
+				require.NoError(t, b.FinishHooks(late), "nothing to wait for")
 
 				go send()
 				synctest.Wait()
@@ -359,6 +490,7 @@ func TestFinishHooks(t *testing.T) {
 				time.Sleep(tc.request)
 				synctest.Wait()
 				require.Equal(t, tc.took, took)
+				require.Equal(t, tc.name == "slow_request", ended)
 
 				// A connection can close before the handler of its last request starts.
 				// That hooks were finished before says nothing about its own.

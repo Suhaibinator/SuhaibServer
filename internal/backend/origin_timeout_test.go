@@ -268,7 +268,7 @@ func TestOriginResponseTimeoutInPool(t *testing.T) {
 			warmOrigins(b.origins.fallback)
 			for i := range 4 {
 				w := httptest.NewRecorder()
-				b.serveProxy(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://one.test/", nil), hooks.RequestCtx{}, time.Now())
+				b.serveProxy(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://one.test/", nil), hooks.RequestCtx{}, hooks.RequestCtx{}, time.Now())
 				want := http.StatusNoContent
 				if i == 0 {
 					want = http.StatusGatewayTimeout

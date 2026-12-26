@@ -51,9 +51,13 @@ func proxyErrorStatus(err error) int {
 
 // serveProxy runs completion hooks once, even when ReverseProxy aborts a
 // partially written response with panic(http.ErrAbortHandler).
-func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hooks.RequestCtx, start time.Time) {
+func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, sent, reqCtx hooks.RequestCtx, start time.Time) {
 	result := hooks.ResponseCtx{ReqCtx: reqCtx}
 	withHooks := len(b.hookPlan.Completion) != 0
+	if withHooks {
+		// Reading an upload can change r, even once the request has been answered.
+		result.ReqCtx.Req = r.WithContext(r.Context())
+	}
 	// Bind callbacks to this request, leaving the shared proxy and its
 	// transport untouched. ModifyResponse runs before the body is copied.
 	proxy := *b.ReverseProxy
@@ -96,7 +100,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 		if !finished && result.Err == nil {
 			result.Err = http.ErrAbortHandler
 		}
-		b.completeRequest(r, result)
+		b.completeRequest(r, sent, result)
 	}()
 	if withHooks {
 		w = &observedWriter{w, &result}
@@ -108,18 +112,29 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 // completeRequest runs the completion hooks in the background, because the
 // server only ends a response when its handler returns. The request's context
 // ends then as well, so the hooks get one that lasts.
-func (b *Backend) completeRequest(r *http.Request, result hooks.ResponseCtx) {
+func (b *Backend) completeRequest(r *http.Request, sent hooks.RequestCtx, result hooks.ResponseCtx) {
 	b.unfinished.add()
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	stop := context.AfterFunc(b.hookCtx, cancel)
-	if req := result.ReqCtx.Req; req != nil {
-		result.ReqCtx.Req = req.WithContext(ctx)
+	if b.hookCtx.Err() != nil {
+		cancel() // AfterFunc does it in the background, so a hook could start before.
 	}
+	req := result.ReqCtx.Req.WithContext(ctx)
+	req.Trailer = nil
+	if upload, ok := r.Body.(*clientBody); !ok || upload.finished() {
+		req.Trailer = r.Trailer.Clone()
+	}
+	result.ReqCtx.Req = req
+	form := r.MultipartForm
+	r.MultipartForm = nil // or its files would be deleted at the end of the request
 	run := func() {
 		defer b.unfinished.done()
 		defer cancel()
 		defer stop()
-		b.runCompletionHooks(ctx, result)
+		if form != nil {
+			defer func() { _ = form.RemoveAll() }()
+		}
+		b.runCompletionHooks(ctx, sent, result)
 	}
 	select {
 	case b.hookSlots <- struct{}{}:
