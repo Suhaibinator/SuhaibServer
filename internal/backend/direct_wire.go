@@ -168,7 +168,6 @@ type parsedRespHeader struct {
 	headersStart int   // byte offset of the first header line (right after status line CRLF)
 	bodyLen      int64 // exact body bytes to read from origin (>= 0)
 	hasDate      bool
-	gzip         bool // Content-Encoding is gzip
 	// skipStart:skipEnd is a line (with its CRLF) that must not be forwarded:
 	// "Connection: keep-alive", or "Content-Length: 0" with status 204. Both
 	// are 0 when there is none.
@@ -239,7 +238,7 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 	headersLimit := end + 2
 	var hasContentLength bool
 	var contentLength int64
-	var hasDate, gzip bool
+	var hasDate bool
 	var skipStart, skipEnd int
 	collect := fields != nil
 	if collect {
@@ -337,9 +336,6 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 			if equalFoldLower(name, "proxy-connection") {
 				return parsedRespHeader{}, fields, false
 			}
-			if equalFoldLower(name, "content-encoding") && equalFoldLower(val, "gzip") {
-				gzip = true
-			}
 		case 17:
 			if equalFoldLower(name, "transfer-encoding") {
 				return parsedRespHeader{}, fields, false
@@ -386,7 +382,6 @@ func parseOriginResponseHeader(buf []byte, isHEAD bool, fields []rawHeaderField)
 		hasDate:      hasDate,
 		skipStart:    skipStart,
 		skipEnd:      skipEnd,
-		gzip:         gzip,
 	}, fields, true
 }
 

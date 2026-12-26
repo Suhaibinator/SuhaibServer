@@ -31,7 +31,7 @@ func directFlowBackend(t *testing.T, handler http.HandlerFunc) *Backend {
 		OriginServer: origin.OriginServer, OriginPort: origin.OriginPort,
 		DirectHTTPMaxIdle: 4,
 	})
-	tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}
+	tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, DisableCompression: true}
 	b.SetOriginTransport(tr)
 	t.Cleanup(tr.CloseIdleConnections)
 	t.Cleanup(b.CloseDirectConnections)

@@ -35,7 +35,7 @@ func TestLoadConfigStrict(t *testing.T) {
 			cfg.MaxIdleConns != 256 || cfg.MaxIdleConnsPerHost != 128 ||
 			cfg.CertsPath != "/etc/certs" || cfg.SniSniffer.MaxReadSize != 16384 || cfg.SniSniffer.Timeout.Duration != 5*time.Second ||
 			cfg.ClientIdleTimeout.Duration != 2*time.Minute || cfg.ClientStallTimeout.Duration != 5*time.Minute ||
-			cfg.OriginResponseTimeout.Duration != 0 {
+			cfg.OriginResponseTimeout.Duration != 0 || cfg.HTTP2UploadWindow != 4<<20 {
 			t.Fatalf("unexpected settings: %+v", cfg)
 		}
 	}
@@ -100,7 +100,7 @@ func TestLoadConfigJSON(t *testing.T) {
 func TestConfigRoundTrip(t *testing.T) {
 	second := Duration{time.Second}
 	want, err := (&Config{
-		ClientIdleTimeout: Duration{90 * time.Second}, OriginResponseTimeout: Duration{1500 * time.Millisecond},
+		ClientIdleTimeout: Duration{90 * time.Second}, OriginResponseTimeout: Duration{1500 * time.Millisecond}, HTTP2UploadWindow: 1 << 30,
 		SniSniffer: SniSnifferConfig{MaxReadSize: 5000, Timeout: second},
 		Hooks:      []HookConfig{{Name: "a", Kind: hooks.OnRequestReceived, Timeout: second}},
 		Backends: []BackendConfig{
@@ -145,6 +145,9 @@ func TestInvalidConfigurations(t *testing.T) {
 		{"ClientIdleTimeout", "ClientIdleTimeout: -1s"},
 		{"ClientStallTimeout", "ClientStallTimeout: -1s"},
 		{"OriginResponseTimeout", "OriginResponseTimeout: -1s"},
+		{"HTTP2UploadWindow", "HTTP2UploadWindow: -1"},
+		{"HTTP2UploadWindow", "HTTP2UploadWindow: 1048575"},
+		{"HTTP2UploadWindow", "HTTP2UploadWindow: 2147483648"},
 		{"MaxIdleConns", "MaxIdleConns: -1"},
 		{"MaxIdleConnsPerHost", "MaxIdleConnsPerHost: -1"},
 		{"LogLevel", "LogLevel: noisy"},

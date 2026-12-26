@@ -55,6 +55,7 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 		b.TrustedProxies = trusted
 		b.ClientIdleTimeout = cfg.ClientIdleTimeout.Duration
 		b.ClientStallTimeout = cfg.ClientStallTimeout.Duration
+		b.HTTP2UploadWindow = cfg.HTTP2UploadWindow
 		if base == nil || !b.TerminateTLS || b.ReverseProxy == nil {
 			continue
 		}
@@ -63,6 +64,10 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 			routes.transport.MaxIdleConns = cfg.MaxIdleConns
 			routes.transport.MaxIdleConnsPerHost = cfg.MaxIdleConnsPerHost
 			routes.transport.Proxy = backend.OriginProxy(base.Proxy)
+			// By default, Transport asks for gzip if the client did not and
+			// unpacks the response. That costs both ends CPU time and hides
+			// the length of the response from the client.
+			routes.transport.DisableCompression = true
 			// Without the option, keep a timeout that an embedder has set.
 			if d := cfg.OriginResponseTimeout.Duration; d > 0 {
 				routes.transport.ResponseHeaderTimeout = d

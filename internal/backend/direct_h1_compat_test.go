@@ -714,7 +714,7 @@ func TestPR61PendingOriginDial(t *testing.T) {
 			require.NoError(t, err)
 
 			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			b.SetOriginTransport(&http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			b.SetOriginTransport(&http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				close(started)
 				select {
 				case <-ctx.Done():

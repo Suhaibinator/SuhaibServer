@@ -68,6 +68,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 	}
 
 	b.startHTTP.Do(func() {
+		connWindow, streamWindow := b.h2RecvWindows()
 		s := &backendHTTPServer{
 			server: &http.Server{
 				Handler:           b.limitStalls(b.newHTTPHandler(conn.LocalAddr()), nil),
@@ -78,6 +79,12 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 				WriteTimeout:      noWriteTimeout,
 				IdleTimeout:       b.ClientIdleTimeout,
 				ConnState:         b.connState,
+				// Go's documentation limits these to 4 MiB, but its code and
+				// HTTP/2 allow 2 GiB.
+				HTTP2: &http.HTTP2Config{
+					MaxReceiveBufferPerConnection: connWindow,
+					MaxReceiveBufferPerStream:     streamWindow,
+				},
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),
@@ -109,6 +116,15 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 		<-s.done
 		return s.err
 	}
+}
+
+// h2RecvWindows returns how much data the client of an HTTP/2 connection may
+// upload before an origin takes it, in all requests together and in one. Go's
+// server has 1 MiB for both, so that a single origin that stops reading holds up
+// every other upload on the connection.
+func (b *Backend) h2RecvWindows() (conn, stream int) {
+	conn = max(b.HTTP2UploadWindow, h2MinRecvWindow)
+	return conn, max(conn/4, h2MinRecvWindow)
 }
 
 // handoffToPlainHTTP passes an already-handshaked HTTP/1.1 connection that sent

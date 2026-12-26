@@ -27,6 +27,9 @@ func testOriginPool(t *testing.T, scheme string, wantProto int) {
 		if r.ProtoMajor != wantProto {
 			t.Errorf("origin protocol = %s, want HTTP/%d", r.Proto, wantProto)
 		}
+		if encoding, ok := r.Header["Accept-Encoding"]; ok {
+			t.Errorf("%s asks for %q, but no client did", r.URL.Path, encoding)
+		}
 		requests.Add(1)
 		w.WriteHeader(http.StatusNoContent)
 	}))

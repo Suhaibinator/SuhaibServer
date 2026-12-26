@@ -159,6 +159,7 @@ Pass a YAML or JSON file to `suhaibserver <config-file>`. Use the field names an
 - `SniSniffer` specifies `MaxReadSize` in bytes and a `Timeout` duration such as `5s`.
 - `ClientIdleTimeout` and `ClientStallTimeout` end connections that clients keep open without using them. Check them if a load balancer or another proxy connects to SuhaibServer. See [client timeouts](docs/configuration.md#client-timeouts).
 - `OriginResponseTimeout` limits how long an origin may take to start its response. It is off by default. See [origin response timeout](docs/configuration.md#origin-response-timeout).
+- `HTTP2UploadWindow` limits how much uploaded data the proxy buffers for each HTTP/2 connection. Raise it if fast clients far away upload slowly. See [HTTP/2 uploads](docs/configuration.md#http2-uploads).
 - `Backends` lists the hosts. Each entry has a `Hostname`, `TerminateTLS`, `OriginServer` and `OriginPort`.
 - For TLS termination, set `TlsCertFile`, `TlsKeyFile` and the origin protocol (`OriginScheme` of `http` or `https`).
 - `TrustedProxies` lists the addresses of a CDN or another proxy in front. Without it, origins see the address of that proxy as the client.

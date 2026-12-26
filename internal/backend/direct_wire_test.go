@@ -156,7 +156,7 @@ func TestParseAndStageOriginReq(t *testing.T) {
 			"X-Forwarded-For: 10.0.0.1\r\n" +
 			"X_Real.IP: 10.0.0.1\r\n" +
 			"X-Custom:   val  \r\n\r\n")
-		method, isHEAD, ok := h.parseAndStageOriginReq(raw, fwd, false)
+		method, isHEAD, ok := h.parseAndStageOriginReq(raw, fwd)
 		require.True(t, ok)
 		require.Equal(t, "GET", method)
 		require.False(t, isHEAD)
@@ -172,24 +172,19 @@ func TestParseAndStageOriginReq(t *testing.T) {
 	t.Run("valid HEAD without Accept-Encoding", func(t *testing.T) {
 		h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
 		raw := []byte("HEAD /health HTTP/1.1\r\nHost: edge.test\r\n\r\n")
-		method, isHEAD, ok := h.parseAndStageOriginReq(raw, fwd, false)
+		method, isHEAD, ok := h.parseAndStageOriginReq(raw, fwd)
 		require.True(t, ok)
 		require.Equal(t, "HEAD", method)
 		require.True(t, isHEAD)
 	})
 
-	t.Run("GET without Accept-Encoding asks for gzip", func(t *testing.T) {
-		h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
-		_, _, ok := h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n"), fwd, false)
-		require.True(t, ok)
-		require.True(t, h.addedGzip)
-		require.Equal(t, "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: gzip\r\n"+wantFwd, string(h.originReqBuf))
-
-		// Not for ranges, and the flag must not leak from the last request.
-		_, _, ok = h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\nRange: bytes=0-1\r\n\r\n"), fwd, false)
-		require.True(t, ok)
-		require.False(t, h.addedGzip)
-		require.NotContains(t, string(h.originReqBuf), "gzip")
+	t.Run("Accept-Encoding is the client's", func(t *testing.T) {
+		for _, header := range []string{"", "Accept-Encoding: \r\n", "Accept-Encoding: br, gzip;q=0.5\r\n", "Range: bytes=0-1\r\n"} {
+			h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
+			_, _, ok := h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\n"+header+"\r\n"), fwd)
+			require.True(t, ok, header)
+			require.Equal(t, "GET / HTTP/1.1\r\nHost: edge.test\r\n"+header+wantFwd, string(h.originReqBuf))
+		}
 	})
 
 	t.Run("a trusted proxy's forwarding headers are left to net/http", func(t *testing.T) {
@@ -197,7 +192,7 @@ func TestParseAndStageOriginReq(t *testing.T) {
 			"X-Forwarded-For": false, "x-real-ip": false, "Forwarded": false, "X_Real_IP": true, "X-Other": true,
 		} {
 			h := &directH1Conn{originReqBuf: make([]byte, 0, 1024), trusted: true}
-			_, _, ok := h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\n"+header+": 1.2.3.4\r\n\r\n"), fwd, false)
+			_, _, ok := h.parseAndStageOriginReq([]byte("GET / HTTP/1.1\r\nHost: edge.test\r\n"+header+": 1.2.3.4\r\n\r\n"), fwd)
 			require.Equal(t, want, ok, header)
 		}
 	})
@@ -218,7 +213,6 @@ func TestParseAndStageOriginReq(t *testing.T) {
 		"Upgrade":             "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nUpgrade: websocket\r\n\r\n",
 		"Expect":              "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nExpect: 100-continue\r\n\r\n",
 		"501 fields":          "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\n" + strings.Repeat("a:\r\n", 499) + "\r\n",
-		"empty Accept-Enc":    "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: \r\n\r\n",
 		"space before colon":  "GET / HTTP/1.1\r\nHost : edge.test\r\nAccept-Encoding: identity\r\n\r\n",
 		"obs-fold":            "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\n cont\r\n\r\n",
 		"control char in val": "GET / HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: identity\r\nX-A: a\x00b\r\n\r\n",
@@ -228,7 +222,7 @@ func TestParseAndStageOriginReq(t *testing.T) {
 	for name, raw := range rejects {
 		t.Run("reject "+name, func(t *testing.T) {
 			h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
-			_, _, ok := h.parseAndStageOriginReq([]byte(raw), fwd, false)
+			_, _, ok := h.parseAndStageOriginReq([]byte(raw), fwd)
 			require.False(t, ok)
 		})
 	}
@@ -246,7 +240,7 @@ func BenchmarkDirectWireParsers(b *testing.B) {
 		h := &directH1Conn{originReqBuf: make([]byte, 0, 1024)}
 		b.ReportAllocs()
 		for b.Loop() {
-			_, _, ok := h.parseAndStageOriginReq(reqRaw, fwd, false)
+			_, _, ok := h.parseAndStageOriginReq(reqRaw, fwd)
 			if !ok {
 				b.Fatal("expected eligible")
 			}

@@ -21,7 +21,8 @@ func TestBodylessUsesCustomProxyOnce(t *testing.T) {
 	b.directMaxIdle = 1
 	calls := 0
 	tr := &http.Transport{
-		DialContext: (&net.Dialer{}).DialContext,
+		DialContext:        (&net.Dialer{}).DialContext,
+		DisableCompression: true,
 		Proxy: func(*http.Request) (*url.URL, error) {
 			calls++
 			return nil, errors.New("selector error")
@@ -46,16 +47,15 @@ func TestBodylessDeclinesComplexRequests(t *testing.T) {
 	})
 	b.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}
 	for name, prepare := range map[string]func(*http.Request){
-		"automatic gzip": func(r *http.Request) { r.Header.Del("Accept-Encoding") },
-		"method":         func(r *http.Request) { r.Method = http.MethodPost },
-		"body":           func(r *http.Request) { r.ContentLength = 1; r.Body = io.NopCloser(strings.NewReader("x")) },
-		"chunked":        func(r *http.Request) { r.TransferEncoding = []string{"chunked"} },
-		"trailers":       func(r *http.Request) { r.Trailer = http.Header{"Foo": nil} },
-		"upgrade":        func(r *http.Request) { r.Header.Set("Upgrade", "websocket") },
-		"hop":            func(r *http.Request) { r.Header.Set("Connection", "X-Strip") },
-		"te":             func(r *http.Request) { r.Header.Set("Te", "trailers") },
-		"prior":          func(r *http.Request) { r.Header.Set("X-Forwarded-For", "203.0.113.7") },
-		"form":           func(r *http.Request) { _ = r.ParseForm() },
+		"method":   func(r *http.Request) { r.Method = http.MethodPost },
+		"body":     func(r *http.Request) { r.ContentLength = 1; r.Body = io.NopCloser(strings.NewReader("x")) },
+		"chunked":  func(r *http.Request) { r.TransferEncoding = []string{"chunked"} },
+		"trailers": func(r *http.Request) { r.Trailer = http.Header{"Foo": nil} },
+		"upgrade":  func(r *http.Request) { r.Header.Set("Upgrade", "websocket") },
+		"hop":      func(r *http.Request) { r.Header.Set("Connection", "X-Strip") },
+		"te":       func(r *http.Request) { r.Header.Set("Te", "trailers") },
+		"prior":    func(r *http.Request) { r.Header.Set("X-Forwarded-For", "203.0.113.7") },
+		"form":     func(r *http.Request) { _ = r.ParseForm() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)

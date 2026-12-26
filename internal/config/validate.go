@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -41,6 +42,9 @@ func (c *Config) Prepared() (*Config, error) {
 	}
 	if cfg.ClientStallTimeout.Duration == 0 {
 		cfg.ClientStallTimeout.Duration = 5 * time.Minute
+	}
+	if cfg.HTTP2UploadWindow == 0 {
+		cfg.HTTP2UploadWindow = 4 << 20
 	}
 	if cfg.MaxIdleConns == 0 {
 		cfg.MaxIdleConns = 256
@@ -124,6 +128,9 @@ func (c *Config) validate() error {
 	}
 	if c.ClientStallTimeout.Duration < 0 {
 		return fmt.Errorf("ClientStallTimeout must not be negative")
+	}
+	if c.HTTP2UploadWindow < 1<<20 || c.HTTP2UploadWindow > math.MaxInt32 {
+		return fmt.Errorf("HTTP2UploadWindow must be from 1048576 (1 MiB) to 2147483647 bytes")
 	}
 	if c.OriginResponseTimeout.Duration < 0 {
 		return fmt.Errorf("OriginResponseTimeout must not be negative")

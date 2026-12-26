@@ -95,7 +95,7 @@ func testOriginRetries(t *testing.T, directMaxIdle int) {
 				Hostname: "edge.test", OriginServer: addr.OriginServer, OriginPort: addr.OriginPort,
 				DirectHTTPMaxIdle: directMaxIdle,
 			})
-			tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}
+			tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, DisableCompression: true}
 			b.SetOriginTransport(tr)
 			defer tr.CloseIdleConnections()
 			defer b.CloseDirectConnections()
