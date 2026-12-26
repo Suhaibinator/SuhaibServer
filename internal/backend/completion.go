@@ -125,7 +125,7 @@ func (b *Backend) completeRequest(r *http.Request, sent hooks.RequestCtx, result
 	}
 	req := result.ReqCtx.Req.WithContext(ctx)
 	req.Trailer = nil
-	if upload, ok := r.Body.(*clientBody); !ok || upload.finished() {
+	if upload, ok := r.Body.(*clientBody); !ok || upload.complete() {
 		req.Trailer = r.Trailer.Clone()
 	}
 	result.ReqCtx.Req = req

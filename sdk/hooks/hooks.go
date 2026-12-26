@@ -69,8 +69,8 @@ type RequestHook func(ctx context.Context, rc RequestCtx) error
 // does not wait, and possibly at the same time as those of other requests.
 // ReqCtx.Req is a copy of the request, so use ReqCtx.Meta or ReqCtx.TraceID to
 // recognize one from a request hook. Its body can no longer be read. Its Trailer
-// is nil if the upload was not read to the end, and over HTTP/3. The files of a
-// form that a request hook has parsed stay until the hooks have ended.
+// is nil if the upload was not read to the end. The files of a form that a
+// request hook has parsed stay until the hooks have ended.
 //
 // The context of the hook and that of ReqCtx.Req do not end with the request.
 // They end once a shutdown has used up its 30 seconds, even if the request, such
