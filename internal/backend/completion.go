@@ -83,6 +83,8 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, sent, reqCt
 		for name, values := range resp.Header {
 			result.Headers[name] = append(result.Headers[name], values...)
 		}
+		delete(result.Headers, "Content-Length") // Response.Write leaves these out.
+		delete(result.Headers, "Trailer")
 		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
