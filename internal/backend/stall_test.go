@@ -1069,7 +1069,7 @@ func TestStalledResponsesEndOnTheirOwn(t *testing.T) {
 			time.Sleep(time.Second)
 			wg.Go(func() {
 				start := time.Now()
-				h.ServeHTTP(newGatedWriter(), r)
+				h.ServeHTTP(newGatedWriter(), r.Clone(r.Context()))
 				if took := time.Since(start); took != testStallTimeout {
 					t.Errorf("ended after %v", took)
 				}
