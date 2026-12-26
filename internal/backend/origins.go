@@ -28,6 +28,7 @@ var errNoHealthyOrigins = errors.New("no healthy origins")
 // Only requests start health checks, so nothing runs when a backend is idle.
 type originRouter struct {
 	transport http.RoundTripper
+	checks    *http.Transport // for health checks, or nil if they use transport
 	fallback  *originPool
 	routes    map[string]*originPool
 	longest   int // length of the longest prefix in routes
@@ -91,7 +92,13 @@ func (router *originRouter) newPool(origins []config.OriginConfig, tunnel bool) 
 // The router still selects the destination for each request.
 func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
 	if b.origins != nil {
-		b.origins.transport = transport
+		b.origins.transport, b.origins.checks = transport, nil
+		if t, ok := transport.(*http.Transport); ok && t.ResponseHeaderTimeout > 0 && t.ResponseHeaderTimeout < healthTimeout {
+			// This limit suits the application. A check that takes longer would
+			// fail each time and set aside all members, although they work.
+			b.origins.checks = t.Clone()
+			b.origins.checks.ResponseHeaderTimeout = 0
+		}
 	} else {
 		b.ReverseProxy.Transport = transport
 		b.direct = nil
@@ -146,6 +153,9 @@ func (b *Backend) CloseDirectConnections() {
 func (b *Backend) StopHealthChecks() {
 	if b.origins != nil {
 		b.origins.stop()
+		if b.origins.checks != nil {
+			b.origins.checks.CloseIdleConnections()
+		}
 	}
 }
 
@@ -346,7 +356,11 @@ func (pool *originPool) checkLocked(o *origin) {
 	o.checking = true
 	suspect := o.suspect
 	go func() {
-		healthy := o.probe(pool.router.ctx, pool.router.transport)
+		transport := pool.router.transport
+		if checks := pool.router.checks; checks != nil {
+			transport = checks
+		}
+		healthy := o.probe(pool.router.ctx, transport)
 
 		pool.mu.Lock()
 		defer pool.mu.Unlock()

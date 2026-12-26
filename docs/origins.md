@@ -65,7 +65,8 @@ Before sending traffic to a pool member, the proxy checks TCP connectivity.
 Setting `HealthCheckPath` instead uses an independent GET to that origin and
 requires a 2xx response. The check uses the origin host without incoming
 request headers. The proxy does not follow redirects for checks. Checks time
-out after two seconds, and a result counts for five seconds.
+out after two seconds, whatever `OriginResponseTimeout` is, and a result counts
+for five seconds.
 
 There is no fixed schedule. A request that comes across an expired result
 starts a new check in the background, at most one per member. Meanwhile, the
