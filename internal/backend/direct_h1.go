@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 const (
@@ -77,8 +79,10 @@ type directH1Conn struct {
 	// The backend monitor uses it to attach a client-disconnect probe only for
 	// slow origin requests (>50-100 ms), keeping fast requests zero-overhead.
 	originWaitSeq atomic.Uint64
-	lastWaitSeq   uint64 // owned exclusively by the backend monitor goroutine
-	idleTicks     uint8  // owned exclusively by the backend monitor goroutine
+	lastWaitSeq   uint64    // owned exclusively by the backend monitor goroutine
+	idleTicks     uint8     // owned exclusively by the backend monitor goroutine
+	idleSince     time.Time // likewise, as is idleSeq: originWaitSeq at that time
+	idleSeq       uint64
 
 	probeActive   atomic.Bool
 	probeStopping atomic.Bool
@@ -221,7 +225,7 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
+		case now := <-ticker.C:
 			b.directMu.Lock()
 			if len(b.directConns) == 0 && len(b.directH2Conns) == 0 {
 				if b.directMonStop == stop {
@@ -245,13 +249,23 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 			for _, c := range h2conns {
 				c.mu.Lock()
 				busy := c.handlers > 0
-				c.mu.Unlock()
+				if n := c.resetStalledLocked(now); n > 0 {
+					c.unlockQueued()
+					zap.S().Infof("Ending %d stalled responses to %s: no data taken for %v", n, c.remoteAddr, b.ClientStallTimeout)
+				} else {
+					c.mu.Unlock()
+				}
 				// Steady traffic also leaves nothing in flight most of the
 				// time, so look for streams served since the last tick.
 				if served := c.fastStreams.Load() + c.slowStreams.Load(); busy || served != c.lastServed {
 					c.lastServed = served
 					c.idleTicks = 0
+					c.idleSince = now
 					continue
+				}
+				if b.ClientIdleTimeout > 0 && now.Sub(c.idleSince) >= b.ClientIdleTimeout {
+					c.idleSince = now
+					go c.startGracefulShutdown() // can wait for the client to read
 				}
 				if c.idleTicks < 2 {
 					c.idleTicks++
@@ -276,6 +290,14 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 						}
 					}
 					h.lastWaitSeq = 0
+					// Each request changes the sequence.
+					if seq := h.originWaitSeq.Load(); seq != h.idleSeq {
+						h.idleSeq, h.idleSince = seq, now
+					} else if b.ClientIdleTimeout > 0 && now.Sub(h.idleSince) >= b.ClientIdleTimeout &&
+						h.idle.CompareAndSwap(true, false) {
+						// serveLoop now ends the connection, whatever arrives.
+						_ = h.tlsConn.SetReadDeadline(aLongTimeAgo)
+					}
 					continue
 				}
 				h.idleTicks = 0
@@ -384,6 +406,7 @@ func (b *Backend) serveDirectConnection(ctx context.Context, conn net.Conn) erro
 			_, _ = io.WriteString(re.Conn, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
 		}
 		_ = tlsConn.Close()
+		closeAfterHandshakeError(conn)
 		return nil
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
@@ -472,8 +495,11 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 
 		hdrEnd := bytes.Index(h.rbuf[:rend], wireCRLFCRLF)
 		if hdrEnd < 0 {
+			// The start of a header can arrive together with the previous
+			// request. Without one, the connection is idle.
+			idle := !firstReq && rend == 0
 			deadlineSet := false
-			if firstReq {
+			if !idle {
 				_ = h.tlsConn.SetReadDeadline(time.Now().Add(directH1ReadHeaderTimeout))
 				deadlineSet = true
 			} else {
@@ -488,13 +514,13 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 					if deadlineSet {
 						_ = h.tlsConn.SetReadDeadline(time.Time{})
 					}
-					h.idle.Store(false)
 					return append([]byte(nil), h.rbuf[:rend]...)
 				}
 				n, err := h.tlsConn.Read(h.rbuf[rend:])
-				if !firstReq {
-					h.idle.Store(false)
+				if idle && !h.idle.CompareAndSwap(true, false) {
+					return nil // The monitor has ended it after ClientIdleTimeout.
 				}
+				idle = false
 				if n > 0 {
 					rend += n
 					hdrEnd = bytes.Index(h.rbuf[:rend], wireCRLFCRLF)

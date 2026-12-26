@@ -31,10 +31,16 @@ func (c *Config) Prepared() (*Config, error) {
 		cfg.HttpsPort = "443"
 	}
 	if cfg.SniSniffer.MaxReadSize == 0 {
-		cfg.SniSniffer.MaxReadSize = 4096
+		cfg.SniSniffer.MaxReadSize = 16384
 	}
 	if cfg.SniSniffer.Timeout.Duration == 0 {
 		cfg.SniSniffer.Timeout.Duration = 5 * time.Second
+	}
+	if cfg.ClientIdleTimeout.Duration == 0 {
+		cfg.ClientIdleTimeout.Duration = 2 * time.Minute
+	}
+	if cfg.ClientStallTimeout.Duration == 0 {
+		cfg.ClientStallTimeout.Duration = 5 * time.Minute
 	}
 	if cfg.MaxIdleConns == 0 {
 		cfg.MaxIdleConns = 256
@@ -112,6 +118,12 @@ func (c *Config) validate() error {
 	}
 	if c.SniSniffer.Timeout.Duration < 0 {
 		return fmt.Errorf("SniSniffer.Timeout must not be negative")
+	}
+	if c.ClientIdleTimeout.Duration < 0 {
+		return fmt.Errorf("ClientIdleTimeout must not be negative")
+	}
+	if c.ClientStallTimeout.Duration < 0 {
+		return fmt.Errorf("ClientStallTimeout must not be negative")
 	}
 	if len(c.Backends) == 0 {
 		return fmt.Errorf("Backends: at least one backend is required")

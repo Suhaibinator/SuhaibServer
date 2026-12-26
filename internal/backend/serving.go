@@ -77,16 +77,16 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 	b.startHTTP.Do(func() {
 		s := &backendHTTPServer{
 			server: &http.Server{
-				Handler:           b.newHTTPHandler(conn.LocalAddr()),
+				Handler:           b.limitStalls(b.newHTTPHandler(conn.LocalAddr()), nil),
 				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
+				WriteTimeout:      noWriteTimeout,
+				IdleTimeout:       b.ClientIdleTimeout,
+				ConnState:         b.connState,
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),
-		}
-		if b.metrics != nil {
-			s.server.ConnState = b.metrics.connState
 		}
 		b.httpServer = s
 		go func() {
@@ -123,11 +123,14 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, state tls.ConnectionState, prefix []byte) error {
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
+			// HTTP/2 gets here only without a remote address, which TCP always
+			// has. So limitStalls, which does nothing for HTTP/1.1, is left out.
 			server: &http.Server{
 				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
 				ConnContext:       b.plainConnectionContext,
 				ConnState:         b.plainConnState,
 				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       b.ClientIdleTimeout,
 			},
 			listener: newConnectionListener(tlsConn.LocalAddr()),
 			done:     make(chan struct{}),
@@ -310,7 +313,8 @@ func shutdownHTTPServer(ctx context.Context, s *backendHTTPServer) error {
 // matters after hijacking, when net/http no longer cancels a stalled upgrade.
 func connectionContext(base context.Context, conn net.Conn) context.Context {
 	raw := conn.(*tls.Conn).NetConn().(*trackedConn)
-	return context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
+	ctx := context.WithValue(raw.ctx, connActivityKey{}, new(connActivity))
+	return context.WithValue(ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
 }
 
 type trackedConn struct {
@@ -324,6 +328,20 @@ func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(func() { close(c.done) })
 	return err
+}
+
+func (b *Backend) connState(conn net.Conn, state http.ConnState) {
+	if state != http.StateClosed {
+		return
+	}
+	if tc, ok := conn.(*tls.Conn); ok && !tc.ConnectionState().HandshakeComplete {
+		if c, ok := tc.NetConn().(*trackedConn); ok {
+			closeAfterHandshakeError(c.Conn)
+		}
+		if b.metrics != nil {
+			b.metrics.handshakeErrors.Add(1)
+		}
+	}
 }
 
 type connectionListener struct {

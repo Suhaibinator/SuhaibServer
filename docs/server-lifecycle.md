@@ -14,13 +14,19 @@ Plain HTTP requests to any known hostname receive a permanent redirect to
 HTTPS, including when the backend uses TCP pass-through. The redirect uses the
 HTTPS listener's port (omitting 443) and preserves the escaped path and query.
 Unknown hosts receive 404, and a request target that is neither a path nor an
-HTTP URL receives 400.
+HTTP URL receives 400. This listener gives a client 10 seconds to send a request
+and 10 seconds to read the response, and closes idle connections after 30
+seconds. For the HTTPS port, see [client timeouts](configuration.md#client-timeouts).
 
 Send SIGINT or SIGTERM to the CLI, or cancel the context passed to
 `server.Run` or `server.RunWithConfigFile` in an embedding application. Both
 listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
-Allow at least this much time before forcing a process exit during deployment.
+On Linux, this includes responses over HTTP/1.1 and HTTP/2 that a slow client
+has yet to receive in full. A single client that has stopped reading is enough to
+take up all of this time. Allow at least this much time before forcing a process
+exit during deployment. `docker stop`, for example, waits only 10 seconds unless
+you set `--stop-timeout`, or `stop_grace_period` in Docker Compose.
 
 On cancellation the library returns `ctx.Err()` after shutdown. The CLI treats
 signal-driven cancellation as a successful exit. Startup and serving errors
