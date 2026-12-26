@@ -51,8 +51,8 @@ type RequestCtx struct {
 //
 // Status and Headers reflect the response sent by the proxy, including a 502
 // for an origin failure before headers, or a 504 if the origin took too long.
-// Headers lacks what the HTTP server adds or removes when it sends them, such as a
-// missing Date or Content-Length.
+// Headers does not show what the HTTP server adds or removes when it sends them,
+// such as a missing Date or the Content-Length of a 304.
 // After headers, an interrupted transfer keeps the original status and reports
 // the failure in Err. Err can wrap the cause, so use errors.Is or errors.As on it.
 type ResponseCtx struct {
