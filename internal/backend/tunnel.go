@@ -7,14 +7,19 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 )
+
+// tunnelDialTimeout is longer than healthTimeout, because there is no other
+// origin to try. It leaves time to repeat a lost packet or two.
+var tunnelDialTimeout = 10 * time.Second
 
 func tunnelTCP(client net.Conn, backendAddr string) error {
 	return tunnelTCPContext(context.Background(), client, backendAddr)
 }
 
 func tunnelTCPContext(ctx context.Context, client net.Conn, backendAddr string) error {
-	server, err := (&net.Dialer{}).DialContext(ctx, "tcp", backendAddr)
+	server, err := (&net.Dialer{Timeout: tunnelDialTimeout}).DialContext(ctx, "tcp", backendAddr)
 	if err != nil {
 		client.Close()
 		return fmt.Errorf("dial origin %s: %w", backendAddr, err)

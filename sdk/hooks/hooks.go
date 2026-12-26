@@ -50,9 +50,10 @@ type RequestCtx struct {
 // downstream network delivery. Upgraded requests complete when proxying ends.
 //
 // Status and Headers reflect the response sent by the proxy, including a 502
-// for an origin failure before headers. After headers, an interrupted transfer
-// keeps the original status and reports the failure in Err. A cancelled client
-// request can also leave the hook's context cancelled.
+// for an origin failure before headers, or a 504 if the origin took too long.
+// After headers, an interrupted transfer keeps the original status and reports
+// the failure in Err. A cancelled client request can also leave the hook's
+// context cancelled.
 type ResponseCtx struct {
 	ReqCtx  RequestCtx
 	Status  int

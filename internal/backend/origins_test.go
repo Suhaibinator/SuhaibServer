@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
@@ -67,6 +69,7 @@ func TestOriginPathRoutingKeepAlive(t *testing.T) {
 			{PathPrefix: "/api/v2", Origins: []config.OriginConfig{named("v2")}},
 		},
 	})
+	warmOrigins(b.origins.routes["/api"])
 	s := httptest.NewServer(b.ReverseProxy)
 	defer s.Close()
 	client := s.Client()
@@ -99,12 +102,22 @@ func TestOriginPathRoutingKeepAlive(t *testing.T) {
 	}
 }
 
-// Move past the cache interval without sleeping or touching a running probe.
+// Forget earlier results without sleeping or touching a running probe.
 func expireOrigins(pool *originPool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	for _, o := range pool.members {
-		o.mu.Lock()
 		o.until = time.Time{}
-		o.mu.Unlock()
+	}
+}
+
+// warmOrigins makes the rotation start with the first member. Without it, the
+// first request takes whichever member passes its check first.
+func warmOrigins(pool *originPool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, o := range pool.members {
+		o.healthy, o.until = true, time.Now().Add(time.Hour)
 	}
 }
 
@@ -157,6 +170,7 @@ func TestOriginFailureDoesNotReplayPost(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	})
 	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{broken, other}})
+	warmOrigins(b.origins.fallback)
 	for i, status := range []int{502, 201, 201} {
 		w := httptest.NewRecorder()
 		b.ReverseProxy.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("data")))
@@ -214,13 +228,16 @@ func TestOriginSharedProbe(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	cfg.HealthCheckPath = "/ready"
-	o := newOriginPool([]config.OriginConfig{cfg}).members[0]
-	results := make(chan bool, 16)
+	router := newOriginRouter(config.BackendConfig{TerminateTLS: true, Origins: []config.OriginConfig{cfg}})
+	results := make(chan error, 16)
 	for range cap(results) {
-		go func() { results <- o.available(t.Context(), http.DefaultTransport, false) }()
+		go func() {
+			_, err := router.fallback.pick(t.Context(), 0)
+			results <- err
+		}()
 	}
 	for range cap(results) {
-		require.True(t, <-results)
+		require.NoError(t, <-results)
 	}
 	require.Equal(t, int32(1), checks.Load())
 }
@@ -274,7 +291,7 @@ type controlledOrigin struct {
 }
 
 func newControlledOrigin() *controlledOrigin {
-	c := &controlledOrigin{originRouter: newOriginRouter(config.BackendConfig{Origins: []config.OriginConfig{
+	c := &controlledOrigin{originRouter: newOriginRouter(config.BackendConfig{TerminateTLS: true, Origins: []config.OriginConfig{
 		{OriginServer: "origin", OriginPort: "80", HealthCheckPath: "/ready"},
 	}})}
 	c.check = func() int { return http.StatusOK }
@@ -322,7 +339,7 @@ func TestOriginFailureRecovery(t *testing.T) {
 				if tc.wait {
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					checks := c.checks
-					c.fallback.members[0].markFailed(false) // an older request ends
+					c.fallback.markFailed(c.fallback.members[0], false) // an older request ends
 					time.Sleep(healthInterval - 1)
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					require.Equal(t, checks, c.checks, "checked again before its time")
@@ -343,13 +360,13 @@ func TestSuspectOriginSharedCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		status    int
-		meanwhile func(*origin)
+		meanwhile func(*originPool)
 		want      error
 	}{
-		{"healthy", http.StatusOK, func(*origin) {}, nil},
-		{"unhealthy", http.StatusServiceUnavailable, func(*origin) {}, errNoHealthyOrigins},
-		{"older_request_fails", http.StatusOK, func(o *origin) { o.markFailed(false) }, nil},
-		{"dial_fails", http.StatusOK, func(o *origin) { o.markFailed(true) }, errNoHealthyOrigins},
+		{"healthy", http.StatusOK, func(*originPool) {}, nil},
+		{"unhealthy", http.StatusServiceUnavailable, func(*originPool) {}, errNoHealthyOrigins},
+		{"older_request_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], false) }, nil},
+		{"dial_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], true) }, errNoHealthyOrigins},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -367,7 +384,7 @@ func TestSuspectOriginSharedCheck(t *testing.T) {
 				}
 				synctest.Wait()
 				require.Empty(t, results, "a request did not wait for the check")
-				tc.meanwhile(c.fallback.members[0])
+				tc.meanwhile(c.fallback)
 				close(finish)
 				for range cap(results) {
 					require.Equal(t, tc.want, <-results)
@@ -399,7 +416,7 @@ func TestFailedUploadLeavesOriginInService(t *testing.T) {
 		cfg.OriginScheme = scheme
 		b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{cfg}})
 		b.SetOriginTransport(origin.Client().Transport)
-		member := b.origins.fallback.members[0]
+		pool := b.origins.fallback
 		tcp, udp, roots := serveLocalBackend(t, b)
 
 		for proto, upload := range map[string]func(t *testing.T) int{
@@ -430,11 +447,11 @@ func TestFailedUploadLeavesOriginInService(t *testing.T) {
 			},
 		} {
 			t.Run(proto+"_to_"+scheme, func(t *testing.T) {
-				expireOrigins(b.origins.fallback)
+				expireOrigins(pool)
 				require.Equal(t, http.StatusBadGateway, upload(t))
-				member.mu.Lock()
-				defer member.mu.Unlock()
-				require.True(t, member.healthy)
+				pool.mu.Lock()
+				defer pool.mu.Unlock()
+				require.True(t, pool.members[0].healthy)
 			})
 		}
 	}
@@ -477,10 +494,9 @@ func (b *uploadBody) Close() error { b.closed = true; return nil }
 
 // Transports decide by the body's type and length how to frame and retry a
 // request, so watching the body for errors must not hide either.
-func TestPooledOriginPreservesBody(t *testing.T) {
-	router := warmedOriginRouter(config.OriginConfig{OriginServer: "origin-b", OriginPort: "80"})
+func TestForwardedBody(t *testing.T) {
 	var got *http.Request
-	router.transport = forwardTransport(func(r *http.Request) (*http.Response, error) {
+	b := forwardingBackend(t, func(r *http.Request) (*http.Response, error) {
 		got = r
 		if r.Body != nil {
 			defer r.Body.Close()
@@ -490,26 +506,152 @@ func TestPooledOriginPreservesBody(t *testing.T) {
 		}
 		return &http.Response{Request: r, Body: http.NoBody, StatusCode: http.StatusOK}, nil
 	})
-	for _, body := range []io.ReadCloser{nil, http.NoBody} {
-		for range router.fallback.members {
-			req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
-			req.Body = body
-			_, err := router.RoundTrip(req)
-			require.NoError(t, err)
-			require.Equal(t, body, got.Body)
-		}
+	w := httptest.NewRecorder()
+	b.serveHTTP(w, httptest.NewRequest(http.MethodPost, "/", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Nil(t, got.Body)
+	for _, removed := range []io.ReadCloser{nil, http.NoBody} { // A hook can do this.
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.Body, req.ContentLength = removed, 5
+		w := httptest.NewRecorder()
+		b.serveHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, removed, req.Body)
 	}
 	for _, length := range []int64{-1, 5} {
 		body := &uploadBody{Reader: io.MultiReader(strings.NewReader("part"), iotest.ErrReader(io.ErrClosedPipe))}
-		req := httptest.NewRequest(http.MethodPost, "http://origin-a:80/", nil)
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
 		req.Body, req.ContentLength = body, length
-		_, err := router.RoundTrip(req)
-		require.Equal(t, io.ErrClosedPipe, err, "clients and hooks see the original error")
+		w := httptest.NewRecorder()
+		b.serveHTTP(w, req)
+		require.Equal(t, http.StatusBadGateway, w.Code)
 		require.Equal(t, length, got.ContentLength)
-		require.True(t, body.closed)
-		require.Same(t, body, req.Body)
-		// HTTP/2 transports can also return it later, from the response body.
-		_, err = got.Body.Read(make([]byte, 1))
+		// HTTP/2 transports can also return the error later, from the response body.
+		_, err := req.Body.Read(make([]byte, 1))
+		require.ErrorAs(t, err, new(clientBodyError))
 		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.NoError(t, req.Body.Close())
+		require.True(t, body.closed)
+	}
+}
+
+// uploadPaths returns a backend for each way to the origin: with net/http's
+// transport, with the backend's own, and to a pool.
+func uploadPaths(t *testing.T, origin config.OriginConfig) map[string]*Backend {
+	t.Helper()
+	backends := make(map[string]*Backend)
+	for path, cfg := range map[string]config.BackendConfig{
+		"standard": {OriginServer: origin.OriginServer, OriginPort: origin.OriginPort},
+		"direct":   {OriginServer: origin.OriginServer, OriginPort: origin.OriginPort, DirectHTTPMaxIdle: 8},
+		"pool":     {Origins: []config.OriginConfig{origin}},
+	} {
+		if path == "direct" && !supportsIdleCheck {
+			continue
+		}
+		b := localHTTPBackend(t, cfg)
+		tr := &http.Transport{DialContext: dialLoopback}
+		b.SetOriginTransport(tr)
+		require.Equal(t, path == "direct", b.direct != nil)
+		t.Cleanup(tr.CloseIdleConnections)
+		t.Cleanup(b.CloseDirectConnections)
+		t.Cleanup(b.StopHealthChecks)
+		backends[path] = b
+	}
+	return backends
+}
+
+func observeUploads(b *Backend) <-chan hooks.ResponseCtx {
+	results := make(chan hooks.ResponseCtx, 1)
+	b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{
+		Name: "observer", Kind: hooks.OnRequestCompleted,
+		Handler: hooks.CompletionHook(func(_ context.Context, result hooks.ResponseCtx) error {
+			results <- result
+			return nil
+		}),
+	}}}
+	return results
+}
+
+// A client's connection can time out during its upload. The origin was not slow
+// then, so neither the client nor a completion hook must see a 504.
+func TestUploadTimeoutIsNotSlowOrigin(t *testing.T) {
+	origin := localOrigin(t, func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) })
+	for path, b := range uploadPaths(t, origin) {
+		t.Run(path, func(t *testing.T) {
+			upload := func() int {
+				w := httptest.NewRecorder()
+				b.serveHTTP(w, httptest.NewRequest(http.MethodPost, "https://one.test/", iotest.ErrReader(&quic.IdleTimeoutError{})))
+				return w.Code
+			}
+			require.Equal(t, http.StatusBadGateway, upload())
+			results := observeUploads(b)
+			require.Equal(t, http.StatusBadGateway, upload())
+			result := <-results
+			require.Equal(t, http.StatusBadGateway, result.Status)
+			require.ErrorAs(t, result.Err, new(*quic.IdleTimeoutError))
+		})
+	}
+}
+
+// An application's request hook can put its own reader around the body, for
+// example to limit the size or the time of an upload. When that ends the upload,
+// the origin did nothing wrong either.
+func TestUploadEndedByHook(t *testing.T) {
+	origin := localOrigin(t, func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) })
+	for _, observed := range []bool{false, true} {
+		for path, b := range uploadPaths(t, origin) {
+			reasons := make(chan error, 1)
+			b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{
+				Name: "limit", Kind: hooks.OnRequestReceived,
+				Handler: hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
+					rc.Req.Body = &uploadBody{Reader: io.MultiReader(io.LimitReader(rc.Req.Body, 3), iotest.ErrReader(<-reasons))}
+					return nil
+				}),
+			}}}
+			var results <-chan hooks.ResponseCtx
+			if observed {
+				results = observeUploads(b)
+			}
+			tcp, udp, roots := serveLocalBackend(t, b)
+			cfg := &tls.Config{RootCAs: roots, ServerName: "one.test"}
+			h1, h2 := &http.Transport{TLSClientConfig: cfg.Clone()}, &http.Transport{TLSClientConfig: cfg.Clone(), ForceAttemptHTTP2: true}
+			h3 := &http3.Transport{TLSClientConfig: cfg.Clone()}
+			t.Cleanup(h1.CloseIdleConnections)
+			t.Cleanup(h2.CloseIdleConnections)
+			t.Cleanup(func() { h3.Close() })
+			for proto, client := range map[string]struct {
+				http.RoundTripper
+				addr string
+			}{"HTTP/1.1": {h1, tcp}, "HTTP/2.0": {h2, tcp}, "HTTP/3.0": {h3, udp}} {
+				t.Run(fmt.Sprintf("%s/%s/observed=%t", path, proto, observed), func(t *testing.T) {
+					for _, reason := range []error{&http.MaxBytesError{Limit: 3}, os.ErrDeadlineExceeded} {
+						if b.origins != nil {
+							warmOrigins(b.origins.fallback)
+						}
+						reasons <- reason
+						req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+client.addr, strings.NewReader("too long"))
+						require.NoError(t, err)
+						resp, err := client.RoundTrip(req)
+						require.NoError(t, err)
+						resp.Body.Close()
+						require.Equal(t, proto, resp.Proto)
+						require.Equal(t, http.StatusBadGateway, resp.StatusCode, reason)
+						if observed {
+							result := <-results
+							require.Equal(t, http.StatusBadGateway, result.Status, reason)
+							require.ErrorIs(t, result.Err, reason)
+							require.ErrorAs(t, result.Err, new(clientBodyError))
+						}
+						if b.origins != nil {
+							pool := b.origins.fallback
+							pool.mu.Lock()
+							healthy := pool.members[0].healthy
+							pool.mu.Unlock()
+							require.True(t, healthy, "%v: the origin is set aside", reason)
+						}
+					}
+				})
+			}
+		}
 	}
 }

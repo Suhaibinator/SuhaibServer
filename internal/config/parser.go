@@ -73,6 +73,10 @@ type Config struct {
 	ClientIdleTimeout  Duration `yaml:"ClientIdleTimeout" json:"ClientIdleTimeout"`
 	ClientStallTimeout Duration `yaml:"ClientStallTimeout" json:"ClientStallTimeout"`
 
+	// OriginResponseTimeout limits the time from sending a request to getting the
+	// response header. Origins may pause later on for any time. Zero means no limit.
+	OriginResponseTimeout Duration `yaml:"OriginResponseTimeout" json:"OriginResponseTimeout"`
+
 	SniSniffer SniSnifferConfig `yaml:"SniSniffer" json:"SniSniffer"`
 	Backends   []BackendConfig  `yaml:"Backends"   json:"Backends"`
 	HttpsPort  string           `yaml:"HttpsPort"       json:"HttpsPort"`

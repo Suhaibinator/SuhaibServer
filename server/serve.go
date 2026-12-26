@@ -44,8 +44,8 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 		reusePort: cfg.ReusePort,
 	}
 	trusted, _ := cfg.TrustedProxyPrefixes() // Prepared has checked them.
-	// Clone the standard transport to retain its dial, proxy and HTTP/2
-	// settings. A custom RoundTripper installed by an embedder stays caller-owned.
+	// Clone the standard transport to retain its dial and HTTP/2 settings. A
+	// custom RoundTripper installed by an embedder stays caller-owned.
 	base, _ := http.DefaultTransport.(*http.Transport)
 	for _, b := range backends {
 		b.AdvertiseHTTP3 = cfg.HTTP3 && b.TerminateTLS
@@ -59,6 +59,11 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 			routes.transport = base.Clone()
 			routes.transport.MaxIdleConns = cfg.MaxIdleConns
 			routes.transport.MaxIdleConnsPerHost = cfg.MaxIdleConnsPerHost
+			routes.transport.Proxy = backend.OriginProxy(base.Proxy)
+			// Without the option, keep a timeout that an embedder has set.
+			if d := cfg.OriginResponseTimeout.Duration; d > 0 {
+				routes.transport.ResponseHeaderTimeout = d
+			}
 		}
 		b.SetOriginTransport(routes.transport)
 	}
@@ -86,6 +91,7 @@ func (r *staticRoutes) shutdown(ctx context.Context, http3Done <-chan struct{}) 
 		<-http3Done
 	}
 	for _, b := range r.backends {
+		b.StopHealthChecks()
 		b.CloseDirectConnections()
 	}
 	if r.transport != nil {
