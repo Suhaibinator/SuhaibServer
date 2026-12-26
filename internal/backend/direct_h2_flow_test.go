@@ -1089,11 +1089,8 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 	}
 }
 
-// Streams add to the pending output strictly in turn, also when one is woken for
-// another reason. In each pass, every kind of output has its own room, but while
-// short pieces wait, the others have room for only one frame.
-func TestDirectH2StreamsTakeTurns(t *testing.T) {
-	const streams, passes = 23, 20 // Not all have a turn in each pass.
+// newTestWriter returns a connection that only the test uses. What it writes is lost.
+func newTestWriter(t *testing.T) *directH2Conn {
 	host, port := startHTTPOrigin(t, echoRequest)
 	conns := make(chan *refillConn, 1)
 	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
@@ -1111,6 +1108,95 @@ func TestDirectH2StreamsTakeTurns(t *testing.T) {
 	})
 	discard := func() {}
 	rc.refill.Store(&discard)
+	return sc
+}
+
+// The output buffer must be used again, also if all kinds of output fill their room.
+func TestDirectH2OutputBufferIsKept(t *testing.T) {
+	sc := newTestWriter(t)
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.flushing = true // The test writes.
+	st := addTestStreamLocked(sc, 1001)
+	for range 10 {
+		for kind, size := range [h2Kinds]int{h2Short: h2DataChunk - 1, h2Part: h2DataChunk - 1, h2Full: h2DataChunk} {
+			st.sent, st.next = h2StartBytes, size
+			if kind == h2Short {
+				st.sent = -1 << 30 // the start of a response
+			}
+			for sc.hasRoomLocked(st) {
+				sc.appendDataLocked(st, make([]byte, size), false)
+			}
+		}
+		pending := len(sc.wbuf)
+		sc.writePassLocked(nil, 0, false)
+		require.NotZero(t, cap(sc.wspare), "after %d bytes, the buffer is made again", pending)
+	}
+	sc.flushing = false
+}
+
+// While short pieces wait, others have room for only one frame. Once the last one
+// has its place, they must learn that they have all of their room again.
+func TestDirectH2RoomAfterShortPieces(t *testing.T) {
+	sc := newTestWriter(t)
+	sc.mu.Lock()
+	sc.flushing = true // The test writes.
+	sc.pendingOutput = h2NoRoom
+	sc.mu.Unlock()
+	var wg sync.WaitGroup
+	defer func() {
+		sc.closeConn()
+		wg.Wait()
+	}()
+	write := func(id uint32, size int, once bool) {
+		wg.Go(func() {
+			sc.mu.Lock()
+			defer sc.mu.Unlock()
+			st := addTestStreamLocked(sc, id)
+			st.next = size
+			for sc.waitRoomLocked(st) == nil {
+				sc.appendDataLocked(st, make([]byte, size), false)
+				if once {
+					break
+				}
+			}
+		})
+	}
+	waiting := func(kind, n int) {
+		eventually(t, "the streams to wait", func() bool {
+			sc.mu.Lock()
+			defer sc.mu.Unlock()
+			return len(sc.roomWait[kind]) == n
+		})
+	}
+	const large = 6
+	for i := range uint32(large) {
+		write(1001+2*i, h2DataChunk, false)
+	}
+	waiting(h2Full, large)
+	for i := range uint32(20) {
+		sc.mu.Lock()
+		sc.pendingOutput[h2Short] = h2MaxPendingWrite
+		sc.mu.Unlock()
+		write(2001+2*i, h2ShortPiece, true)
+		waiting(h2Short, 1)
+		sc.mu.Lock()
+		sc.writePassLocked(nil, 0, false)
+		sc.mu.Unlock()
+		eventually(t, "large pieces to use all of their room", func() bool {
+			sc.mu.Lock()
+			defer sc.mu.Unlock()
+			return sc.pendingOutput[h2Full] >= h2MaxPendingWrite
+		})
+	}
+}
+
+// Streams add to the pending output strictly in turn, also when one is woken for
+// another reason. In each pass, every kind of output has its own room, but while
+// short pieces wait, the others have room for only one frame.
+func TestDirectH2StreamsTakeTurns(t *testing.T) {
+	const streams, passes = 23, 20 // Not all have a turn in each pass.
+	sc := newTestWriter(t)
 
 	sc.mu.Lock()
 	sc.flushing = true // The test writes.
