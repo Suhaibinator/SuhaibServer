@@ -681,13 +681,64 @@ func TestUploadEndedByHook(t *testing.T) {
 // Once the completion hooks run, the body belongs to the server again.
 func TestClientBodyEnd(t *testing.T) {
 	for _, all := range []bool{true, false} {
-		b := &clientBody{ReadCloser: io.NopCloser(strings.NewReader("body")), length: -1}
+		inner := &countedBody{Reader: strings.NewReader("body")}
+		b := &clientBody{ReadCloser: inner, length: -1}
+		want := http.ErrBodyReadAfterClose
 		if all {
 			_, err := io.ReadAll(b)
 			require.NoError(t, err)
+			want = io.EOF
 		}
 		require.Equal(t, all, b.end())
+		reads := inner.reads
 		_, err := b.Read(make([]byte, 1))
-		require.ErrorIs(t, err, http.ErrBodyReadAfterClose)
+		require.ErrorIs(t, err, want)
+		require.Equal(t, reads, inner.reads)
+	}
+}
+
+type countedBody struct {
+	io.Reader
+	reads int
+}
+
+func (b *countedBody) Read(p []byte) (int, error) { b.reads++; return b.Reader.Read(p) }
+func (b *countedBody) Close() error               { return nil }
+
+// Go's transport reads once more after the last byte of a body with a known
+// length. By then, the origin may have answered and the server closed the body.
+func TestUploadClosedAfterLastByte(t *testing.T) {
+	for name, last := range map[string]error{"end with data": io.EOF, "end later": nil} {
+		t.Run(name, func(t *testing.T) {
+			answered, rest := make(chan struct{}), make(chan struct{})
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, "first ")
+				_ = http.NewResponseController(w).Flush()
+				<-rest
+				_, _ = io.WriteString(w, "second")
+			}))
+			defer origin.Close()
+			reads := 0
+			body := readerFunc(func(p []byte) (int, error) {
+				if reads++; reads == 1 {
+					return copy(p, "body"), last
+				}
+				<-answered
+				return 0, http.ErrBodyReadAfterClose
+			})
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin.URL, &clientBody{ReadCloser: io.NopCloser(body), length: 4})
+			require.NoError(t, err)
+			req.ContentLength = 4
+			resp, err := origin.Client().Transport.RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			close(answered)
+			time.Sleep(50 * time.Millisecond) // for the transport to see the error
+			close(rest)
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "first second", string(got))
+		})
 	}
 }

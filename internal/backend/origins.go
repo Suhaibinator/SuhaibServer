@@ -274,6 +274,11 @@ type clientBodyError struct{ error }
 func (b *clientBody) Read(p []byte) (int, error) {
 	b.reading.Lock()
 	defer b.reading.Unlock()
+	// Go's transport reads once more after the last byte. The origin may have
+	// answered by then, and the server closes the body before it sends the answer.
+	if b.ended {
+		return 0, io.EOF
+	}
 	if b.closed.Load() {
 		if failure := b.failure.Load(); failure != nil {
 			return 0, *failure
@@ -282,6 +287,9 @@ func (b *clientBody) Read(p []byte) (int, error) {
 	}
 	n, err := b.ReadCloser.Read(p)
 	b.read += int64(n)
+	if err == http.ErrBodyReadAfterClose && b.read == b.length {
+		err = io.EOF
+	}
 	if b.length >= 0 {
 		// The servers check this, but a request hook can have replaced the body.
 		if err == io.EOF && b.read < b.length {
