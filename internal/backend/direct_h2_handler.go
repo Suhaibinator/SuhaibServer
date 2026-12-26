@@ -289,10 +289,13 @@ func (c *directH2Conn) serveReceived(st *h2Stream, oc *directConn, limit int64) 
 	proxy := *c.b.ReverseProxy
 	proxy.Director = func(*http.Request) {}
 	proxy.Transport = receivedResponse{resp}
-	c.runHandler(st, rw, req, proxy.ServeHTTP)
+	c.runHandler(st, rw, req, func(w http.ResponseWriter, r *http.Request) {
+		proxy.ServeHTTP(originWriter{w}, r)
+	})
 }
 
 func handleH2HeaderListTooLong(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusRequestHeaderFieldsTooLarge)
 	_, _ = io.WriteString(w, "<h1>HTTP Error 431</h1><p>Request Header Field(s) Too Large</p>")
 }
@@ -333,8 +336,8 @@ func (c *directH2Conn) write100Continue(st *h2Stream) {
 
 // writeHeaderBlock encodes a response or trailer header block the way
 // x/net/http2 does: :status, then fields sorted by key, then the computed
-// content-type, content-length and date.
-func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header, keys []string, endStream bool, ctype, clen, date string) error {
+// content-length and date.
+func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header, keys []string, endStream bool, clen, date string) error {
 	var blk []byte
 	if status != 0 {
 		blk = appendHpackStatus(blk, status)
@@ -355,9 +358,6 @@ func (c *directH2Conn) writeHeaderBlock(st *h2Stream, status int, h http.Header,
 			}
 			blk = appendHpackFieldS(blk, lk, v)
 		}
-	}
-	if ctype != "" {
-		blk = appendHpackFieldS(blk, "content-type", ctype)
 	}
 	if clen != "" {
 		blk = appendHpackFieldS(blk, "content-length", clen)
@@ -386,8 +386,8 @@ func lowerASCIIHeader(s string) (string, bool) {
 const h2HandlerChunkSize = 4 << 10
 
 // h2ResponseWriter is the http.ResponseWriter for handler-path streams. Its
-// buffering, Content-Length, sniffing, Date and trailer rules follow
-// x/net/http2's responseWriterState.
+// buffering, Content-Length, Date and trailer rules follow x/net/http2's
+// responseWriterState. It does not guess a Content-Type.
 type h2ResponseWriter struct {
 	c      *directH2Conn
 	st     *h2Stream
@@ -429,7 +429,7 @@ func (w *h2ResponseWriter) WriteHeader(code int) {
 			h.Del("Content-Length")
 			h.Del("Transfer-Encoding")
 		}
-		_ = w.c.writeHeaderBlock(w.st, code, h, nil, w.done && len(w.trailers) == 0, "", "", "")
+		_ = w.c.writeHeaderBlock(w.st, code, h, nil, w.done && len(w.trailers) == 0, "", "")
 		return
 	}
 	w.wroteHeader = true
@@ -539,7 +539,7 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 	}
 	if !w.sentHeader {
 		w.sentHeader = true
-		var ctype, clen string
+		var clen string
 		if clen = w.snapHeader.Get("Content-Length"); clen != "" {
 			w.snapHeader.Del("Content-Length")
 			if cl, err := strconv.ParseUint(clen, 10, 63); err == nil {
@@ -551,10 +551,6 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 		_, hasContentLength := w.snapHeader["Content-Length"]
 		if !hasContentLength && clen == "" && w.done && bodyAllowedForStatus(w.status) && (len(p) > 0 || !w.isHEAD) {
 			clen = strconv.Itoa(len(p))
-		}
-		_, hasContentType := w.snapHeader["Content-Type"]
-		if w.snapHeader.Get("Content-Encoding") == "" && !hasContentType && bodyAllowedForStatus(w.status) && len(p) > 0 {
-			ctype = http.DetectContentType(p)
 		}
 		var date string
 		if _, ok := w.snapHeader["Date"]; !ok {
@@ -575,7 +571,7 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 			}
 		}
 		endStream := (w.done && len(w.trailers) == 0 && len(p) == 0) || w.isHEAD
-		if err := w.c.writeHeaderBlock(w.st, w.status, w.snapHeader, nil, endStream, ctype, clen, date); err != nil {
+		if err := w.c.writeHeaderBlock(w.st, w.status, w.snapHeader, nil, endStream, clen, date); err != nil {
 			return 0, err
 		}
 		if endStream {
@@ -604,7 +600,7 @@ func (w *h2ResponseWriter) writeChunk(p []byte) (int, error) {
 			slices.Sort(w.trailers)
 			w.trailers = slices.Compact(w.trailers)
 		}
-		return len(p), w.c.writeHeaderBlock(w.st, 0, w.handlerHeader, w.trailers, true, "", "", "")
+		return len(p), w.c.writeHeaderBlock(w.st, 0, w.handlerHeader, w.trailers, true, "", "")
 	}
 	return len(p), nil
 }

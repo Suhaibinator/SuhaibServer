@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
@@ -72,11 +73,18 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, sent, reqCt
 		if !withHooks {
 			return nil
 		}
-		result.Headers = resp.Header.Clone()
-		// A protocol upgrade requires the original bidirectional stream.
 		if resp.StatusCode != http.StatusSwitchingProtocols {
 			resp.Body = &observedBody{resp.Body, &result}
+			return nil
 		}
+		// A protocol upgrade requires the original bidirectional stream, and
+		// ReverseProxy writes its header without calling WriteHeader.
+		result.Headers = w.Header().Clone()
+		for name, values := range resp.Header {
+			result.Headers[name] = append(result.Headers[name], values...)
+		}
+		delete(result.Headers, "Content-Length") // Response.Write leaves these out.
+		delete(result.Headers, "Trailer")
 		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -86,9 +94,6 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, sent, reqCt
 		}
 		result.Status = proxyErrorStatus(r, err)
 		b.writeProxyError(w, r, err)
-		if withHooks {
-			result.Headers = w.Header().Clone()
-		}
 	}
 
 	finished := false
@@ -109,7 +114,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, sent, reqCt
 	if withHooks {
 		w = &observedWriter{w, &result}
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(originWriter{w}, r)
 	finished = true
 }
 
@@ -228,6 +233,16 @@ type observedWriter struct {
 
 // Unwrap lets http.ResponseController flush or hijack the original writer.
 func (w *observedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// WriteHeader notes the header that the client gets, not the one of the origin.
+func (w *observedWriter) WriteHeader(status int) {
+	if status >= http.StatusOK {
+		w.result.Headers = w.Header().Clone()
+		// A key without values only keeps the server from adding that header.
+		maps.DeleteFunc(w.result.Headers, func(_ string, values []string) bool { return len(values) == 0 })
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
 
 func (w *observedWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)

@@ -29,7 +29,15 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 	hasAcceptEncoding, trusted := false, b.trusts(ip)
 	for name, values := range r.Header {
 		switch name {
-		case "Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+		case "Connection":
+			for _, v := range values {
+				if !onlyKeepAliveTokens([]byte(v)) {
+					return false
+				}
+			}
+		case "Keep-Alive":
+			// Like Connection, it is left out of the origin's request.
+		case "Proxy-Connection", "Proxy-Authenticate",
 			"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
 			return false
 		case "Accept-Encoding":
@@ -76,7 +84,7 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 		proxy := *p
 		proxy.Director = func(*http.Request) {}
 		proxy.Transport = receivedResponse{resp}
-		proxy.ServeHTTP(w, r)
+		proxy.ServeHTTP(originWriter{w}, r)
 		return true
 	}
 
@@ -107,6 +115,8 @@ func (s *directRequest) prepareOutRequest(r *http.Request, ip string, director f
 	out.Header["X-Forwarded-Proto"] = s.values[1:2:2]
 	out.Header["X-Forwarded-Host"] = s.values[2:3:3]
 	director(out)
+	delete(out.Header, "Connection")
+	delete(out.Header, "Keep-Alive")
 	out.Header["X-Forwarded-For"] = s.values[:1:1]
 	if _, present := out.Header["User-Agent"]; !present {
 		out.Header["User-Agent"] = s.values[3:]
@@ -138,7 +148,7 @@ func (s *directRequest) writeResponse(resp *http.Response) error {
 			}
 		}
 	}
-	s.w.WriteHeader(resp.StatusCode)
+	s.WriteHeader(resp.StatusCode)
 	if resp.Body == http.NoBody {
 		return nil
 	}
@@ -201,9 +211,14 @@ func (s *directRequest) informational(code int, header textproto.MIMEHeader) err
 			h.Add(name, v)
 		}
 	}
-	s.w.WriteHeader(code)
+	s.WriteHeader(code)
 	clear(h)
 	return nil
+}
+
+func (s *directRequest) WriteHeader(status int) {
+	cleanOriginHeader(s.w.Header(), status)
+	s.w.WriteHeader(status)
 }
 
 // Hide ReaderFrom so the server uses our copy buffer. Do not expose

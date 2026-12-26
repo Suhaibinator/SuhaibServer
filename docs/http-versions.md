@@ -30,6 +30,8 @@ The TLS name decides which client certificates and hooks apply, but the origin s
 
 The proxy negotiates the origin protocol independently. An `http` origin receives HTTP/1.1. With `https`, the default Go transport can negotiate HTTP/2 with an origin that advertises `h2`, or use HTTP/1.1. For example, a client can send HTTP/1.0 and receive an HTTP/1.0 response even when the proxy uses HTTP/2 upstream.
 
+If a response of the origin has no `Content-Type`, neither has the one that the client gets. The proxy does not guess a type, and with `X-Content-Type-Options: nosniff` browsers do not either. It removes `Content-Length` from informational (1xx) and 204 responses, where HTTP does not allow it.
+
 With `TerminateTLS: false`, the proxy relays the TCP stream after SNI routing. The client and origin negotiate TLS and HTTP directly. The proxy cannot inspect these HTTP requests or apply per-path rules.
 
 ## Why HTTP/0.9 is excluded

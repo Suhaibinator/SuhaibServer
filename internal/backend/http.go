@@ -86,7 +86,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		markUpload(r)
 		b.setForwardingHeaders(r, remoteIP)
-		b.forward(w, r)
+		b.forward(originWriter{w}, r)
 		return
 	}
 	b.serveHTTPFull(w, r)
@@ -191,7 +191,7 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 
 	markUpload(r) // after the hooks, which can replace the body
 	if !observe {
-		b.forward(w, r)
+		b.forward(originWriter{w}, r)
 		return
 	}
 	b.serveProxy(w, r, sent, reqCtx, start)
