@@ -31,6 +31,34 @@ validation. The manager stores account keys, certificates and private keys in
 a subdirectory for each hostname. Restrict access to the service account,
 retain the storage across restarts and run one instance per managed hostname.
 Configuration validation does not contact the CA or test public reachability.
+It does check whether the current user can read and write the storage, so run it
+as the user of the server.
+
+## Storage in a container
+
+The Docker image runs as UID and GID 65532, which must own the storage. Mount a
+named volume at the path of the example above. If the volume is new, Docker takes
+the owner from the image.
+
+```sh
+docker run -d --name suhaibserver --stop-timeout 35 -p 80:80 -p 443:443 \
+  -v suhaibserver-acme:/var/lib/suhaibserver/acme \
+  -v "$PWD/config:/etc/suhaibserver:ro" \
+  ghcr.io/suhaibinator/suhaibserver:latest
+```
+
+A volume that an earlier version of the image has used belongs to root. So does a
+new volume at another path. Stop the server and change the owner once.
+
+```sh
+docker run --rm -v suhaibserver-acme:/acme alpine chown -R 65532:65532 /acme
+```
+
+For a directory of the host, run `chown -R 65532:65532` on it. Leave the modes as
+they are. The files contain private keys and are only for the server. See
+[file permissions](docker.md#file-permissions) for other files.
+
+## Renewal
 
 The manager renews certificates in the background. New handshakes use a
 successfully renewed certificate automatically. Existing connections continue

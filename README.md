@@ -95,9 +95,23 @@ By default the server listens on ports 80 and 443. If those ports are unavailabl
 
 ### Run with Docker
 
-Run either example from the directory containing your edited `config.yaml`. Set `CERTS_DIR` to the absolute path of your certificate directory on the host. Use a service name or IP reachable from the container for `OriginServer`. Inside a container, `127.0.0.1` refers to that container.
+Put your edited `config.yaml` into a directory of its own, `config` in these examples, and run them from the directory above it. Mount the directory and not the file, because a container does not notice when a mounted file is [replaced](docs/docker.md#configuration-directory). Set `CERTS_DIR` to the absolute path of your certificate directory on the host. Use a service name or IP reachable from the container for `OriginServer`. Inside a container, `127.0.0.1` refers to that container.
 
-The image starts SuhaibServer with `/etc/suhaibserver/config.yaml` by default. Publish port 443 for TLS and port 80 for HTTP redirects. Omit `-p 80:80` if another service handles redirects.
+The image starts SuhaibServer with `/etc/suhaibserver/config.yaml` by default. Publish port 443 for TLS and port 80 for HTTP redirects. Omit `-p 80:80` if another service handles redirects. `--stop-timeout 35` leaves connections the 30 seconds that they have to finish when the server stops.
+
+#### Access to private keys
+
+The image does not run as root. Its user has the UID and GID 65532 and must be able to read your private keys. Give access to that group on the host, for each key that your configuration names, and do not make the keys readable by everyone.
+
+```bash
+CERTS_DIR=/etc/nginx/ssl
+sudo chgrp 65532 "$CERTS_DIR/example.com.key"
+sudo chmod 640 "$CERTS_DIR/example.com.key"
+```
+
+If another program needs the group that the keys have now, or if the directory itself is closed to other users, see [file permissions](docs/docker.md#file-permissions). A renewed key needs the same access [again](docs/reload.md#replace-certificates). Storage for [automatic certificates](docs/acme.md#storage-in-a-container) must belong to UID 65532.
+
+**Earlier images ran as root.** If you have used one, [prepare the upgrade](docs/docker.md#upgrade-from-an-image-that-ran-as-root) before you start a newer one. Otherwise, the server may not start. Its error names the file that it cannot use.
 
 #### Published image
 
@@ -106,10 +120,10 @@ The published build targets Linux/AMD64. On ARM hosts, build the image locally o
 ```bash
 CERTS_DIR=/etc/nginx/ssl
 docker pull ghcr.io/suhaibinator/suhaibserver:latest
-docker run -d \
+docker run -d --name suhaibserver --stop-timeout 35 \
   -p 80:80 -p 443:443 \
   -v "$CERTS_DIR:/etc/certs:ro" \
-  -v "$PWD/config.yaml:/etc/suhaibserver/config.yaml:ro" \
+  -v "$PWD/config:/etc/suhaibserver:ro" \
   ghcr.io/suhaibinator/suhaibserver:latest
 ```
 
@@ -120,18 +134,21 @@ Run these commands from the repository root.
 ```bash
 CERTS_DIR=/etc/nginx/ssl
 docker build -t my-suhaibserver .
-docker run -d \
+docker run -d --name suhaibserver --stop-timeout 35 \
   -p 80:80 -p 443:443 \
   -v "$CERTS_DIR:/etc/certs:ro" \
-  -v "$PWD/config.yaml:/etc/suhaibserver/config.yaml:ro" \
+  -v "$PWD/config:/etc/suhaibserver:ro" \
   my-suhaibserver:latest
 ```
 
 #### Docker Compose
 
-[docker-compose.yaml](docker-compose.yaml) uses the published image and mounts the shipped example. Change `configs.suhaibserver_config.file` to `./config.yaml` to use your edited copy, and adjust the certificate volume if needed.
+[docker-compose.yaml](docker-compose.yaml) uses the published image and mounts the directory `config` next to it. Adjust the certificate volume if needed.
 
 ```bash
+mkdir -p config
+cp config.example.yaml config/config.yaml
+# Edit config/config.yaml before starting.
 docker compose up -d
 ```
 

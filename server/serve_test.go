@@ -66,12 +66,22 @@ func TestRedirectRefusesInvalidTargets(t *testing.T) {
 
 func lifecycleListener(t *testing.T) net.Listener {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		// HTTP/3 uses the UDP port with the same number, which may be taken.
+		udp, err := net.ListenPacket("udp", ln.Addr().String())
+		if errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
+		if err == nil {
+			udp.Close()
+		}
+		return ln
 	}
-	t.Cleanup(func() { ln.Close() })
-	return ln
 }
 
 func TestRunBindFailure(t *testing.T) {

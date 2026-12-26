@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"reflect"
 	"sync"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/backend"
@@ -112,7 +113,7 @@ func checkRestartRequired(old, candidate *Config) error {
 	if err := checkACMEFields(old, candidate); err != nil {
 		return err
 	}
-	if old.HttpPort != candidate.HttpPort || old.HttpsPort != candidate.HttpsPort || old.LogLevel != candidate.LogLevel {
+	if old.HttpPort != candidate.HttpPort || old.HttpsPort != candidate.HttpsPort || parseLogLevel(old) != parseLogLevel(candidate) {
 		return errors.New("changing HttpPort, HttpsPort or LogLevel requires a restart")
 	}
 	return nil
@@ -141,10 +142,24 @@ func (r *reloadableRoutes) reload(initial *Config, path string) error {
 	}
 	next.SetMetrics(old.Metrics())
 	reuseACME(cfg, old, next)
+	// The same name can be written in several ways.
+	before := make(map[string]*backend.Backend, len(old.backends))
+	for host, b := range old.backends {
+		name, _ := config.NormalizeBackendHostname(host)
+		before[name] = b
+	}
+	for host, b := range next.backends {
+		name, _ := config.NormalizeBackendHostname(host)
+		if same := before[name]; same != nil {
+			b.ReuseTicketKeys(same)
+		}
+	}
 	r.current = next
 	r.refs[next] = 1
 	r.mu.Unlock()
 	r.release(old)
+	// After an edit, no change means that this is not the edited file.
+	zap.L().Info("Configuration reloaded", zap.Bool("settingsChanged", !reflect.DeepEqual(old.cfg, next.cfg)))
 	return nil
 }
 
@@ -164,8 +179,6 @@ func (r *reloadableRoutes) watch(ctx context.Context, cfg *Config, path string, 
 				}
 				if err := r.reload(cfg, path); err != nil {
 					zap.S().Errorf("Configuration reload failed, keeping previous routes: %v", err)
-				} else {
-					zap.S().Info("Configuration reloaded")
 				}
 			}
 		}

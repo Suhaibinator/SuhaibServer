@@ -1,11 +1,15 @@
 package backend
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"os"
+	"reflect"
+	"slices"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"go.uber.org/zap"
 )
 
@@ -20,7 +24,7 @@ func (b *Backend) buildInboundTLSConfig(mtlsEnabled bool) (*tls.Config, error) {
 
 	cert, err := tls.LoadX509KeyPair(b.TLSCertFile, b.TLSKeyFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load key pair %s and %s: %w", b.TLSCertFile, b.TLSKeyFile, err)
+		return nil, fmt.Errorf("failed to load key pair %s and %s: %w", b.TLSCertFile, b.TLSKeyFile, config.ExplainPermission(err, config.NeedsRead))
 	}
 	zap.L().Debug("Loaded X509 key pair successfully.")
 
@@ -40,7 +44,7 @@ func (b *Backend) configureClientAuth(tlsCfg *tls.Config, mtlsEnabled bool) erro
 		)
 		pool, err := loadCertPool(b.RootCAFile)
 		if err != nil {
-			return fmt.Errorf("could not load root CA file: %w", err)
+			return fmt.Errorf("could not load root CA file: %w", config.ExplainPermission(err, config.NeedsRead))
 		}
 
 		tlsCfg.ClientCAs = pool
@@ -70,4 +74,31 @@ func loadCertPool(caFile string) (*x509.CertPool, error) {
 
 	zap.L().Debug("Exiting loadCertPool with success", zap.String("caFile", caFile))
 	return pool, nil
+}
+
+// setTicketKeys makes the backend issue and accept TLS session tickets with the
+// keys of holder, which rotates them. Copies of the TLS config share them, while
+// keys of their own would be lost with a reload.
+func (b *Backend) setTicketKeys(holder *tls.Config) {
+	b.ticketKeys = holder
+	b.InboundTLSConfig.WrapSession = holder.EncryptTicket
+	b.InboundTLSConfig.UnwrapSession = holder.DecryptTicket
+}
+
+// ReuseTicketKeys lets clients resume TLS sessions that they have with old, the
+// same host before a reload. A ticket stands for the certificates that both sides
+// have checked, so this does nothing if anything about them is different now.
+func (b *Backend) ReuseTicketKeys(old *Backend) {
+	if b.InboundTLSConfig == nil || old.InboundTLSConfig == nil {
+		return
+	}
+	now, before := b.InboundTLSConfig, old.InboundTLSConfig
+	// With ACME, there are none here, and a reload keeps the certificate manager.
+	sameCertificate := slices.EqualFunc(now.Certificates, before.Certificates, func(x, y tls.Certificate) bool {
+		return slices.EqualFunc(x.Certificate, y.Certificate, bytes.Equal)
+	})
+	if sameCertificate && now.ClientAuth == before.ClientAuth && now.ClientCAs.Equal(before.ClientCAs) &&
+		reflect.DeepEqual(b.mtlsPolicy, old.mtlsPolicy) {
+		b.setTicketKeys(old.ticketKeys)
+	}
 }

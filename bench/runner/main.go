@@ -643,10 +643,13 @@ func waitReady(targets []string) {
 			if err == nil && string(out) == "200" {
 				break
 			}
-			if time.Now().After(deadline) {
+			if ctx.Err() != nil || time.Now().After(deadline) {
 				fatal("%s not ready: %s %v", t, out, err)
 			}
-			time.Sleep(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 	}
 }
