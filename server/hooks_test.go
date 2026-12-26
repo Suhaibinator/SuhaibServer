@@ -81,6 +81,56 @@ func TestShutdownEndsCompletionHooks(t *testing.T) {
 	<-canceled
 }
 
+// Beyond a limit, clients wait for completion hooks. A shutdown waits for HTTP/3
+// requests first, so these must not wait for hooks that only the shutdown ends.
+func TestShutdownEndsHooksThatClientsWaitFor(t *testing.T) {
+	t.Cleanup(hooks.ResetRegistryForTesting)
+	started, giveUp := make(chan struct{}), make(chan struct{})
+	require.NoError(t, hooks.Register(hooks.Registration{
+		Name: "stuck", Kind: hooks.OnRequestCompleted,
+		Handler: hooks.CompletionHook(func(ctx context.Context, _ hooks.ResponseCtx) error {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+			case <-giveUp:
+			}
+			return ctx.Err()
+		}),
+	}))
+	p := startPolicyProxy(t, []HookConfig{{Name: "stuck", Kind: hooks.OnRequestCompleted}},
+		BackendConfig{Hostname: "stuck.test", Hooks: BackendHooks{OnRequestCompleted: []string{"stuck"}}})
+	tr := p.transport(t, "stuck.test", "h3")
+	done := make(chan struct{})
+	for held := false; !held; {
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			p.send(t, tr, "stuck.test", "GET", "/")
+		}()
+		<-started
+		select {
+		case <-ended:
+		case <-time.After(500 * time.Millisecond):
+			held = true
+			go func() { <-ended; close(done) }()
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		_ = p.routes.shutdown(ctx, done)
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Error("the shutdown waits for a hook that waits for the shutdown")
+	}
+	close(giveUp)
+	<-done
+}
+
 // auditedProxy runs a completion hook for host audit.test, and reloads.
 type auditedProxy struct {
 	*policyProxy
