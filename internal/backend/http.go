@@ -13,6 +13,7 @@ import (
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"go.uber.org/zap"
+	"golang.org/x/net/http/httpguts"
 )
 
 // ValidRequestTarget reports whether r asks for a path, for an http or https
@@ -42,9 +43,27 @@ func (b *Backend) servesDirectly() bool {
 		len(b.hookPlan.Request) == 0 && len(b.hookPlan.Completion) == 0
 }
 
+// canForward reports whether ReverseProxy and Go's transport take the request.
+// Their errors would look like failures of the origin.
+func canForward(r *http.Request) bool {
+	if r.Method == http.MethodConnect || !httpguts.ValidHeaderFieldName(r.Method) {
+		return false
+	}
+	for name := range r.Trailer {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ValidRequestTarget(r) {
 		http.Error(w, "invalid request target", http.StatusBadRequest)
+		return
+	}
+	if !canForward(r) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
 	if r.URL.Path == "" {

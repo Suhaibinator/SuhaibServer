@@ -174,6 +174,9 @@ func TestDirectH2RequestHeaderSize(t *testing.T) {
 		"HEAD after path": func(pad string) [][2]string {
 			return append([][2]string{{":path", "/" + pad}}, h2Req("HEAD", "/")[:3]...)
 		},
+		"HEAD last": func(pad string) [][2]string {
+			return [][2]string{{":scheme", "https"}, {":authority", "one.test"}, {":path", "/" + pad}, {":method", "HEAD"}}
+		},
 	} {
 		size := 0
 		for _, f := range build("") {
