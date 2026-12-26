@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"go.uber.org/zap"
 )
 
 const (
@@ -24,42 +25,55 @@ const (
 var errNoHealthyOrigins = errors.New("no healthy origins")
 
 // Each backend owns the pools for its fallback and path-specific routes.
-// Nothing runs in the background when a backend is idle or replaced.
+// Only requests start health checks, so nothing runs when a backend is idle.
 type originRouter struct {
 	transport http.RoundTripper
+	checks    *http.Transport // for health checks, or nil if they use transport
 	fallback  *originPool
 	routes    map[string]*originPool
+	longest   int // length of the longest prefix in routes
+
+	// Checks outlive the request that started them, but not the router.
+	ctx  context.Context
+	stop context.CancelFunc
 }
 
 type originPool struct {
+	router  *originRouter
+	tunnel  bool // for TCP pass-through, where members count as healthy until a dial fails
 	next    atomic.Uint64
 	members []*origin
+
+	mu      sync.Mutex    // guards the state of the members
+	checked chan struct{} // closed and replaced when a check ends
 }
 
 type origin struct {
 	target     url.URL
 	healthPath string
 
-	mu       sync.Mutex
+	// Guarded by the pool's mu.
 	healthy  bool
-	suspect  bool // not healthy, but only because a request failed
-	until    time.Time
-	checking chan struct{}
+	suspect  bool      // not healthy, but only because a request failed
+	until    time.Time // when to check again
+	checking bool
 }
 
 func newOriginRouter(b config.BackendConfig) *originRouter {
 	router := &originRouter{transport: http.DefaultTransport, routes: make(map[string]*originPool)}
+	router.ctx, router.stop = context.WithCancel(context.Background())
 	if len(b.Origins) > 0 {
-		router.fallback = newOriginPool(b.Origins)
+		router.fallback = router.newPool(b.Origins, !b.TerminateTLS)
 	}
 	for _, route := range b.Routes {
-		router.routes[route.PathPrefix] = newOriginPool(route.Origins)
+		router.routes[route.PathPrefix] = router.newPool(route.Origins, false)
+		router.longest = max(router.longest, len(route.PathPrefix))
 	}
 	return router
 }
 
-func newOriginPool(origins []config.OriginConfig) *originPool {
-	pool := &originPool{}
+func (router *originRouter) newPool(origins []config.OriginConfig, tunnel bool) *originPool {
+	pool := &originPool{router: router, tunnel: tunnel, checked: make(chan struct{})}
 	for _, cfg := range origins {
 		scheme := cfg.OriginScheme
 		if scheme == "" {
@@ -68,6 +82,7 @@ func newOriginPool(origins []config.OriginConfig) *originPool {
 		pool.members = append(pool.members, &origin{
 			target:     url.URL{Scheme: scheme, Host: net.JoinHostPort(cfg.OriginServer, cfg.OriginPort)},
 			healthPath: cfg.HealthCheckPath,
+			healthy:    tunnel,
 		})
 	}
 	return pool
@@ -77,35 +92,53 @@ func newOriginPool(origins []config.OriginConfig) *originPool {
 // The router still selects the destination for each request.
 func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
 	if b.origins != nil {
-		b.origins.transport = transport
+		b.origins.transport, b.origins.checks = transport, nil
+		if t, ok := transport.(*http.Transport); ok && t.ResponseHeaderTimeout > 0 && t.ResponseHeaderTimeout < healthTimeout {
+			// This limit suits the application. A check that takes longer would
+			// fail each time and set aside all members, although they work.
+			b.origins.checks = t.Clone()
+			b.origins.checks.ResponseHeaderTimeout = 0
+		}
 	} else {
 		b.ReverseProxy.Transport = transport
 		b.direct = nil
 		if t, ok := transport.(*http.Transport); ok && b.directMaxIdle > 0 && supportsIdleCheck {
 			addr := net.JoinHostPort(b.OriginServer, b.OriginPort)
-			if canConnectDirectly(t, addr) {
+			if canConnectDirectly(t) {
 				b.direct = &directTransport{base: t, originAddr: addr, maxIdle: b.directMaxIdle, idleTimeout: t.IdleConnTimeout}
 			}
 		}
 	}
 }
 
-// A fixed HTTP destination allows Go's environment rule to be checked once.
+// OriginProxy returns the proxy selector to use for origins, given the one of
+// Go's default transport. For plain HTTP, Go asks a proxy for the request's Host
+// and not for the address of the URL. The Host is the client's, so clients would
+// choose the destination and the origin would never be asked. For HTTPS, Go asks
+// the proxy to connect to the origin. An application's own selector is kept.
+func OriginProxy(selector func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	if sameFunc(selector, http.ProxyFromEnvironment) {
+		return httpsProxyFromEnvironment
+	}
+	return selector
+}
+
+func httpsProxyFromEnvironment(r *http.Request) (*url.URL, error) {
+	if r.URL.Scheme != "https" {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(r)
+}
+
+func sameFunc(a, b func(*http.Request) (*url.URL, error)) bool {
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
 // A custom proxy selector can inspect the request or change its decision.
 // Leave it entirely to Transport, including any error it returns.
-func canConnectDirectly(t *http.Transport, addr string) bool {
-	if t.DialContext == nil || t.DisableKeepAlives || t.ResponseHeaderTimeout != 0 ||
-		t.MaxConnsPerHost != 0 || t.Protocols != nil {
-		return false
-	}
-	if t.Proxy == nil {
-		return true
-	}
-	if reflect.ValueOf(t.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
-		return false
-	}
-	proxy, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: "http", Host: addr}})
-	return proxy == nil && err == nil
+func canConnectDirectly(t *http.Transport) bool {
+	return t.DialContext != nil && !t.DisableKeepAlives && t.MaxConnsPerHost == 0 && t.Protocols == nil &&
+		(t.Proxy == nil || sameFunc(t.Proxy, httpsProxyFromEnvironment))
 }
 
 // CloseDirectConnections retires a backend's optional dedicated HTTP pool
@@ -116,16 +149,32 @@ func (b *Backend) CloseDirectConnections() {
 	}
 }
 
-// The longest matching segment prefix wins, independent of declaration order.
-func (router *originRouter) poolFor(path string) *originPool {
-	pool := router.fallback
-	longest := 0
-	for prefix, candidate := range router.routes {
-		if len(prefix) > longest && (prefix == "/" || path == prefix || strings.HasPrefix(path, prefix+"/")) {
-			pool, longest = candidate, len(prefix)
+// StopHealthChecks ends the checks that still run once the backend is retired.
+func (b *Backend) StopHealthChecks() {
+	if b.origins != nil {
+		b.origins.stop()
+		if b.origins.checks != nil {
+			b.origins.checks.CloseIdleConnections()
 		}
 	}
-	return pool
+}
+
+// The longest matching segment prefix wins, independent of declaration order.
+func (router *originRouter) poolFor(path string) *originPool {
+	// Longer prefixes cannot match. Skipping them bounds the work for a long path.
+	if len(path) > router.longest {
+		path = path[:strings.LastIndexByte(path[:router.longest+1], '/')+1]
+	}
+	for path != "" {
+		if pool := router.routes[path]; pool != nil {
+			return pool
+		}
+		path = path[:max(0, strings.LastIndexByte(path, '/'))]
+	}
+	if pool := router.routes["/"]; pool != nil {
+		return pool
+	}
+	return router.fallback
 }
 
 // RoundTrip selects an origin before dispatch. Once a request is handed to the
@@ -137,48 +186,36 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 		return router.transport.RoundTrip(req)
 	}
 	ctx := req.Context()
-	hasBody := req.Body != nil && req.Body != http.NoBody
-	start := pool.start()
-	// Before giving up, go around once more and check suspect members again.
-	for i := range 2 * len(pool.members) {
-		o := pool.members[(start+i)%len(pool.members)]
-		if !o.available(ctx, router.transport, i >= len(pool.members)) {
-			continue
+	o, err := pool.pick(ctx, pool.start())
+	if err != nil {
+		// A RoundTripper must close the body even if no request was sent.
+		if req.Body != nil {
+			req.Body.Close()
 		}
-		// ReverseProxy already cloned the client request. Only copy the
-		// request and URL if this member changes the destination or there is
-		// a body to watch. Headers, trailers and form data are read-only
-		// under the RoundTripper contract.
-		out := req
-		if hasBody || req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
-			out = req.WithContext(ctx)
-			target := *req.URL
-			target.Scheme, target.Host = o.target.Scheme, o.target.Host
-			out.URL = &target
-			if hasBody {
-				out.Body = clientBody{req.Body}
-			}
+		return nil, err
+	}
+	// ReverseProxy already cloned the client request. Only copy the
+	// request and URL if this member changes the destination. Headers,
+	// trailers and form data are read-only under the RoundTripper contract.
+	out := req
+	if req.URL.Scheme != o.target.Scheme || req.URL.Host != o.target.Host {
+		out = req.WithContext(ctx)
+		target := *req.URL
+		target.Scheme, target.Host = o.target.Scheme, o.target.Host
+		out.URL = &target
+	}
+	resp, err := router.transport.RoundTrip(out)
+	if err != nil {
+		var upload clientBodyError
+		var op *net.OpError
+		if errors.As(err, &upload) {
+			return nil, err // Says nothing about the origin.
 		}
-		resp, err := router.transport.RoundTrip(out)
-		if err != nil {
-			var upload clientBodyError
-			var op *net.OpError
-			if errors.As(err, &upload) {
-				err = upload.error // Says nothing about the origin.
-			} else if ctx.Err() == nil {
-				o.markFailed(errors.As(err, &op) && op.Op == "dial")
-			}
+		if ctx.Err() == nil {
+			pool.markFailed(o, errors.As(err, &op) && op.Op == "dial")
 		}
-		return resp, err
 	}
-	// A RoundTripper must close the body even if no request was sent.
-	if req.Body != nil {
-		req.Body.Close()
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return nil, errNoHealthyOrigins
+	return resp, err
 }
 
 // clientBody marks errors from reading the client's upload. A transport returns
@@ -197,22 +234,30 @@ func (b clientBody) Read(p []byte) (int, error) {
 
 func (e clientBodyError) Unwrap() error { return e.error }
 
+// markUpload tells a broken upload from a failed origin. An application's request
+// hook can wrap the body, for example to limit its size, and the errors of its
+// reader are not the origin's either. So this must come after the hooks.
+func markUpload(r *http.Request) {
+	if r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody {
+		r.Body = clientBody{r.Body}
+	}
+}
+
 func (pool *originPool) start() int {
 	return int((pool.next.Add(1) - 1) % uint64(len(pool.members)))
 }
 
 // Dial itself is the health check for pass-through, so no probe data is
-// introduced into a tunnel. Only pre-relay failures permit trying a peer.
+// introduced into a tunnel. Only pre-relay failures permit trying a peer. After
+// a failed dial, a check shows whether the member is back, so that no client
+// has to wait for another failure.
 func (pool *originPool) dial(ctx context.Context) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: healthTimeout}
 	start := pool.start()
-	for i := range pool.members {
-		o := pool.members[(start+i)%len(pool.members)]
-		o.mu.Lock()
-		failed := time.Now().Before(o.until) && !o.healthy
-		o.mu.Unlock()
-		if failed {
-			continue
+	for range pool.members {
+		o, err := pool.pick(ctx, start)
+		if err != nil {
+			return nil, err
 		}
 		conn, err := dialer.DialContext(ctx, "tcp", o.target.Host)
 		if err == nil {
@@ -221,7 +266,7 @@ func (pool *originPool) dial(ctx context.Context) (net.Conn, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		o.markFailed(true)
+		pool.markFailed(o, true)
 	}
 	return nil, errNoHealthyOrigins
 }
@@ -229,9 +274,9 @@ func (pool *originPool) dial(ctx context.Context) (net.Conn, error) {
 // markFailed sets the member aside. It is down if a dial failed. Any other error
 // can also come from one broken URL, or from a connection that the origin closed
 // while idle, and only makes the member suspect.
-func (o *origin) markFailed(down bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+func (pool *originPool) markFailed(o *origin, down bool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	if !down && !o.healthy {
 		return // Already set aside, and this tells nothing new.
 	}
@@ -239,49 +284,108 @@ func (o *origin) markFailed(down bool) {
 	o.until = time.Now().Add(healthInterval)
 }
 
-// Share one on-demand check among concurrent requests. A cancelled waiter can
-// leave immediately, and cancelling the probe owner does not poison the cache.
-// With recheck, a suspect member is checked again before its time is up.
-func (o *origin) available(ctx context.Context, transport http.RoundTripper, recheck bool) bool {
-	for ctx.Err() == nil {
-		o.mu.Lock()
-		suspect := recheck && o.suspect
-		if time.Now().Before(o.until) && !suspect {
-			healthy := o.healthy
-			o.mu.Unlock()
-			return healthy
+// pick returns the first available member, counting from start. A request only
+// waits for a health check if no member is known to be healthy. The wait needs a
+// limit, because in a larger pool that is down, some check may always be running.
+// It allows for two checks, as the first does not count if a request fails on the
+// member in the meantime.
+func (pool *originPool) pick(ctx context.Context, start int) (*origin, error) {
+	var limit <-chan time.Time
+	for {
+		pool.mu.Lock()
+		o, wait := pool.pickLocked(start)
+		checked := pool.checked
+		pool.mu.Unlock()
+		if o != nil {
+			return o, nil
 		}
-		if done := o.checking; done != nil {
-			o.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return false
-			case <-done:
-				continue
-			}
+		if !wait {
+			return nil, errNoHealthyOrigins
 		}
-		o.checking = make(chan struct{})
-		o.mu.Unlock()
+		if limit == nil {
+			limit = time.After(2 * healthTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-limit:
+			return nil, errNoHealthyOrigins
+		case <-checked:
+		}
+	}
+}
 
-		healthy := o.probe(ctx, transport)
+// pickLocked returns nil if no member is known to be healthy, and whether to
+// wait for a check. It starts a check of each member that it passes and whose
+// last result has expired.
+func (pool *originPool) pickLocked(start int) (picked *origin, wait bool) {
+	now := time.Now()
+	for i := range pool.members {
+		o := pool.members[(start+i)%len(pool.members)]
+		current := now.Before(o.until) || pool.tunnel && o.healthy
+		if !current {
+			pool.checkLocked(o)
+		}
+		if o.healthy && current {
+			return o, false
+		}
+		// Prefer the others while it is checked, but do not wait. After a
+		// longer pause, the old result says too little.
+		if o.healthy && picked == nil && now.Sub(o.until) < healthInterval {
+			picked = o
+		}
+	}
+	if picked != nil {
+		return picked, false
+	}
+	// Before giving up, check suspect members again before their time.
+	for _, o := range pool.members {
+		if o.suspect {
+			pool.checkLocked(o)
+		}
+		wait = wait || o.checking
+	}
+	return nil, wait
+}
 
-		o.mu.Lock()
+// checkLocked starts a check in the background unless one is running.
+func (pool *originPool) checkLocked(o *origin) {
+	if o.checking {
+		return
+	}
+	o.checking = true
+	suspect := o.suspect
+	go func() {
+		transport := pool.router.transport
+		if checks := pool.router.checks; checks != nil {
+			transport = checks
+		}
+		healthy := o.probe(pool.router.ctx, transport)
+
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
 		// Keep failures reported by an in-flight request during the probe.
 		// A suspect member is set aside already. Only a failed dial counts there.
-		if ctx.Err() == nil && (suspect && o.suspect || !time.Now().Before(o.until)) {
+		if suspect && o.suspect || !time.Now().Before(o.until) {
 			o.healthy, o.suspect = healthy, false
 			o.until = time.Now().Add(healthInterval)
 		}
-		close(o.checking)
-		o.checking = nil
-		o.mu.Unlock()
-	}
-	return false
+		o.checking = false
+		close(pool.checked)
+		pool.checked = make(chan struct{})
+	}()
 }
 
-func (o *origin) probe(parent context.Context, transport http.RoundTripper) bool {
+func (o *origin) probe(parent context.Context, transport http.RoundTripper) (healthy bool) {
 	ctx, cancel := context.WithTimeout(parent, healthTimeout)
 	defer cancel()
+	// An embedding application's transport can panic. During a request, net/http
+	// recovers from this. Here it would end the process.
+	defer func() {
+		if e := recover(); e != nil {
+			zap.L().Error("Health check panicked", zap.String("origin", o.target.Host), zap.Any("panic", e), zap.Stack("stack"))
+		}
+	}()
 	if o.healthPath == "" {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", o.target.Host)
 		if err != nil {

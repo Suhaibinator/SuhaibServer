@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 )
@@ -16,15 +15,12 @@ func (returningOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func warmedOriginRouter(second config.OriginConfig) *originRouter {
-	router := newOriginRouter(config.BackendConfig{Origins: []config.OriginConfig{
+	router := newOriginRouter(config.BackendConfig{TerminateTLS: true, Origins: []config.OriginConfig{
 		{OriginServer: "origin-a", OriginPort: "80"},
 		second,
 	}})
 	router.transport = returningOrigin{}
-	for _, o := range router.fallback.members {
-		o.healthy = true
-		o.until = time.Now().Add(time.Hour)
-	}
+	warmOrigins(router.fallback)
 	return router
 }
 

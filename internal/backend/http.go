@@ -64,6 +64,7 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if b.serveBodyless(w, r, remoteIP) {
 			return
 		}
+		markUpload(r)
 		b.setForwardingHeaders(r, remoteIP)
 		b.ReverseProxy.ServeHTTP(w, r)
 		return
@@ -153,6 +154,7 @@ func (b *Backend) serveHTTPFull(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	markUpload(r) // after the hooks, which can replace the body
 	if !observe {
 		b.ReverseProxy.ServeHTTP(w, r)
 		return

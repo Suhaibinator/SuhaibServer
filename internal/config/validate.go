@@ -125,6 +125,9 @@ func (c *Config) validate() error {
 	if c.ClientStallTimeout.Duration < 0 {
 		return fmt.Errorf("ClientStallTimeout must not be negative")
 	}
+	if c.OriginResponseTimeout.Duration < 0 {
+		return fmt.Errorf("OriginResponseTimeout must not be negative")
+	}
 	if len(c.Backends) == 0 {
 		return fmt.Errorf("Backends: at least one backend is required")
 	}
@@ -189,7 +192,10 @@ func validateOrigin(b BackendConfig) error {
 	if b.OriginScheme != "" && b.OriginScheme != "http" && b.OriginScheme != "https" {
 		return fmt.Errorf("OriginScheme must be http or https")
 	}
-	if _, err := netip.ParseAddr(b.OriginServer); err != nil && !validHost(b.OriginServer) {
+	// Unlike public hostnames, names in private networks can have underscores.
+	// Docker Compose uses the name of the service, such as web_app.
+	name := strings.ReplaceAll(b.OriginServer, "_", "x")
+	if _, err := netip.ParseAddr(b.OriginServer); err != nil && !validHost(name) {
 		return fmt.Errorf("OriginServer must be a hostname or IP address without a scheme, port or path")
 	}
 	if port, err := strconv.ParseUint(b.OriginPort, 10, 16); err != nil || port == 0 {

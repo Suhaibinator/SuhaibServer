@@ -848,7 +848,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 
 		_, err := c.Conn.Write(h.originReqBuf)
 		if err == nil {
-			_, err = c.br.Peek(1)
+			err = c.awaitResponse()
 		}
 		if err == nil {
 			lastErr = nil
@@ -860,7 +860,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 		if h.canceled.Load() {
 			return false
 		}
-		if reused && attempt == 0 {
+		if reused && attempt == 0 && canRetry(err) {
 			continue
 		}
 		break
@@ -870,7 +870,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 		if h.canceled.Load() {
 			return false
 		}
-		return h.writeBadGateway(lastErr, isHEAD, altSvcLine)
+		return h.writeOriginError(lastErr, isHEAD, altSvcLine)
 	}
 
 	buffered, _ := c.br.Peek(c.br.Buffered())
@@ -902,7 +902,7 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 	}
 
 	_, _ = c.br.Discard(parsed.headerEnd + 4)
-	c.in.N = 1<<63 - 1
+	c.headerDone()
 	rem := parsed.bodyLen
 
 	// Fast path 1: empty body (HEAD, 204, 304, Content-Length: 0).
@@ -990,10 +990,11 @@ func (h *directH1Conn) exchangeAndWrite(ctx context.Context, dt *directTransport
 	return true
 }
 
-func (h *directH1Conn) writeBadGateway(err error, isHEAD bool, altSvcLine []byte) bool {
+func (h *directH1Conn) writeOriginError(err error, isHEAD bool, altSvcLine []byte) bool {
 	msg := err.Error()
 	out := h.outBuf[:0]
-	out = append(out, "HTTP/1.1 502 Bad Gateway\r\n"...)
+	status := proxyErrorStatus(nil, err)
+	out = fmt.Appendf(out, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
 	if len(altSvcLine) > 0 {
 		out = append(out, altSvcLine...)
 	}
@@ -1033,22 +1034,22 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 	var resp *http.Response
 	for {
 		var err error
-		resp, err = http.ReadResponse(c.br, dummyReq)
+		resp, err = c.readResponse(dummyReq)
 		if err != nil {
 			h.discardOrigin(c)
 			if h.canceled.Load() {
 				return false
 			}
-			return h.writeBadGateway(err, isHEAD, altSvcLine)
+			return h.writeOriginError(err, isHEAD, altSvcLine)
 		}
 		if resp.StatusCode >= 200 {
-			c.in.N = 1<<63 - 1
+			c.headerDone()
 			break
 		}
 		if resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode < 100 {
 			_ = resp.Body.Close()
 			h.discardOrigin(c)
-			return h.writeBadGateway(errors.New("unexpected HTTP response"), isHEAD, altSvcLine)
+			return h.writeOriginError(errors.New("unexpected HTTP response"), isHEAD, altSvcLine)
 		}
 		// Forward 1xx informational response (e.g. 103 Early Hints).
 		_, _ = fmt.Fprintf(bw, "HTTP/1.1 %03d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))

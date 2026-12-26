@@ -1,15 +1,31 @@
 package backend
 
 import (
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 )
 
-func writeProxyError(w http.ResponseWriter, _ *http.Request, err error) {
-	http.Error(w, err.Error(), http.StatusBadGateway)
+func writeProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	http.Error(w, err.Error(), proxyErrorStatus(r, err))
+}
+
+// proxyErrorStatus tells an origin that took too long from one that failed. If
+// the client's connection timed out during an upload, the origin was not slow.
+func proxyErrorStatus(r *http.Request, err error) int {
+	if r != nil && r.Context().Err() != nil {
+		return http.StatusBadGateway // The client is gone, maybe after a timeout of its connection.
+	}
+	var upload clientBodyError
+	var ne net.Error
+	if !errors.As(err, &upload) && errors.As(err, &ne) && ne.Timeout() {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusBadGateway
 }
 
 // serveProxy runs completion hooks once, even when ReverseProxy aborts a
@@ -38,7 +54,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, reqCtx hook
 		if b.metrics != nil && r.Context().Err() == nil {
 			b.metrics.httpErrors.Add(1)
 		}
-		result.Status = http.StatusBadGateway
+		result.Status = proxyErrorStatus(r, err)
 		writeProxyError(w, r, err)
 		if withHooks {
 			result.Headers = w.Header().Clone()

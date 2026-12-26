@@ -4,6 +4,10 @@ SniSniffer:
   MaxReadSize: 16384
   Timeout: 5s
 
+# End requests with status 504 if an origin takes longer than this to start its response.
+# Without it, they wait for as long as the origin takes.
+# OriginResponseTimeout: 60s
+
 # Origins get the address of the connection as the client's address. Behind a CDN or
 # another proxy, list its addresses to pass on what it says about the client instead.
 # TrustedProxies:

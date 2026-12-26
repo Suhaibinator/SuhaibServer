@@ -550,7 +550,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		oc.in.N = limit
 		_, err := oc.Conn.Write(req)
 		if err == nil {
-			_, err = oc.br.Peek(1)
+			err = oc.awaitResponse()
 		}
 		if err == nil {
 			lastErr = nil
@@ -562,14 +562,14 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		if st.canceled.Load() {
 			return
 		}
-		if reused && attempt == 0 {
+		if reused && attempt == 0 && canRetry(err) {
 			continue
 		}
 		break
 	}
 	if lastErr != nil {
 		if !st.canceled.Load() {
-			c.writeBadGateway(st, lastErr, isHEAD)
+			c.writeOriginError(st, lastErr, isHEAD)
 		}
 		return
 	}
@@ -605,7 +605,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	}
 
 	_, _ = oc.br.Discard(parsed.headerEnd + 4)
-	oc.in.N = 1<<63 - 1
+	oc.headerDone()
 	rem := parsed.bodyLen
 
 	if !hasCT && !hasCE && rem > 0 && bodyAllowedForStatus(parsed.statusCode) {
@@ -760,11 +760,11 @@ func (c *directH2Conn) resetStream(st *h2Stream, code h2ErrCode) {
 	}
 }
 
-// writeBadGateway mirrors writeProxyError (http.Error with 502) as net/http's
-// HTTP/2 server would send it, including Content-Length on HEAD.
-func (c *directH2Conn) writeBadGateway(st *h2Stream, err error, isHEAD bool) {
+// writeOriginError mirrors writeProxyError (http.Error with 502 or 504) as
+// net/http's HTTP/2 server would send it, including Content-Length on HEAD.
+func (c *directH2Conn) writeOriginError(st *h2Stream, err error, isHEAD bool) {
 	msg := err.Error()
-	blk := appendHpackStatus(st.block[:0], http.StatusBadGateway)
+	blk := appendHpackStatus(st.block[:0], proxyErrorStatus(nil, err))
 	if len(c.altSvc) > 0 {
 		blk = appendHpackField(blk, h2NameAltSvc, c.altSvc)
 	}
