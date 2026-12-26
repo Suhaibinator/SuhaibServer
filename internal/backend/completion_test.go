@@ -17,6 +17,7 @@ import (
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -184,6 +185,24 @@ func TestCompletionReportsOriginErrorsAndCancellation(t *testing.T) {
 			t.Fatalf("unexpected completion: %+v", got)
 		}
 	}
+}
+
+// If the connection of an HTTP/3 client times out, that is why the request's context
+// ends, and the transport returns it. The origin was not slow.
+func TestCompletionAfterClientTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		cancel(&quic.IdleTimeoutError{})
+		<-r.Context().Done()
+	}))
+	defer origin.Close()
+	b, results := completionBackend(t, origin)
+	b.serveProxy(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "GET", "/", nil), hooks.RequestCtx{}, hooks.RequestCtx{}, time.Now())
+	got := <-results
+	var timeout net.Error
+	require.ErrorAs(t, got.Err, &timeout)
+	require.True(t, timeout.Timeout())
+	require.Equal(t, http.StatusBadGateway, got.Status)
 }
 
 func TestCompletionAfterProtocolUpgrade(t *testing.T) {

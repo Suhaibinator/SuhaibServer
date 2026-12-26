@@ -26,7 +26,7 @@ func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err er
 	} else {
 		b.logRequestFailure(err, r.Host, r.URL.RequestURI())
 	}
-	status := proxyErrorStatus(err)
+	status := proxyErrorStatus(r, err)
 	http.Error(w, http.StatusText(status), status)
 }
 
@@ -40,7 +40,10 @@ func clientCaused(r *http.Request, err error) bool {
 
 // proxyErrorStatus tells an origin that took too long from one that failed. If
 // the client's connection timed out during an upload, the origin was not slow.
-func proxyErrorStatus(err error) int {
+func proxyErrorStatus(r *http.Request, err error) int {
+	if r != nil && r.Context().Err() != nil {
+		return http.StatusBadGateway // The client is gone, maybe after a timeout of its connection.
+	}
 	var upload clientBodyError
 	var ne net.Error
 	if !errors.As(err, &upload) && errors.As(err, &ne) && ne.Timeout() {
@@ -80,7 +83,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, sent, reqCt
 		if b.metrics != nil && !clientCaused(r, err) {
 			b.metrics.httpErrors.Add(1)
 		}
-		result.Status = proxyErrorStatus(err)
+		result.Status = proxyErrorStatus(r, err)
 		b.writeProxyError(w, r, err)
 		if withHooks {
 			result.Headers = w.Header().Clone()
