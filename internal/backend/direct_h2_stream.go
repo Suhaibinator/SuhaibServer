@@ -57,7 +57,6 @@ type h2Stream struct {
 
 	// Guarded by c.mu.
 	sendDelta    int64 // send window less the connection's peerInitWindow
-	maxDelta     int64 // highest sendDelta so far
 	sent         int64 // bytes of the response queued or written so far
 	next         int   // size of the piece that it writes, or wrote last
 	turn         int   // connection credit used in its turn, which is worth a frame
@@ -157,9 +156,19 @@ func (st *h2Stream) addSpan(b []byte) h2Span {
 	return h2Span{int32(off), int32(len(b))}
 }
 
+// noteHEAD looks for the method in what is left out of a header that is too large.
+// It can come after that, and the answer to HEAD must have no body.
+func (st *h2Stream) noteHEAD(name, value []byte) {
+	if string(name) == ":method" && string(value) == http.MethodHead && st.pseudoSet&(1<<h2PseudoMethod) == 0 {
+		st.pseudoSet |= 1 << h2PseudoMethod
+		st.pseudo[h2PseudoMethod] = st.addSpan(value)
+	}
+}
+
 // hpackField receives decoded request fields from the connection's decoder.
 func (st *h2Stream) hpackField(name, value []byte) error {
 	if st.truncated {
+		st.noteHEAD(name, value)
 		return nil
 	}
 	st.listSize += len(name) + len(value) + hpackEntryOverhead
@@ -171,6 +180,7 @@ func (st *h2Stream) hpackField(name, value []byte) error {
 	}
 	if st.listSize > h2MaxHeaderListSize || st.numFields > h2MaxHeaderFields || st.numTrailer > h2MaxHeaderFields {
 		st.truncated = true
+		st.noteHEAD(name, value)
 		return nil
 	}
 	if st.malformed {
@@ -758,7 +768,7 @@ func (st *h2Stream) logCutResponse(err error) {
 // net/http's HTTP/2 server would send it, including Content-Length on HEAD.
 func (c *directH2Conn) writeOriginError(st *h2Stream, err error, isHEAD bool) {
 	c.b.logRequestFailure(err, string(st.pseudoBytes(h2PseudoAuthority)), string(st.pseudoBytes(h2PseudoPath)))
-	status := proxyErrorStatus(err)
+	status := proxyErrorStatus(nil, err)
 	msg := http.StatusText(status)
 	blk := appendHpackStatus(st.block[:0], status)
 	if len(c.altSvc) > 0 {
