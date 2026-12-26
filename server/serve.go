@@ -228,16 +228,17 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 		http3Done = make(chan struct{})
 		workers.Go(func() {
 			defer close(http3Done)
-			_ = h3.listener.Close()
-			done := make(chan error, 1)
-			go func() { done <- h3.server.Shutdown(grace) }()
 			// When the grace period ends, quic-go closes all connections and then
 			// waits for their handlers. That is quick, unless a hook ignores its
 			// context.
+			limit := time.After(gracePeriod + time.Second)
+			_ = h3.listener.Close() // This waits for handshakes.
+			done := make(chan error, 1)
+			go func() { done <- h3.server.Shutdown(grace) }()
 			var err error
 			select {
 			case err = <-done:
-			case <-time.After(gracePeriod + time.Second):
+			case <-limit:
 				err = errors.New("requests still running")
 			}
 			if err != nil {

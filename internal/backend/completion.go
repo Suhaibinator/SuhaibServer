@@ -35,9 +35,25 @@ func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err er
 // clientCaused reports whether a request failed without any fault of the origin.
 func clientCaused(r *http.Request, err error) bool {
 	var upload clientBodyError
-	return r.Context().Err() != nil || errors.As(err, &upload) ||
+	return r.Context().Err() != nil || errors.As(err, &upload) || refusedRequest(err) != 0 ||
 		// ReverseProxy says this about an invalid Upgrade header.
 		strings.HasPrefix(err.Error(), "client tried to switch to invalid protocol")
+}
+
+// refusedRequest returns the status for an error of Go's transport that says that it
+// has not sent the request because of its header, or 0. That depends on the origin.
+func refusedRequest(err error) int {
+	var named originError
+	if errors.As(err, &named) {
+		err = named.error
+	}
+	switch text := err.Error(); {
+	case strings.HasPrefix(text, "http2: invalid Upgrade request header"): // HTTP/2 only has WebSockets.
+		return http.StatusBadRequest
+	case text == "http2: request header list larger than peer's advertised limit":
+		return http.StatusRequestHeaderFieldsTooLarge
+	}
+	return 0
 }
 
 // proxyErrorStatus tells an origin that took too long from one that failed. If
@@ -45,6 +61,9 @@ func clientCaused(r *http.Request, err error) bool {
 func proxyErrorStatus(r *http.Request, err error) int {
 	if r != nil && r.Context().Err() != nil {
 		return http.StatusBadGateway // The client is gone, maybe after a timeout of its connection.
+	}
+	if status := refusedRequest(err); status != 0 {
+		return status
 	}
 	var upload clientBodyError
 	var ne net.Error
@@ -130,7 +149,7 @@ func (b *Backend) completeRequest(r *http.Request, sent hooks.RequestCtx, result
 	}
 	req := result.ReqCtx.Req.WithContext(ctx)
 	req.Trailer = nil
-	if upload, ok := r.Body.(*clientBody); !ok || upload.complete() {
+	if upload, ok := r.Body.(*clientBody); !ok || upload.end() {
 		req.Trailer = r.Trailer.Clone()
 	}
 	result.ReqCtx.Req = req
