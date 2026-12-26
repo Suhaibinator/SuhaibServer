@@ -61,6 +61,7 @@ type h2Stream struct {
 	sent         int64 // bytes of the response queued or written so far
 	next         int   // size of the piece that it writes, or wrote last
 	turn         int   // connection credit used in its turn, which is worth a frame
+	turnKind     int   // the kind of output that the turn is for
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM

@@ -742,6 +742,34 @@ func TestDirectH2CreditTurnIsWorthAFrame(t *testing.T) {
 	}
 }
 
+// A few bytes must not bring their stream another turn, however the client splits its
+// credit. They can be the rest of a piece that is a little longer than a frame, or a
+// short piece between large ones.
+func TestDirectH2CreditFewBytesAreNoTurn(t *testing.T) {
+	for _, size := range []int{h2DataChunk + 1, 2*h2DataChunk + 100, 0} {
+		c := newCreditTest(t, echoRequest)
+		if size > 0 {
+			c.write(1001, size, c.endless)
+		} else {
+			c.write(1001, h2DataChunk, func(st *h2Stream, b []byte) bool {
+				return c.endless(st, b) && c.sc.writeDataLocked(st, []byte("."), false) == nil
+			})
+		}
+		c.waiting(0, 1)
+		c.write(1003, h2DataChunk, c.endless)
+		const rounds = 40
+		for range rounds {
+			c.eventually("both to wait for credit", func(sc *directH2Conn) bool {
+				return sc.connSendWindow == 0 && len(creditWaiters(sc)) == 2
+			})
+			c.grant(4096)
+		}
+		for _, id := range []uint32{1001, 1003} {
+			require.InDelta(t, rounds*4096/2, len(c.resp(id).body), h2DataChunk+100, "stream %d, pieces of %d bytes", id, size)
+		}
+	}
+}
+
 // If a stream need not wait because there is a lot of credit, that can make it the
 // turn of another one than the one that has been woken.
 func TestDirectH2CreditTurnCanChange(t *testing.T) {

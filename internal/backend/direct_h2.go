@@ -1437,14 +1437,17 @@ func (c *directH2Conn) takeCreditLocked(st *h2Stream, want int) int {
 func (c *directH2Conn) useCreditLocked(st *h2Stream, n int) {
 	st.sendDelta -= int64(n)
 	c.connSendWindow -= int64(n)
-	used := n
-	if st.kind() == h2Short {
+	kind, used := st.kind(), n
+	if kind == h2Short {
 		used = (n + 1) / 2 // so that short pieces get twice as much as others
 	}
-	c.creditUsed[st.kind()] += used
+	c.creditUsed[kind] += used
 	most := slices.Max(c.creditUsed[:])
 	for kind, used := range c.creditUsed {
 		c.creditUsed[kind] = max(used-most, -h2CreditLead[kind])
+	}
+	if st.turnKind != kind {
+		st.turn, st.turnKind = 0, kind
 	}
 	if st.turn += n; st.turn >= h2DataChunk {
 		st.turn = 0
@@ -1493,8 +1496,9 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 			c.windowWait.remove(st)
 		} else {
 			if queue == nil {
-				queue = &c.creditWait[st.kind()]
-				if st.turn > 0 {
+				kind := st.kind()
+				queue = &c.creditWait[kind]
+				if st.turn > 0 && st.turnKind == kind {
 					*queue = slices.Insert(*queue, 0, st)
 				} else {
 					*queue = append(*queue, st)
