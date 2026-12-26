@@ -206,7 +206,7 @@ func TestAllMembersDown(t *testing.T) {
 				pool.tunnel = tunnel
 				for _, o := range pool.members {
 					time.Sleep((healthInterval + healthTimeout) / 4) // spread evenly over one cycle
-					pool.markFailed(o, true)
+					pool.markFailed(o, net.ErrClosed, true)
 				}
 				for range 100 {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -239,7 +239,7 @@ func TestFailureDuringSlowCheck(t *testing.T) {
 		_, err = p.get() // starts the next check
 		require.NoError(t, err)
 		require.Equal(t, 1, p.state(0).running)
-		p.origins.fallback.markFailed(p.origins.fallback.members[0], false)
+		p.origins.fallback.markFailed(p.origins.fallback.members[0], net.ErrClosed, false)
 		took, err := p.get()
 		require.NoError(t, err)
 		require.Equal(t, 2*slow, took)
@@ -350,7 +350,7 @@ func TestTunnelPoolRecovery(t *testing.T) {
 	<-accepted
 	require.Empty(t, accepted, "checked a member that was up")
 
-	pool.markFailed(pool.members[0], true)
+	pool.markFailed(pool.members[0], net.ErrClosed, true)
 	pool.members[0].until = time.Now().Add(time.Hour)
 	for range 4 {
 		require.Equal(t, 1, dial())
@@ -364,7 +364,7 @@ func TestTunnelPoolRecovery(t *testing.T) {
 	eventually(t, "the first member to be used again", func() bool { return dial() == 0 })
 
 	for _, o := range pool.members {
-		pool.markFailed(o, true)
+		pool.markFailed(o, net.ErrClosed, true)
 	}
 	_, err := pool.dial(t.Context())
 	require.ErrorIs(t, err, errNoHealthyOrigins)

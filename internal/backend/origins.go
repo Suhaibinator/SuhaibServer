@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -57,6 +58,7 @@ type origin struct {
 	suspect  bool      // not healthy, but only because a request failed
 	until    time.Time // when to check again
 	checking bool
+	reported bool // the log says that it is unavailable
 }
 
 func newOriginRouter(b config.BackendConfig) *originRouter {
@@ -183,7 +185,8 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 	pool := router.poolFor(req.URL.Path)
 	if pool == nil {
 		// Unmatched path with a legacy single-origin fallback.
-		return router.transport.RoundTrip(req)
+		resp, err := router.transport.RoundTrip(req)
+		return nameOrigin(req.URL.Host, resp, err)
 	}
 	ctx := req.Context()
 	o, err := pool.pick(ctx, pool.start())
@@ -212,24 +215,106 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, err // Says nothing about the origin.
 		}
 		if ctx.Err() == nil {
-			pool.markFailed(o, errors.As(err, &op) && op.Op == "dial")
+			pool.markFailed(o, err, errors.As(err, &op) && op.Op == "dial")
 		}
 	}
-	return resp, err
+	return nameOrigin(o.target.Host, resp, err)
+}
+
+// nameOrigin adds the origin to an error, or to one that comes while reading
+// the response. The backend has several, and the log should say which failed.
+func nameOrigin(addr string, resp *http.Response, err error) (*http.Response, error) {
+	if err != nil {
+		return nil, originError{addr, err}
+	}
+	// A protocol upgrade requires the original bidirectional stream.
+	if resp.Body != http.NoBody && resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Body = originBody{resp.Body, addr}
+	}
+	return resp, nil
+}
+
+type originError struct {
+	addr string
+	error
+}
+
+func (e originError) Error() string { return "origin " + e.addr + ": " + e.error.Error() }
+func (e originError) Unwrap() error { return e.error }
+
+type originBody struct {
+	io.ReadCloser
+	addr string
+}
+
+func (b originBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	// ReverseProxy compares with these two.
+	if err != nil && err != io.EOF && err != context.Canceled {
+		err = originError{b.addr, err}
+	}
+	return n, err
 }
 
 // clientBody marks errors from reading the client's upload. A transport returns
 // them in the same way as errors from the origin.
-type clientBody struct{ io.ReadCloser }
+type clientBody struct {
+	io.ReadCloser
+	length  int64                           // as in http.Request.ContentLength
+	failure atomic.Pointer[clientBodyError] // the last one, or nil
+	closed  atomic.Bool
+
+	reading sync.Mutex // held by Read
+	read    int64
+	ended   bool // by io.EOF
+}
 
 type clientBodyError struct{ error }
 
-func (b clientBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF {
-		err = clientBodyError{err}
+func (b *clientBody) Read(p []byte) (int, error) {
+	b.reading.Lock()
+	defer b.reading.Unlock()
+	if b.closed.Load() {
+		if failure := b.failure.Load(); failure != nil {
+			return 0, *failure
+		}
+		return 0, http.ErrBodyReadAfterClose
 	}
-	return n, err
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	if b.length >= 0 {
+		// The servers check this, but a request hook can have replaced the body.
+		if err == io.EOF && b.read < b.length {
+			err = io.ErrUnexpectedEOF
+		} else if b.read > b.length {
+			err = http.ErrContentLength
+		}
+	}
+	if err == io.EOF {
+		b.ended = true
+	}
+	// A transport also ends a Read by closing the body when the origin fails.
+	if err == nil || err == io.EOF || b.closed.Load() && b.failure.Load() == nil {
+		return n, err
+	}
+	failure := clientBodyError{err}
+	b.failure.Store(&failure)
+	return n, failure
+}
+
+func (b *clientBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
+}
+
+// complete reports whether the client's request has been read to its end. The
+// servers set its trailers during the last Read.
+func (b *clientBody) complete() bool {
+	if !b.reading.TryLock() {
+		return false
+	}
+	defer b.reading.Unlock()
+	return b.ended
 }
 
 func (e clientBodyError) Unwrap() error { return e.error }
@@ -239,8 +324,40 @@ func (e clientBodyError) Unwrap() error { return e.error }
 // reader are not the origin's either. So this must come after the hooks.
 func markUpload(r *http.Request) {
 	if r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody {
-		r.Body = clientBody{r.Body}
+		r.Body = &clientBody{ReadCloser: r.Body, length: r.ContentLength}
 	}
+}
+
+// watchUpload is for an origin that responds before the client has sent all.
+// When the client then breaks off its upload, the transport closes the connection
+// to the origin, and reading the response fails, too.
+func watchUpload(r *http.Request, resp *http.Response) {
+	// A protocol upgrade requires the original bidirectional stream.
+	if upload, ok := r.Body.(*clientBody); ok && resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Body = uploadResponse{resp.Body, r, upload}
+	}
+}
+
+type uploadResponse struct {
+	io.ReadCloser
+	r      *http.Request // the client's
+	upload *clientBody
+}
+
+func (b uploadResponse) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == nil || err == io.EOF || err == context.Canceled {
+		return n, err
+	}
+	cause := b.r.Context().Err()
+	if failure := b.upload.failure.Load(); failure != nil {
+		cause = *failure
+	}
+	if cause == nil {
+		return n, err
+	}
+	logClientFailure(b.r, cause)
+	return n, context.Canceled // ReverseProxy does not report this one.
 }
 
 func (pool *originPool) start() int {
@@ -266,7 +383,7 @@ func (pool *originPool) dial(ctx context.Context) (net.Conn, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		pool.markFailed(o, true)
+		pool.markFailed(o, err, true)
 	}
 	return nil, errNoHealthyOrigins
 }
@@ -274,14 +391,30 @@ func (pool *originPool) dial(ctx context.Context) (net.Conn, error) {
 // markFailed sets the member aside. It is down if a dial failed. Any other error
 // can also come from one broken URL, or from a connection that the origin closed
 // while idle, and only makes the member suspect.
-func (pool *originPool) markFailed(o *origin, down bool) {
+func (pool *originPool) markFailed(o *origin, err error, down bool) {
 	pool.mu.Lock()
-	defer pool.mu.Unlock()
 	if !down && !o.healthy {
+		pool.mu.Unlock()
 		return // Already set aside, and this tells nothing new.
 	}
 	o.healthy, o.suspect = false, !down
 	o.until = time.Now().Add(healthInterval)
+	report := down && !o.reported
+	o.reported = o.reported || down
+	pool.mu.Unlock()
+	if report {
+		o.log(err)
+	}
+}
+
+// log reports that the member has become unavailable or, without an error, that
+// it is back.
+func (o *origin) log(err error) {
+	if err != nil {
+		zap.L().Warn("Origin is unavailable", zap.String("origin", o.target.Host), originErrorField(err))
+	} else {
+		zap.L().Info("Origin is available again", zap.String("origin", o.target.Host))
+	}
 }
 
 // pick returns the first available member, counting from start. A request only
@@ -360,23 +493,31 @@ func (pool *originPool) checkLocked(o *origin) {
 		if checks := pool.router.checks; checks != nil {
 			transport = checks
 		}
-		healthy := o.probe(pool.router.ctx, transport)
+		err := o.probe(pool.router.ctx, transport)
 
 		pool.mu.Lock()
-		defer pool.mu.Unlock()
+		report := false
 		// Keep failures reported by an in-flight request during the probe.
 		// A suspect member is set aside already. Only a failed dial counts there.
 		if suspect && o.suspect || !time.Now().Before(o.until) {
-			o.healthy, o.suspect = healthy, false
+			o.healthy, o.suspect = err == nil, false
 			o.until = time.Now().Add(healthInterval)
+			// A retired router cancels its checks.
+			report = o.reported == o.healthy && pool.router.ctx.Err() == nil
+			o.reported = !o.healthy
 		}
 		o.checking = false
 		close(pool.checked)
 		pool.checked = make(chan struct{})
+		pool.mu.Unlock()
+		if report {
+			o.log(err)
+		}
 	}()
 }
 
-func (o *origin) probe(parent context.Context, transport http.RoundTripper) (healthy bool) {
+// probe returns why the member cannot be used, if so.
+func (o *origin) probe(parent context.Context, transport http.RoundTripper) (err error) {
 	ctx, cancel := context.WithTimeout(parent, healthTimeout)
 	defer cancel()
 	// An embedding application's transport can panic. During a request, net/http
@@ -384,29 +525,33 @@ func (o *origin) probe(parent context.Context, transport http.RoundTripper) (hea
 	defer func() {
 		if e := recover(); e != nil {
 			zap.L().Error("Health check panicked", zap.String("origin", o.target.Host), zap.Any("panic", e), zap.Stack("stack"))
+			err = fmt.Errorf("health check panicked: %v", e)
 		}
 	}()
 	if o.healthPath == "" {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", o.target.Host)
 		if err != nil {
-			return false
+			return err
 		}
 		conn.Close()
-		return true
+		return nil
 	}
 
 	target := o.target
 	target.Path = o.healthPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return false
+		return err
 	}
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return false
+		return err
 	}
 	resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("health check got status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func (b *Backend) tunnel(ctx context.Context, client net.Conn) error {

@@ -78,6 +78,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 		s := &backendHTTPServer{
 			server: &http.Server{
 				Handler:           b.limitStalls(b.newHTTPHandler(conn.LocalAddr()), nil),
+				ErrorLog:          HTTPErrorLog,
 				ConnContext:       connectionContext,
 				TLSConfig:         b.InboundTLSConfig.Clone(),
 				ReadHeaderTimeout: 10 * time.Second,
@@ -127,6 +128,7 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 			// has. So limitStalls, which does nothing for HTTP/1.1, is left out.
 			server: &http.Server{
 				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
+				ErrorLog:          HTTPErrorLog,
 				ConnContext:       b.plainConnectionContext,
 				ConnState:         b.plainConnState,
 				ReadHeaderTimeout: 10 * time.Second,
@@ -238,6 +240,12 @@ func (b *Backend) finishPlainConn(tc *tls.Conn) {
 // Shutdown rejects future TLS handoffs and drains active HTTP requests.
 // A cancelled context forces any remaining HTTP connections closed.
 func (b *Backend) Shutdown(ctx context.Context) error {
+	// Requests that wait for their hooks can hold up a shutdown, and one can start
+	// after the end of it, so no hook may last longer, whatever is waited for.
+	if end, ok := ctx.Deadline(); ok && len(b.hookPlan.Completion) != 0 {
+		time.AfterFunc(time.Until(end), b.cancelHooks)
+	}
+
 	// Reject new direct connections and wake idle ones immediately.
 	b.directMu.Lock()
 	b.draining.Store(true)

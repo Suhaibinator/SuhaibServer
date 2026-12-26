@@ -24,6 +24,7 @@ func startMetrics(addr string, listen func(string, string) (net.Listener, error)
 	mux.Handle("GET /metrics", m)
 	srv := &http.Server{
 		Handler:           mux,
+		ErrorLog:          backend.HTTPErrorLog,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       30 * time.Second,

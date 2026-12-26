@@ -177,7 +177,8 @@ func closeAfterHandshakeError(conn net.Conn) {
 
 // drop closes the socket of a client that takes no data.
 func (c *stallConn) drop() {
-	zap.S().Infof("Closing the stalled connection of %s: no data taken for %v", c.RemoteAddr(), c.limit)
+	zap.L().Info("Closing a stalled connection that takes no data",
+		zap.Stringer("remoteAddr", c.RemoteAddr()), zap.Duration("limit", c.limit))
 	if tcp, ok := c.Conn.(*net.TCPConn); ok {
 		_ = tcp.SetLinger(0) // Let the kernel drop its buffer as well.
 	}
@@ -405,7 +406,8 @@ func (w *stallWriter) expired() {
 		return
 	}
 	w.ended = true
-	zap.S().Infof("Ending a stalled response to %s: no data taken for %v", w.client, w.limit)
+	zap.L().Info("Ending a stalled response that takes no data",
+		zap.String("remoteAddr", w.client), zap.Duration("limit", w.limit))
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(aLongTimeAgo)
 	// ReverseProxy ignores that a flush fails and goes on to wait for the origin.
 	if w.cancel != nil {

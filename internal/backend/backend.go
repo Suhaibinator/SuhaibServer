@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http/httputil"
 	"net/netip"
@@ -48,9 +49,15 @@ type Backend struct {
 	direct                 *directTransport
 	defaultDirectorPtr     uintptr
 	defaultErrorHandlerPtr uintptr
+	defaultErrorLog        *log.Logger
 	origins                *originRouter
 	acme                   *acmeTransport
 	hookPlan               config.BackendHookPlan
+	hookSlots              chan struct{} // held by completion hooks in the background
+	unfinished             requestCount  // requests that have or will have completion hooks
+	hookCtx                context.Context
+	cancelHooks            context.CancelFunc
+	failures               failureLog
 
 	startHTTP       sync.Once
 	httpServer      *backendHTTPServer
@@ -107,7 +114,9 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 		OriginServer:  bcfg.OriginServer,
 		OriginPort:    bcfg.OriginPort,
 		hookPlan:      plan,
+		hookSlots:     make(chan struct{}, completionSlots),
 	}
+	b.hookCtx, b.cancelHooks = context.WithCancel(context.Background())
 
 	zap.L().Debug("Created Backend struct",
 		zap.Bool("TerminateTLS", b.TerminateTLS),
@@ -134,7 +143,6 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 			tlsCfg, err = b.buildInboundTLSConfig(bcfg.MTLSEnabled)
 		}
 		if err != nil {
-			zap.L().Error("buildInboundTLSConfig failed", zap.Error(err))
 			return nil, fmt.Errorf("buildInboundTLSConfig error: %w", err)
 		}
 		b.InboundTLSConfig = tlsCfg
@@ -151,7 +159,6 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	)
 	rp, err := b.buildReverseProxy()
 	if err != nil {
-		zap.L().Error("buildReverseProxy failed", zap.Error(err))
 		return nil, fmt.Errorf("buildReverseProxy error: %w", err)
 	}
 	if len(bcfg.Origins) > 0 || len(bcfg.Routes) > 0 {
@@ -161,7 +168,7 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	b.ReverseProxy = rp
 	zap.L().Debug("Reverse proxy successfully built.")
 
-	zap.L().Debug("Exiting NewBackendFromConfig, returning Backend", zap.Any("backend", b))
+	zap.L().Debug("Exiting NewBackendFromConfig with success.")
 	return b, nil
 }
 
@@ -196,13 +203,16 @@ func (b *Backend) HandleContext(ctx context.Context, conn net.Conn, sni string) 
 	} else {
 		zap.L().Debug("TerminateTLS=false => tunnel raw TCP directly to origin")
 		err := b.tunnel(ctx, conn)
-		if err != nil && ctx.Err() == nil && b.metrics != nil {
-			var op *net.OpError
-			if errors.Is(err, errNoHealthyOrigins) || (errors.As(err, &op) && op.Op == "dial") {
-				b.metrics.tcpErrors.Add(1)
-			}
+		if isDialError(err) && ctx.Err() == nil && b.metrics != nil {
+			b.metrics.tcpErrors.Add(1)
 		}
 		zap.L().Debug("Exiting Backend.Handle", zap.Error(err))
 		return err
 	}
+}
+
+// isDialError reports whether a tunnel failed because no origin accepted it.
+func isDialError(err error) bool {
+	var op *net.OpError
+	return errors.Is(err, errNoHealthyOrigins) || errors.As(err, &op) && op.Op == "dial"
 }

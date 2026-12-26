@@ -5,17 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"maps"
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -230,10 +229,7 @@ func (c *directH2Conn) runHandler(st *h2Stream, rw *h2ResponseWriter, req *http.
 		e := recover()
 		c.resetStream(st, h2ErrInternal)
 		if e != nil && e != http.ErrAbortHandler {
-			const size = 64 << 10
-			buf := make([]byte, size)
-			buf = buf[:runtime.Stack(buf, false)]
-			log.Printf("http2: panic serving %v: %v\n%s", c.remoteAddr, e, buf)
+			zap.L().Error("HTTP server panic", zap.String("remoteAddr", c.remoteAddr), zap.String("panic", fmt.Sprint(e)), zap.Stack("stack"))
 		}
 	}()
 	handler(rw, req)
@@ -276,12 +272,13 @@ func (c *directH2Conn) serveReceived(st *h2Stream, oc *directConn, limit int64) 
 			return
 		}
 		c.runHandler(st, rw, req, func(w http.ResponseWriter, r *http.Request) {
-			writeProxyError(w, r, err)
+			c.b.writeProxyError(w, r, err)
 		})
 		return
 	}
 	resp.Body = &directBody{
 		ReadCloser: resp.Body,
+		ctx:        ctx,
 		c:          oc,
 		stop:       func() bool { return st.activeOrigin.CompareAndSwap(oc, nil) },
 		keep:       !resp.Close,

@@ -52,8 +52,7 @@ type RequestCtx struct {
 // Status and Headers reflect the response sent by the proxy, including a 502
 // for an origin failure before headers, or a 504 if the origin took too long.
 // After headers, an interrupted transfer keeps the original status and reports
-// the failure in Err. A cancelled client request can also leave the hook's
-// context cancelled.
+// the failure in Err. Err can wrap the cause, so use errors.Is or errors.As on it.
 type ResponseCtx struct {
 	ReqCtx  RequestCtx
 	Status  int
@@ -62,8 +61,21 @@ type ResponseCtx struct {
 	Latency time.Duration
 }
 
+// RequestHook runs before a request is forwarded. If it returns an error, the
+// client gets status 403 and the error is logged.
 type RequestHook func(ctx context.Context, rc RequestCtx) error
 
+// CompletionHook runs in the background after the request, so that the client
+// does not wait, and possibly at the same time as those of other requests.
+// ReqCtx.Req is a copy of the request, so use ReqCtx.Meta or ReqCtx.TraceID to
+// recognize one from a request hook. Its body can no longer be read. Its Trailer
+// is nil if the upload was not read to the end. The files of a form that a
+// request hook has parsed stay until the hooks have ended.
+//
+// The context of the hook and that of ReqCtx.Req do not end with the request.
+// They end once a shutdown has used up its 30 seconds, even if the request, such
+// as an open WebSocket, took until then. For a configuration that a reload has
+// replaced, the 30 seconds start when its last connection ends.
 type CompletionHook func(ctx context.Context, rc ResponseCtx) error
 
 type Registration struct {
@@ -76,7 +88,9 @@ type Registration struct {
 // Matcher selects requests. An empty field matches all of them. Host ignores
 // case, a port and a trailing dot on either side. PathPrefix is compared with
 // Path as it is. The proxy also runs a hook with a PathPrefix if the origin
-// could read the path differently, for example "//admin" as "/admin".
+// could read the path differently, for example "//admin" as "/admin". If request
+// hooks change the method, those for the original one still run, also after the
+// request.
 type Matcher struct {
 	Host       string
 	PathPrefix string
@@ -117,6 +131,9 @@ func (m Matcher) Matches(rc RequestCtx) bool {
 	return true
 }
 
+// ResolvedHook is a hook as configured for a backend. Its context ends after
+// Timeout, if set. A handler has to return then, because nothing else can stop
+// it. A result without an error that comes later counts as a timeout.
 type ResolvedHook struct {
 	Registration Registration
 	Matcher      Matcher

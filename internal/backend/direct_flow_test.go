@@ -223,6 +223,7 @@ func TestDirectFlowObservedRequests(t *testing.T) {
 	}}}
 	observed := send()
 	require.NotEqual(t, direct, observed)
+	finishHooks(t, b)
 	require.Equal(t, http.StatusOK, completed.Status)
 	require.Equal(t, observed, completed.Headers.Get("X-Origin-Peer"))
 	require.NoError(t, completed.Err)

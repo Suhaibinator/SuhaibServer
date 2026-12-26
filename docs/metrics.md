@@ -23,7 +23,7 @@ Use `curl http://127.0.0.1:9091/metrics` to inspect the same data. Each running 
 | --- | --- |
 | `suhaibserver_active_connections{mode}` | Routed connections, including local TLS handshakes and pending TCP dials. The modes are `http` for TLS termination and `tcp` for pass-through. |
 | `suhaibserver_handshake_errors_total{stage}` | ClientHello read or parsing errors (`sniff`) and locally terminated connections closed before completing the TLS handshake (`tls`). |
-| `suhaibserver_origin_errors_total{mode}` | HTTP proxy errors handled by the reverse proxy or failed TCP origin connections. Origin HTTP status codes are counted separately. |
+| `suhaibserver_origin_errors_total{mode}` | HTTP requests that got no valid response from the origin and failed TCP origin connections. Requests that fail because of the client, for example during an upload, do not count. Origin HTTP status codes are counted separately. |
 | `suhaibserver_http_requests_total{status_class}` | Completed proxied requests grouped by `1xx` through `5xx` or `other`. |
 | `suhaibserver_http_request_duration_seconds` | Histogram measured at the same point as the completion hook, including response streaming. |
 

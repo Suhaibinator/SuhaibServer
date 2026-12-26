@@ -135,7 +135,7 @@ func (p *directTransport) exchange(c *directConn, r *http.Request, notify func(i
 		}
 		return nil, retry, err
 	}
-	res.Body = &directBody{ReadCloser: res.Body, c: c, stop: stop, keep: !res.Close}
+	res.Body = &directBody{ReadCloser: res.Body, ctx: r.Context(), c: c, stop: stop, keep: !res.Close}
 	return res, false, nil
 }
 
@@ -274,7 +274,7 @@ func (p *directTransport) forwardBodyless(
 				}
 				return true, nil, readErr, false
 			}
-			res.Body = &directBody{ReadCloser: res.Body, c: c, stop: stop, keep: !res.Close}
+			res.Body = &directBody{ReadCloser: res.Body, ctx: ctx, c: c, stop: stop, keep: !res.Close}
 			return false, res, nil, false
 		}
 
@@ -382,6 +382,7 @@ func streamFixedBody(s *directRequest, c *directConn, rem int64) (bool, error) {
 
 type directBody struct {
 	io.ReadCloser
+	ctx       context.Context // closes c when it ends
 	c         *directConn
 	stop      func() bool
 	eof, keep bool
@@ -392,6 +393,8 @@ func (b *directBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err == io.EOF {
 		b.eof = true
+	} else if err != nil && b.ctx.Err() != nil {
+		err = b.ctx.Err() // like http.Transport, so that ReverseProxy does not blame the origin
 	}
 	return n, err
 }
