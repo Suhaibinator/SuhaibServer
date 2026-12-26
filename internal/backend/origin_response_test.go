@@ -1,6 +1,9 @@
 package backend
 
 import (
+	"bufio"
+	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -164,4 +168,69 @@ func TestBodylessHintsHaveNoContentLength(t *testing.T) {
 	r.Header.Set("Accept-Encoding", "identity")
 	require.True(t, b.serveBodyless(w, r, "192.0.2.1"))
 	require.Equal(t, []string{"103 []", "200 [0]"}, w.got)
+}
+
+// Completion hooks must learn which header the client got, not the origin's.
+func TestCompletionHooksGetSentHeader(t *testing.T) {
+	const alt = `h3=":443"; ma=86400`
+	const page = "HTTP/1.1 200 OK\r\nX-A: 1\r\n"
+	tests := map[string]struct {
+		reply string
+		want  http.Header
+	}{
+		"/page": {page + "Content-Length: 0\r\n\r\n", http.Header{"Alt-Svc": {alt}, "X-A": {"1"}, "Content-Length": {"0"}}},
+		"/none": {"HTTP/1.1 204 No Content\r\nX-A: 1\r\nContent-Length: 5\r\n\r\n", http.Header{"Alt-Svc": {alt}, "X-A": {"1"}}},
+		// ReverseProxy sends what the header had before with the hints only.
+		"/hints":       {"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n" + page + "Content-Length: 0\r\n\r\n", http.Header{"X-A": {"1"}, "Content-Length": {"0"}}},
+		"/trailer":     {page + "Trailer: X-T\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: 1\r\n\r\n", http.Header{"Alt-Svc": {alt}, "X-A": {"1"}, "Trailer": {"X-T"}}},
+		"/alternative": {page + "Alt-Svc: a\r\nContent-Length: 0\r\n\r\n", http.Header{"X-A": {"1"}, "Alt-Svc": {alt, "a"}, "Content-Length": {"0"}}},
+		"/bad":         {"nonsense\r\n\r\n", http.Header{"Alt-Svc": {alt}, "Content-Type": {"text/plain; charset=utf-8"}, "X-Content-Type-Options": {"nosniff"}}},
+		"/upgrade":     {"HTTP/1.1 101 Switching Protocols\r\nX-A: 1\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n", http.Header{"Alt-Svc": {alt}, "X-A": {"1"}, "Connection": {"Upgrade"}, "Upgrade": {"x"}}},
+	}
+	_, host, port := startRawOrigin(t, func(req string) string { return tests[strings.Fields(req)[1]].reply })
+	b := localHTTPBackend(t, config.BackendConfig{Hostname: "one.test", OriginServer: host, OriginPort: port})
+	routeOneTest(b)
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	b.SetOriginTransport(tr)
+	results := make(chan hooks.ResponseCtx, 1)
+	b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestCompleted,
+		Handler: hooks.CompletionHook(func(_ context.Context, rc hooks.ResponseCtx) error { results <- rc; return nil })}}}
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Alt-Svc", alt) // as the proxy does when it offers HTTP/3
+		b.serveHTTP(w, r)
+	}))
+	defer proxy.Close()
+	clientTLS := proxy.Client().Transport.(*http.Transport).TLSClientConfig
+	for path, tc := range tests {
+		t.Run(path[1:], func(t *testing.T) {
+			conn, err := tls.Dial("tcp", proxy.Listener.Addr().String(), clientTLS)
+			require.NoError(t, err)
+			defer conn.Close()
+			upgrade := ""
+			if path == "/upgrade" {
+				upgrade = "Connection: Upgrade\r\nUpgrade: x\r\n"
+			}
+			_, err = io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: one.test\r\n"+upgrade+"\r\n")
+			require.NoError(t, err)
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			if resp.StatusCode == http.StatusEarlyHints {
+				resp, err = http.ReadResponse(br, nil)
+				require.NoError(t, err)
+			}
+			conn.Close()
+			rc := <-results
+			require.Equal(t, resp.StatusCode, rc.Status)
+			require.Equal(t, tc.want, rc.Headers)
+			for name, values := range rc.Headers {
+				if name == "Trailer" { // ReadResponse moves it.
+					require.Equal(t, http.Header{"X-T": nil}, resp.Trailer)
+				} else {
+					require.Equal(t, values, resp.Header[name], name)
+				}
+			}
+		})
+	}
 }
