@@ -677,3 +677,17 @@ func TestUploadEndedByHook(t *testing.T) {
 		}
 	}
 }
+
+// Once the completion hooks run, the body belongs to the server again.
+func TestClientBodyEnd(t *testing.T) {
+	for _, all := range []bool{true, false} {
+		b := &clientBody{ReadCloser: io.NopCloser(strings.NewReader("body")), length: -1}
+		if all {
+			_, err := io.ReadAll(b)
+			require.NoError(t, err)
+		}
+		require.Equal(t, all, b.end())
+		_, err := b.Read(make([]byte, 1))
+		require.ErrorIs(t, err, http.ErrBodyReadAfterClose)
+	}
+}
