@@ -321,6 +321,11 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.activity, _ = r.Context().Value(connActivityKey{}).(*connActivity)
 	}
 	s := &stallWriter{ResponseWriter: w, limit: h.limit, activity: h.activity, client: r.RemoteAddr}
+	if r.ProtoMajor == 3 {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		s.cancel, r = cancel, r.WithContext(ctx)
+	}
 	h.next.ServeHTTP(s, r)
 	// The server sends the rest once this returns: the end of the body or, over
 	// HTTP/3, all of a small response. See also noWriteTimeout.
@@ -337,8 +342,9 @@ type stallWriter struct {
 	limit    time.Duration
 	activity *connActivity
 	client   string
-	accepted int   // bytes since the last activity.touch
-	sent     int64 // body bytes; the servers do not tell how many were read
+	cancel   func() // ends the request, or nil if the server does when a write fails
+	accepted int    // bytes since the last activity.touch
+	sent     int64  // body bytes; the servers do not tell how many were read
 
 	mu    sync.Mutex
 	timer *time.Timer // nil before the first write
@@ -380,6 +386,10 @@ func (w *stallWriter) expired() {
 	}
 	zap.S().Infof("Ending a stalled response to %s: no data taken for %v", w.client, w.limit)
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(aLongTimeAgo)
+	// ReverseProxy ignores that a flush fails and goes on to wait for the origin.
+	if w.cancel != nil {
+		w.cancel()
+	}
 }
 
 // WriteHeader sends informational responses at once, and over HTTP/3 these are
@@ -437,17 +447,19 @@ func (c *directH2Conn) resetStalledLocked(now time.Time) int {
 	return n
 }
 
-// stallDueLocked returns when st, which waits for credit, counts as stalled.
+// stallDueLocked returns when st, which waits for credit, counts as stalled. The
+// client may have to read the data of other streams first. Its credit does not tell
+// how much it has read, because it can also grant some to enlarge its windows. So
+// all that it was sent counts.
 func (c *directH2Conn) stallDueLocked(st *h2Stream) time.Time {
 	limit := c.b.ClientStallTimeout
-	since, unread := st.blockedSince, st.maxDelta-(st.sendWindow-c.peerInitWindow)
+	since := st.blockedSince
 	if st.sendWindow > 0 { // It waits for the connection's credit, which others can take.
-		unread = c.maxSendWindow - c.connSendWindow
 		if spared := c.connCreditAt.Add(limit/stallChecks - limit); spared.After(since) {
 			since = spared
 		}
 	}
-	return since.Add(stallLimit(limit, unread))
+	return since.Add(stallLimit(limit, c.sent))
 }
 
 // scheduleStallLocked has the monitor look for stalled streams in time for st.

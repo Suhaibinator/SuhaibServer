@@ -174,7 +174,7 @@ type directH2Conn struct {
 	handlers          int                  // running handlers, including reset streams
 	pending           []*h2Stream
 	connSendWindow    int64
-	maxSendWindow     int64 // highest connSendWindow so far
+	sent              int64 // body bytes of all streams
 	peerInitWindow    int64
 	peerMaxFrame      int
 	connRecvAvail     int64
@@ -218,7 +218,6 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		trusted:        b.trusts(remoteIP),
 		streams:        make(map[uint32]*h2Stream),
 		connSendWindow: h2DefaultWindow,
-		maxSendWindow:  h2DefaultWindow,
 		peerInitWindow: h2DefaultWindow,
 		peerMaxFrame:   h2MinMaxFrameSize,
 		connRecvAvail:  h2ConnRecvWindow,
@@ -588,7 +587,6 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		if c.connSendWindow > h2MaxWindow {
 			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
 		}
-		c.maxSendWindow = max(c.maxSendWindow, c.connSendWindow)
 		if !c.nextStall.IsZero() {
 			c.connCreditAt = time.Now()
 		}
@@ -611,7 +609,6 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		c.resetStreamLocked(st, h2ErrFlowControl, true)
 		return nil
 	}
-	st.maxDelta = max(st.maxDelta, st.sendWindow-c.peerInitWindow)
 	c.flowCond.Broadcast()
 	return nil
 }
@@ -1187,6 +1184,13 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 	return next
 }
 
+// useCreditLocked records that st sends n bytes.
+func (c *directH2Conn) useCreditLocked(st *h2Stream, n int64) {
+	st.sendWindow -= n
+	c.connSendWindow -= n
+	c.sent += n
+}
+
 // acquireSendLocked waits for flow-control credit for up to want bytes.
 func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 	for {
@@ -1199,8 +1203,7 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 		n := int64(min(want, c.peerMaxFrame))
 		n = min(n, st.sendWindow, c.connSendWindow)
 		if n > 0 {
-			st.sendWindow -= n
-			c.connSendWindow -= n
+			c.useCreditLocked(st, n)
 			st.blockedSince = time.Time{}
 			return int(n), nil
 		}
@@ -1465,8 +1468,7 @@ func (c *directH2Conn) sendBodyLocked(st *h2Stream, b []byte, endStream bool) er
 			b = b[n:]
 			continue
 		}
-		st.sendWindow -= int64(n)
-		c.connSendWindow -= int64(n)
+		c.useCreditLocked(st, int64(n))
 		fin := endStream && n == rest
 		if fin {
 			c.localEndLocked(st)

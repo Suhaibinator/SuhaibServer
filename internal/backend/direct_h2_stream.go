@@ -55,7 +55,6 @@ type h2Stream struct {
 
 	// Guarded by c.mu.
 	sendWindow   int64
-	maxDelta     int64 // highest sendWindow so far, less the connection's peerInitWindow
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
@@ -620,8 +619,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		c.mu.Lock()
 		if !st.reset && st.sendWindow >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
 			if c.appendHeadersLocked(st, blk, false) == nil {
-				st.sendWindow -= rem
-				c.connSendWindow -= rem
+				c.useCreditLocked(st, rem)
 				c.wbuf = appendH2FrameHeader(c.wbuf, int(rem), h2FrameData, h2FlagEndStream, st.id)
 				c.wbuf = append(c.wbuf, body...)
 				c.localEndLocked(st)
