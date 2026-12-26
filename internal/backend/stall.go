@@ -329,23 +329,28 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor == 3 {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		s.cancel, r = cancel, r.WithContext(ctx)
+		s.cancel = cancel
+		*r = *r.WithContext(ctx) // The server adds the trailers to this request later.
 	}
 	defer s.leave()
 	h.next.ServeHTTP(s, r)
 	s.leave()
 	// The server sends the rest once this returns: the end of the body or, over
 	// HTTP/3, all of a small response. See also noWriteTimeout.
-	if s.timer != nil || r.ProtoMajor == 3 {
-		wait := stallLimit(h.limit, s.sent)
-		if h.activity != nil && h.activity.large.Load() > 0 {
-			// Large responses may go first. A flush waits for as long as these move.
-			// Only the end of the stream comes after it, so allow a lot of time for it.
-			_ = s.FlushError()
-			wait = stallLimit(h.limit, math.MaxInt64)
-		}
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait))
+	if s.ended || s.timer == nil && r.ProtoMajor == 2 {
+		return
 	}
+	wait := stallLimit(h.limit, s.sent)
+	if h.activity != nil && h.activity.large.Load() > 0 {
+		// Large responses may go first. A flush waits for as long as these move.
+		// Over HTTP/2, the end of the stream then needs no more credit from the
+		// client. Over HTTP/3, trailers do, and they can have to wait as well.
+		if s.FlushError() != nil || r.ProtoMajor == 2 {
+			return
+		}
+		wait = stallLimit(h.limit, math.MaxInt64)
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait))
 }
 
 // stallWriter ends a response when a write is blocked for limit. The servers'
@@ -364,6 +369,7 @@ type stallWriter struct {
 	mu    sync.Mutex
 	timer *time.Timer // nil before the first write
 	due   time.Time   // when the current write is stalled; zero if there is none
+	ended bool        // by expired
 }
 
 func (w *stallWriter) begin() {
@@ -399,6 +405,7 @@ func (w *stallWriter) expired() {
 		w.timer.Reset(wait)
 		return
 	}
+	w.ended = true
 	zap.L().Info("Ending a stalled response that takes no data",
 		zap.String("remoteAddr", w.client), zap.Duration("limit", w.limit))
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(aLongTimeAgo)
