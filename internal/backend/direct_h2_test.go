@@ -61,7 +61,11 @@ type rawH2Client struct {
 
 func newRawH2Client(t *testing.T, addr string, roots *x509.CertPool, settings ...http2.Setting) *rawH2Client {
 	t.Helper()
-	conn := dialDirectH1TLS(t, addr, roots, "h2")
+	return newRawH2ClientOn(t, dialDirectH1TLS(t, addr, roots, "h2"), settings...)
+}
+
+func newRawH2ClientOn(t *testing.T, conn *tls.Conn, settings ...http2.Setting) *rawH2Client {
+	t.Helper()
 	require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
 	_, err := io.WriteString(conn, http2.ClientPreface)
 	require.NoError(t, err)
@@ -1141,6 +1145,19 @@ func TestDirectH2GracefulAndForcedShutdown(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, http2.ErrCodeNo, code)
 	require.Equal(t, slowID, active.goAwayLast)
+	// Requests that it sent before it learned of that are ignored, with all their
+	// frames, because it can send them again.
+	late := active.send(h2Req("POST", "/slow", ae), false)
+	require.NoError(t, active.fr.WriteData(late, false, []byte("x")))
+	require.NoError(t, active.fr.WriteWindowUpdate(late, 1))
+	require.NoError(t, active.fr.WriteRSTStream(late, http2.ErrCodeCancel))
+	require.NoError(t, active.fr.WritePing(false, [8]byte{}))
+	for len(active.pingAcks) == 0 {
+		require.True(t, active.readFrame())
+	}
+	require.Zero(t, active.resp(late).frames)
+	require.False(t, active.resp(late).rst)
+	require.Empty(t, started)
 	close(release)
 	r := active.wait(slowID)
 	require.Equal(t, "ok", string(r.body))

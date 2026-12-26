@@ -12,19 +12,21 @@ import (
 
 type SniSniffer struct {
 	MaxReadSize int           // e.g., 65536
-	Timeout     time.Duration // e.g., 5 * time.Second
+	Timeout     time.Duration // for the whole ClientHello, e.g., 5 * time.Second
 }
 
 // SniffSNI reads complete TLS records until the ClientHello is available.
 // Return the original bytes, including record headers, for replay to the
 // terminating server or passthrough origin.
 func (s *SniSniffer) SniffSNI(conn net.Conn) (sni string, allData []byte, err error) {
+	// Set the deadline once. Otherwise, a client that sends one small record at
+	// a time could hold the connection for hours.
+	if s.Timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(s.Timeout))
+	}
 	var header [5]byte
 	var handshake []byte
 	for {
-		if s.Timeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(s.Timeout))
-		}
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
 			return "", allData, fmt.Errorf("failed reading record header: %v", err)
 		}
@@ -43,9 +45,6 @@ func (s *SniSniffer) SniffSNI(conn net.Conn) (sni string, allData []byte, err er
 		allData = append(allData, header[:]...)
 		end := len(allData) + size
 		payload := allData[len(allData):end:end]
-		if s.Timeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(s.Timeout))
-		}
 		if _, err := io.ReadFull(conn, payload); err != nil {
 			return "", allData, fmt.Errorf("failed reading record payload: %v", err)
 		}

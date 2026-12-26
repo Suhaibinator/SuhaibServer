@@ -50,6 +50,8 @@ func newStaticRoutes(cfg *Config, backends map[string]*backend.Backend) *staticR
 	for _, b := range backends {
 		b.AdvertiseHTTP3 = cfg.HTTP3 && b.TerminateTLS
 		b.TrustedProxies = trusted
+		b.ClientIdleTimeout = cfg.ClientIdleTimeout.Duration
+		b.ClientStallTimeout = cfg.ClientStallTimeout.Duration
 		if base == nil || !b.TerminateTLS || b.ReverseProxy == nil {
 			continue
 		}
@@ -121,6 +123,17 @@ func redirectHandler(routes routing, httpsPort string) http.Handler {
 	})
 }
 
+// Nothing but short redirects is served over plain HTTP, so all of it is limited.
+func newRedirectServer(routes routing, httpsPort string) *http.Server {
+	return &http.Server{
+		Handler:           redirectHandler(routes, httpsPort),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+}
+
 // serve owns all listeners and waits for all connection handlers to exit.
 func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gracePeriod time.Duration) error {
 	_, httpsPort, err := net.SplitHostPort(httpsLn.Addr().String())
@@ -129,7 +142,7 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 		_ = httpsLn.Close()
 		return fmt.Errorf("HTTPS listener address: %w", err)
 	}
-	redirects := &http.Server{Handler: redirectHandler(routes, httpsPort)}
+	redirects := newRedirectServer(routes, httpsPort)
 	zap.S().Infof("Listening for HTTP on %s and HTTPS on %s", httpLn.Addr(), httpsLn.Addr())
 
 	// Existing tunnels remain usable until their grace period expires.

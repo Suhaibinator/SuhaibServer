@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -62,6 +63,7 @@ type h2Stream struct {
 	body         *h2Body
 	declBodyLen  int64
 	bodyBytes    int64
+	blockedSince time.Time // when it ran out of flow-control credit, or zero
 	cancel       func()
 
 	canceled     atomic.Bool
@@ -617,8 +619,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 		c.mu.Lock()
 		if !st.reset && st.sendWindow >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
 			if c.appendHeadersLocked(st, blk, false) == nil {
-				st.sendWindow -= rem
-				c.connSendWindow -= rem
+				c.useCreditLocked(st, rem)
 				c.wbuf = appendH2FrameHeader(c.wbuf, int(rem), h2FrameData, h2FlagEndStream, st.id)
 				c.wbuf = append(c.wbuf, body...)
 				c.localEndLocked(st)

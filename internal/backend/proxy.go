@@ -103,9 +103,15 @@ func (p *Proxy) HandleConnectionContext(ctx context.Context, conn net.Conn) {
 		zap.S().Errorf("Error handling backend for SNI=%q: %v", sni, err)
 		pconn.Close()
 	}
+	if client := stallConnOf(pconn); client != nil {
+		client.finish(ctx)
+	}
 }
 
 func (b *Backend) replayConn(conn net.Conn, prefix []byte) net.Conn {
+	if b.TerminateTLS && b.ClientStallTimeout > 0 {
+		conn = &stallConn{Conn: conn, limit: b.ClientStallTimeout}
+	}
 	pc := proxy_router.NewPeekedConn(conn, prefix)
 	if b.TCPSplice && !b.TerminateTLS {
 		return pc.WithSplice()

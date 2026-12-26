@@ -56,7 +56,10 @@ func startConfigProxy(t *testing.T, cfg *Config) *policyProxy {
 	for i := range cfg.Backends {
 		b := &cfg.Backends[i]
 		p.roots.AddCert(testIdentity(t, dir, b.Hostname, x509.ExtKeyUsageServerAuth).Leaf)
-		b.TerminateTLS, b.OriginServer, b.OriginPort = true, host, port
+		b.TerminateTLS = true
+		if b.OriginServer == "" {
+			b.OriginServer, b.OriginPort = host, port
+		}
 		b.TLSCertFile, b.TLSKeyFile = b.Hostname+".crt", b.Hostname+".key"
 		if b.MTLSPolicy != nil {
 			b.MTLSEnabled, b.RootCAFile = true, "client.test.crt"

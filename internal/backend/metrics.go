@@ -1,9 +1,7 @@
 package backend
 
 import (
-	"crypto/tls"
 	"fmt"
-	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -42,14 +40,6 @@ func (p *Proxy) SetMetrics(m *Metrics) {
 	}
 	if p.defaultBck != nil {
 		p.defaultBck.metrics = m
-	}
-}
-
-func (m *Metrics) connState(c net.Conn, state http.ConnState) {
-	if state == http.StateClosed {
-		if tc, ok := c.(*tls.Conn); ok && !tc.ConnectionState().HandshakeComplete {
-			m.handshakeErrors.Add(1)
-		}
 	}
 }
 
