@@ -14,10 +14,6 @@ import (
 // origin to try. It leaves time to repeat a lost packet or two.
 var tunnelDialTimeout = 10 * time.Second
 
-func tunnelTCP(client net.Conn, backendAddr string) error {
-	return tunnelTCPContext(context.Background(), client, backendAddr)
-}
-
 func tunnelTCPContext(ctx context.Context, client net.Conn, backendAddr string) error {
 	server, err := (&net.Dialer{Timeout: tunnelDialTimeout}).DialContext(ctx, "tcp", backendAddr)
 	if err != nil {

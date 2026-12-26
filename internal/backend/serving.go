@@ -46,16 +46,6 @@ func (h plainHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.next.ServeHTTP(w, r)
 }
 
-type plainConnTrack struct {
-	ctx  context.Context
-	done chan struct{}
-	once sync.Once
-}
-
-func (t *plainConnTrack) finish() {
-	t.once.Do(func() { close(t.done) })
-}
-
 func (b *Backend) newHTTPHandler(localAddr net.Addr) http.Handler {
 	if b.AdvertiseHTTP3 && localAddr != nil {
 		_, port, _ := net.SplitHostPort(localAddr.String())
@@ -70,8 +60,11 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 		return errors.New("inboundTLSConfig is nil; cannot terminate TLS")
 	}
 
-	if b.canServeDirectH1() {
-		return b.serveDirectConnection(ctx, conn)
+	if b.servesDirectly() {
+		// Without the client's address, leave the forwarding headers to ReverseProxy.
+		if remoteIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String()); remoteIP != "" {
+			return b.serveDirectConnection(ctx, conn, remoteIP)
+		}
 	}
 
 	b.startHTTP.Do(func() {
@@ -102,7 +95,7 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 		return http.ErrServerClosed
 	}
 
-	// Keep Handle synchronous for the caller that tracks active connections.
+	// Keep HandleContext synchronous for the caller that tracks active connections.
 	c := &trackedConn{Conn: conn, ctx: ctx, done: make(chan struct{})}
 	// HTTP upgrades can hijack the connection. Force-close it on the caller's
 	// hard deadline even after net/http has stopped tracking it.
@@ -118,19 +111,16 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 	}
 }
 
-// handoffToPlainHTTP passes an already-handshaked TLS connection (an HTTP/1.1
-// connection that sent a complex request, or any connection without a usable
-// remote address) to net/http.Server.Serve.
+// handoffToPlainHTTP passes an already-handshaked HTTP/1.1 connection that sent
+// a complex request to net/http.Server.Serve. That request starts with prefix.
 func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, state tls.ConnectionState, prefix []byte) error {
 	b.startPlainHTTP.Do(func() {
 		s := &backendHTTPServer{
-			// HTTP/2 gets here only without a remote address, which TCP always
-			// has. So limitStalls, which does nothing for HTTP/1.1, is left out.
+			// limitStalls does nothing for HTTP/1.1, so it is left out.
 			server: &http.Server{
 				Handler:           plainHTTPHandler{next: b.newHTTPHandler(tlsConn.LocalAddr())},
 				ErrorLog:          HTTPErrorLog,
-				ConnContext:       b.plainConnectionContext,
-				ConnState:         b.plainConnState,
+				ConnContext:       plainConnectionContext,
 				ReadHeaderTimeout: 10 * time.Second,
 				IdleTimeout:       b.ClientIdleTimeout,
 			},
@@ -148,34 +138,6 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 	if s == nil {
 		_ = tlsConn.Close()
 		return http.ErrServerClosed
-	}
-
-	// Pass concrete *tls.Conn for ALPN "h2" so net/http dispatches HTTP/2 on
-	// both Go 1.26 (concrete *tls.Conn assertion) and Go 1.27+ without wrapper overhead.
-	if state.NegotiatedProtocol == "h2" && len(prefix) == 0 {
-		track := &plainConnTrack{ctx: ctx, done: make(chan struct{})}
-		b.plainConnsMu.Lock()
-		if b.plainConns == nil {
-			b.plainConns = make(map[*tls.Conn]*plainConnTrack)
-		}
-		b.plainConns[tlsConn] = track
-		b.plainConnsMu.Unlock()
-
-		stop := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
-		defer stop()
-		select {
-		case s.listener.incoming <- tlsConn:
-			<-track.done
-			return nil
-		case <-s.listener.closed:
-			b.finishPlainConn(tlsConn)
-			_ = tlsConn.Close()
-			<-s.done
-			if errors.Is(s.err, http.ErrServerClosed) {
-				return nil
-			}
-			return s.err
-		}
 	}
 
 	c := &replayTLSConn{
@@ -202,39 +164,10 @@ func (b *Backend) handoffToPlainHTTP(ctx context.Context, tlsConn *tls.Conn, sta
 	}
 }
 
-func (b *Backend) plainConnectionContext(base context.Context, conn net.Conn) context.Context {
-	if raw, ok := conn.(*replayTLSConn); ok {
-		ctx := context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
-		return context.WithValue(ctx, replayTLSStateKey{}, &raw.state)
-	}
-	if tc, ok := conn.(*tls.Conn); ok {
-		b.plainConnsMu.Lock()
-		track := b.plainConns[tc]
-		b.plainConnsMu.Unlock()
-		if track != nil {
-			return context.WithValue(track.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
-		}
-	}
-	return base
-}
-
-func (b *Backend) plainConnState(conn net.Conn, state http.ConnState) {
-	if state != http.StateClosed {
-		return
-	}
-	if tc, ok := conn.(*tls.Conn); ok {
-		b.finishPlainConn(tc)
-	}
-}
-
-func (b *Backend) finishPlainConn(tc *tls.Conn) {
-	b.plainConnsMu.Lock()
-	track := b.plainConns[tc]
-	delete(b.plainConns, tc)
-	b.plainConnsMu.Unlock()
-	if track != nil {
-		track.finish()
-	}
+func plainConnectionContext(base context.Context, conn net.Conn) context.Context {
+	raw := conn.(*replayTLSConn)
+	ctx := context.WithValue(raw.ctx, http.ServerContextKey, base.Value(http.ServerContextKey))
+	return context.WithValue(ctx, replayTLSStateKey{}, &raw.state)
 }
 
 // Shutdown rejects future TLS handoffs and drains active HTTP requests.

@@ -11,9 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -22,78 +20,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/stretchr/testify/require"
 )
-
-func startTLSBackendMode(t *testing.T, handler http.HandlerFunc, directMaxIdle int, advertiseH3 bool) (*Backend, string, *x509.CertPool) {
-	t.Helper()
-	if directMaxIdle > 0 && !supportsIdleCheck {
-		t.Skip("direct forwarding unavailable")
-	}
-	certPEM, keyPEM, err := generateSelfSignedCert()
-	require.NoError(t, err)
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "edge.crt")
-	keyFile := filepath.Join(dir, "edge.key")
-	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(certPEM)
-
-	origin := httptest.NewServer(handler)
-	t.Cleanup(origin.Close)
-	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
-	require.NoError(t, err)
-
-	b, err := NewBackendFromConfig(config.BackendConfig{
-		Hostname:          "one.test",
-		TerminateTLS:      true,
-		TLSCertFile:       certFile,
-		TLSKeyFile:        keyFile,
-		OriginServer:      host,
-		OriginPort:        port,
-		DirectHTTPMaxIdle: directMaxIdle,
-	}, config.BackendHookPlan{})
-	require.NoError(t, err)
-	b.AdvertiseHTTP3 = advertiseH3
-	tr := &http.Transport{DialContext: dialLoopback}
-	b.SetOriginTransport(tr)
-	t.Cleanup(tr.CloseIdleConnections)
-	t.Cleanup(b.CloseDirectConnections)
-	if directMaxIdle > 0 {
-		require.True(t, b.canServeDirectH1())
-	} else {
-		require.False(t, b.canServeDirectH1())
-	}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ln.Close() })
-
-	connCtx, cancelConns := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = b.Shutdown(shutdownCtx)
-		cancelConns()
-	})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() { _ = b.HandleContext(connCtx, c, "one.test") }()
-		}
-	}()
-	return b, ln.Addr().String(), roots
-}
 
 // TestPR61HeadThenGet verifies that a failed HEAD request (502 Bad Gateway)
 // never writes body bytes onto the connection, keeping a subsequent GET framed.
 func TestPR61HeadThenGet(t *testing.T) {
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			c, _, err := w.(http.Hijacker).Hijack()
 			if err == nil {
@@ -103,7 +36,7 @@ func TestPR61HeadThenGet(t *testing.T) {
 		}
 		w.Header().Set("Content-Length", "2")
 		_, _ = io.WriteString(w, "ok")
-	}, false)
+	}, backendOptions{})
 
 	c := dialDirectH1TLS(t, addr, roots, "http/1.1")
 	rd := bufio.NewReader(c)
@@ -130,14 +63,14 @@ func TestPR61HeadThenGet(t *testing.T) {
 func TestPR61Stream(t *testing.T) {
 	ready, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		_, _ = io.WriteString(w, "1\n")
 		w.(http.Flusher).Flush()
 		close(ready)
 		<-release
 		_, _ = io.WriteString(w, "2\n")
-	}, false)
+	}, backendOptions{})
 
 	c := dialDirectH1TLS(t, addr, roots, "http/1.1")
 	rd := bufio.NewReader(c)
@@ -164,14 +97,14 @@ func TestPR61Stream(t *testing.T) {
 func TestPR61Disconnect(t *testing.T) {
 	ready, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	defer close(release)
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		close(ready)
 		select {
 		case <-r.Context().Done():
 			close(done)
 		case <-release:
 		}
-	}, false)
+	}, backendOptions{})
 
 	c := dialDirectH1TLS(t, addr, roots, "http/1.1")
 	_, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n")
@@ -200,7 +133,7 @@ func TestDirectH1DisconnectMidStreamAndPipelinedProbe(t *testing.T) {
 	defer close(streamRelease)
 	slowEntered, slowRelease := make(chan struct{}), make(chan struct{})
 
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/stream-abort":
 			w.Header().Set("Content-Type", "application/x-ndjson")
@@ -221,7 +154,7 @@ func TestDirectH1DisconnectMidStreamAndPipelinedProbe(t *testing.T) {
 			w.Header().Set("Content-Length", "6")
 			_, _ = io.WriteString(w, "second")
 		}
-	}, false)
+	}, backendOptions{})
 
 	// 1. Mid-stream client disconnect cancels origin.
 	sc := dialDirectH1TLS(t, addr, roots, "http/1.1")
@@ -360,12 +293,13 @@ func TestDirectH1DifferentialAgainstNetHTTP(t *testing.T) {
 		}
 	}
 
-	_, stdAddr, stdRoots := startTLSBackendMode(t, originHandler, 0, true)
-	_, dirAddr, dirRoots := startTLSBackendMode(t, originHandler, 8, true)
+	standard, stdAddr, stdRoots := startBackendFor(t, originHandler, backendOptions{standard: true, http3: true})
+	direct, dirAddr, dirRoots := startBackendFor(t, originHandler, backendOptions{http3: true})
 
 	type wireStep struct {
 		raw       string
 		method    string
+		handedOff bool // to net/http, here or before
 		expect1xx int
 		is502     bool
 		expectEOF bool
@@ -386,13 +320,13 @@ func TestDirectH1DifferentialAgainstNetHTTP(t *testing.T) {
 		{
 			name: "special_path_and_protocol_relative_fallback",
 			steps: []wireStep{
-				{raw: "GET /a{b} HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET"},
+				{raw: "GET /a{b} HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET", handedOff: true},
 			},
 		},
 		{
 			name: "protocol_relative_uri",
 			steps: []wireStep{
-				{raw: "GET //evil.test/foo HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET"},
+				{raw: "GET //evil.test/foo HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET", handedOff: true},
 			},
 		},
 		{
@@ -451,26 +385,34 @@ func TestDirectH1DifferentialAgainstNetHTTP(t *testing.T) {
 		{
 			name: "client_connection_close",
 			steps: []wireStep{
-				{raw: "GET /close HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", method: "GET", expectEOF: true},
+				{raw: "GET /close HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", method: "GET", handedOff: true, expectEOF: true},
 			},
 		},
 		{
 			name: "http10_no_host",
 			steps: []wireStep{
-				{raw: "GET /h10 HTTP/1.0\r\n\r\n", method: "GET", expectEOF: true},
+				{raw: "GET /h10 HTTP/1.0\r\n\r\n", method: "GET", handedOff: true, expectEOF: true},
 			},
 		},
 		{
-			name: "post_and_oversized_req_header",
+			name: "post",
 			steps: []wireStep{
-				{raw: "POST /submit HTTP/1.1\r\nHost: one.test\r\nContent-Length: 5\r\n\r\nhello", method: "POST"},
-				{raw: "GET /bigreq HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\nX-Pad: " + bigHeaderVal + "\r\n\r\n", method: "GET"},
+				{raw: "GET /before HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET"},
+				{raw: "POST /submit HTTP/1.1\r\nHost: one.test\r\nContent-Length: 5\r\n\r\nhello", method: "POST", handedOff: true},
+				{raw: "GET /after HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET", handedOff: true},
+			},
+		},
+		{
+			name: "oversized_req_header",
+			steps: []wireStep{
+				{raw: "GET /before HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET"},
+				{raw: "GET /bigreq HTTP/1.1\r\nHost: one.test\r\nAccept-Encoding: identity\r\nX-Pad: " + bigHeaderVal + "\r\n\r\n", method: "GET", handedOff: true},
 			},
 		},
 		{
 			name: "malformed_request_400",
 			steps: []wireStep{
-				{raw: "GET / HTTP/1.1\r\nHost : one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET", expectEOF: true},
+				{raw: "GET / HTTP/1.1\r\nHost : one.test\r\nAccept-Encoding: identity\r\n\r\n", method: "GET", handedOff: true, expectEOF: true},
 			},
 		},
 	}
@@ -485,12 +427,12 @@ func TestDirectH1DifferentialAgainstNetHTTP(t *testing.T) {
 		closedEOF  bool
 	}
 
-	runSeq := func(t *testing.T, addr string, roots *x509.CertPool, steps []wireStep) []observedResp {
+	runSeq := func(t *testing.T, b *Backend, addr string, roots *x509.CertPool, steps []wireStep) []observedResp {
 		t.Helper()
 		c := dialDirectH1TLS(t, addr, roots, "http/1.1")
 		rd := bufio.NewReader(c)
 		out := make([]observedResp, 0, len(steps))
-		for _, st := range steps {
+		for i, st := range steps {
 			_, err := io.WriteString(c, st.raw)
 			require.NoError(t, err)
 			var obs observedResp
@@ -509,6 +451,12 @@ func TestDirectH1DifferentialAgainstNetHTTP(t *testing.T) {
 			obs.headers = resp.Header.Clone()
 			obs.trailers = resp.Trailer.Clone()
 			obs.body = body
+			// Otherwise, this could compare net/http with itself.
+			if b == standard || st.handedOff {
+				require.Zero(t, directH1Served(t, b), "step %d", i)
+			} else {
+				require.Equal(t, uint64(i+1), directH1Served(t, b), "step %d", i)
+			}
 			if st.expectEOF {
 				_, eofErr := rd.ReadByte()
 				obs.closedEOF = eofErr != nil
@@ -552,8 +500,9 @@ func TestDirectH1DifferentialAgainstNetHTTP(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stdRes := runSeq(t, stdAddr, stdRoots, tc.steps)
-			dirRes := runSeq(t, dirAddr, dirRoots, tc.steps)
+			eventually(t, "the connection of the last case to end", func() bool { return len(directH1Conns(direct)) == 0 })
+			stdRes := runSeq(t, standard, stdAddr, stdRoots, tc.steps)
+			dirRes := runSeq(t, direct, dirAddr, dirRoots, tc.steps)
 			require.Len(t, dirRes, len(stdRes))
 			for i := range stdRes {
 				st := tc.steps[i]
@@ -582,10 +531,10 @@ func TestDirectH1DifferentialAgainstNetHTTP(t *testing.T) {
 // connections automatically return their request/response scratch buffers to
 // the shared pool after sitting idle, and seamlessly resume serving afterward.
 func TestDirectH1IdleScratchReclamation(t *testing.T) {
-	b, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	b, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "2")
 		_, _ = io.WriteString(w, "ok")
-	}, false)
+	}, backendOptions{})
 
 	const numConns = 64
 	conns := make([]*tls.Conn, 0, numConns)
@@ -645,10 +594,10 @@ func TestDirectH1IdleConnectionMemoryReport(t *testing.T) {
 	measure := func(name string, directMaxIdle int) uint64 {
 		var delta uint64
 		t.Run(name, func(t *testing.T) {
-			b, addr, roots := startTLSBackendMode(t, func(w http.ResponseWriter, r *http.Request) {
+			b, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Length", "2")
 				_, _ = io.WriteString(w, "ok")
-			}, directMaxIdle, false)
+			}, backendOptions{standard: directMaxIdle == 0})
 
 			runtime.GC()
 			runtime.GC()

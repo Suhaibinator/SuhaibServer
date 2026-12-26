@@ -44,13 +44,8 @@ func localOrigin(t *testing.T, handler http.HandlerFunc) config.OriginConfig {
 
 func localHTTPBackend(t *testing.T, cfg config.BackendConfig) *Backend {
 	t.Helper()
-	cert, key, err := generateSelfSignedCert()
-	require.NoError(t, err)
-	dir := t.TempDir()
 	cfg.TerminateTLS = true
-	cfg.TLSCertFile, cfg.TLSKeyFile = dir+"/cert", dir+"/key"
-	require.NoError(t, os.WriteFile(cfg.TLSCertFile, cert, 0600))
-	require.NoError(t, os.WriteFile(cfg.TLSKeyFile, key, 0600))
+	cfg.TLSCertFile, cfg.TLSKeyFile, _ = writeTestCert(t)
 	b, err := NewBackendFromConfig(cfg, config.BackendHookPlan{})
 	require.NoError(t, err)
 	return b

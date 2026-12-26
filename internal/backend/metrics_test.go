@@ -56,10 +56,10 @@ func TestMetricsSniffAndTCP(t *testing.T) {
 		defer peer.Close()
 		_, _ = peer.Write([]byte("end"))
 	}(a)
-	p.HandleConnection(c)
+	p.HandleConnectionContext(t.Context(), c)
 	a, c = net.Pipe()
 	defer a.Close()
-	if err := b.Handle(c, "example.com"); err == nil {
+	if err := b.HandleContext(t.Context(), c, "example.com"); err == nil {
 		t.Fatal("expected origin dial to fail")
 	}
 	scrape(t, m, `handshake_errors_total{stage="sniff"} 1`, `origin_errors_total{mode="tcp"} 1`, `active_connections{mode="tcp"} 0`)
@@ -76,7 +76,7 @@ func TestMetricsSniffAndTCP(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = b.Handle(c, "example.com")
+		_ = b.HandleContext(t.Context(), c, "example.com")
 	}()
 	origin, err := ln.Accept()
 	if err != nil {
@@ -133,7 +133,7 @@ func TestMetricsHTTP(t *testing.T) {
 			if err != nil {
 				return
 			}
-			p.HandleConnection(conn)
+			p.HandleConnectionContext(t.Context(), conn)
 			done <- struct{}{}
 		}
 	}()

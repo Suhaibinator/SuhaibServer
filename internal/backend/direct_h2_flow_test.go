@@ -96,7 +96,7 @@ func TestDirectH2ParallelUploads(t *testing.T) {
 			w.WriteHeader(http.StatusConflict)
 		}
 	})
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	conn := dialDirectH1TLS(t, addr, roots, "h2")
 	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 	cc, err := (&http2.Transport{}).NewClientConn(conn)
@@ -180,7 +180,7 @@ func TestDirectH2SmallUploadChunksShareWindowUpdates(t *testing.T) {
 			}
 		}
 	})
-	_, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	_, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots)
 	id := c.send(h2Req("POST", "/"), false)
 	for i := range chunks {
@@ -229,7 +229,7 @@ func TestDirectH2TransferAllocations(t *testing.T) {
 		}
 	}
 	host, port := startHTTPOrigin(t, origin)
-	_, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	_, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
 	require.NoError(t, c.fr.WriteWindowUpdate(0, 1<<30))
 	c.fr.SetReuseFrames()
@@ -312,7 +312,7 @@ func TestDirectH2CreditWakesFewStreams(t *testing.T) {
 		{"connection", 1 << 20},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+			b, addr, roots := startBackend(t, host, port, backendOptions{})
 			c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: test.window})
 			c.autoWindow = false
 			var id uint32
@@ -365,7 +365,7 @@ func TestDirectH2CreditInAnyOrder(t *testing.T) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 		_, _ = w.Write(b)
 	})
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	for round := range 6 {
 		rng := rand.New(rand.NewPCG(uint64(round), 7))
 		window := int64(5000)
@@ -468,7 +468,7 @@ func TestDirectH2WaitingForRoomIsNoStall(t *testing.T) {
 	for name, late := range map[string]bool{"credit for the stream last": false, "credit for the connection last": true} {
 		t.Run(name, func(t *testing.T) {
 			host, port := startHTTPOrigin(t, echoRequest)
-			b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+			b, addr, roots := startBackend(t, host, port, backendOptions{})
 			b.ClientStallTimeout = time.Hour
 			c := newRawH2Client(t, addr, roots)
 			c.autoWindow = false // Its credit could arrive during the test.
@@ -529,7 +529,7 @@ type creditTest struct {
 
 func newCreditTest(t *testing.T, origin http.HandlerFunc) *creditTest {
 	host, port := startHTTPOrigin(t, origin)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := &creditTest{rawH2Client: newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})}
 	c.autoWindow = false
 	c.ping()
@@ -963,7 +963,7 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 		_, _ = w.Write(body)
 	})
 	gates := make(chan *writeGate, 1)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+	b, addr, roots := startBackend(t, host, port, backendOptions{wrapConn: func(c net.Conn) net.Conn {
 		g := newWriteGate(c)
 		gates <- g
 		return g
@@ -1093,7 +1093,7 @@ func TestDirectH2SmallResponsesPassLargeOnes(t *testing.T) {
 func newTestWriter(t *testing.T) *directH2Conn {
 	host, port := startHTTPOrigin(t, echoRequest)
 	conns := make(chan *refillConn, 1)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{wrapConn: func(c net.Conn) net.Conn {
+	b, addr, roots := startBackend(t, host, port, backendOptions{wrapConn: func(c net.Conn) net.Conn {
 		rc := &refillConn{Conn: c}
 		conns <- rc
 		return rc
@@ -1293,7 +1293,7 @@ func TestDirectH2StreamsTakeTurns(t *testing.T) {
 // Whatever a response consists of waits while the pending output is full.
 func TestDirectH2AllOutputWaitsForRoom(t *testing.T) {
 	host, port := startHTTPOrigin(t, echoRequest)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots)
 	require.Equal(t, 200, c.wait(c.get("/")).status)
 	sc := onlyH2Conn(t, b)
@@ -1366,7 +1366,7 @@ func TestDirectH2AllOutputWaitsForRoom(t *testing.T) {
 // that no longer comes.
 func TestDirectH2WriterEndsWithHandler(t *testing.T) {
 	host, port := startHTTPOrigin(t, echoRequest)
-	b, addr, roots := startH2BackendOptions(t, host, port, h2BackendOptions{})
+	b, addr, roots := startBackend(t, host, port, backendOptions{})
 	c := newRawH2Client(t, addr, roots, http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
 	c.ping()
 	sc := onlyH2Conn(t, b)

@@ -6,7 +6,6 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"strings"
-	"sync"
 
 	"golang.org/x/net/http/httpguts"
 )
@@ -23,22 +22,10 @@ type headerKV struct {
 	values []string
 }
 
-var headerKVPool = sync.Pool{New: func() any {
-	s := make([]headerKV, 0, 32)
-	return &s
-}}
-
 // writeOriginRequest avoids formatting and a transfer writer for a simple
 // request. Keep net/http's header ordering, validation and whitespace rules.
-func writeOriginRequest(w *bufio.Writer, r *http.Request) error {
-	p := headerKVPool.Get().(*[]headerKV)
-	err := writeOriginRequestWithScratch(w, r, (*p)[:0])
-	clear(*p)
-	headerKVPool.Put(p)
-	return err
-}
-
-func writeOriginRequestWithScratch(w *bufio.Writer, r *http.Request, kvs []headerKV) error {
+// It uses kvs as scratch space.
+func writeOriginRequest(w *bufio.Writer, r *http.Request, kvs []headerKV) error {
 	// Leave transfer framing, IDNA conversion, IPv6 zones, default user
 	// agents and trace callbacks to the standard writer.
 	agents, explicit := r.Header["User-Agent"]

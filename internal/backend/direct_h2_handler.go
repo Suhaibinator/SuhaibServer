@@ -265,7 +265,7 @@ func (c *directH2Conn) serveReceived(st *h2Stream, oc *directConn, limit int64) 
 		clear(hdr)
 		return nil
 	}
-	resp, _, err := oc.readStandardResponse(req, limit, notify)
+	resp, err := oc.readStandardResponse(req, limit, notify)
 	if err != nil {
 		st.discardOrigin(oc)
 		if st.canceled.Load() {

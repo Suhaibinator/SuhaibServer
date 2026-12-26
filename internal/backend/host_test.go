@@ -81,7 +81,7 @@ func TestDirectPathChecksHost(t *testing.T) {
 		origin, host, port := startRawOrigin(t, func(string) string {
 			return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
 		})
-		b, addr, roots := startBackendForOrigin(t, host, port, idle)
+		b, addr, roots := startBackend(t, host, port, backendOptions{standard: idle == 0})
 		c := newRawH2Client(t, addr, roots)
 		var served, fast uint64
 		for _, tc := range []struct {
@@ -153,7 +153,7 @@ func TestUpgradeToHTTPIsNotForwarded(t *testing.T) {
 			}
 			return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 		})
-		_, addr, roots := startBackendForOrigin(t, host, port, idle)
+		_, addr, roots := startBackend(t, host, port, backendOptions{standard: idle == 0})
 		for header, status := range map[string]int{
 			"Upgrade: h2c": 200,
 			"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__": 200,

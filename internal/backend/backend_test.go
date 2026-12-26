@@ -1,9 +1,7 @@
 package backend
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 )
@@ -12,9 +10,6 @@ import (
 // We demonstrate tests for both the "terminateTLS" == false case,
 // and the "terminateTLS" == true case.
 func TestNewBackend(t *testing.T) {
-	_, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	t.Run("terminateTLS=false", func(t *testing.T) {
 		// Build a BackendConfig that does NOT terminate TLS
 		bcfg := config.BackendConfig{

@@ -1,18 +1,13 @@
 package backend
 
 import (
-	"context"
 	"net/http"
 	"testing"
-	"time"
 )
 
 // TestBuildReverseProxy does a simple check that a ReverseProxy is created
 // with the correct origin host/port.
 func TestBuildReverseProxy(t *testing.T) {
-	_, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	t.Run("http scheme", func(t *testing.T) {
 		b := &Backend{
 			OriginScheme: "http",

@@ -25,7 +25,7 @@ func limitResponses(t *testing.T, b *Backend, d time.Duration) {
 	tr := b.ReverseProxy.Transport.(*http.Transport)
 	tr.ResponseHeaderTimeout = d
 	b.SetOriginTransport(tr)
-	require.Equal(t, b.directMaxIdle > 0, b.canServeDirectH1())
+	require.Equal(t, b.directMaxIdle > 0, b.servesDirectly())
 }
 
 // Only net/http parses a GET with a Content-Length, even an empty one. Where
@@ -201,8 +201,10 @@ func TestOriginResponseTimeoutOnReusedConnection(t *testing.T) {
 					return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 				})
 				defer close(release)
-				b, addr, roots := startBackendOnTransport(t, host, port, directIdle,
-					&http.Transport{DialContext: dialLoopback, ResponseHeaderTimeout: limit})
+				b, addr, roots := startBackend(t, host, port, backendOptions{
+					standard:  directIdle == 0,
+					transport: &http.Transport{DialContext: dialLoopback, ResponseHeaderTimeout: limit},
+				})
 				var get func(string) int
 				switch proto {
 				case "HTTP/1.1":

@@ -18,7 +18,7 @@ import (
 
 // Direct HTTP/2 connection loop.
 //
-// For backends that qualify for direct forwarding (see canServeDirectH1), a
+// For backends that qualify for direct forwarding (see servesDirectly), a
 // connection that negotiates ALPN "h2" is served here instead of being handed
 // to net/http's HTTP/2 server. One reader goroutine parses frames and keeps
 // connection state. Streams run on a small set of reusable per-connection

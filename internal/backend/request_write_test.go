@@ -43,13 +43,14 @@ func benchmarkWriteOriginRequest(b *testing.B, r *http.Request) {
 	for _, mode := range []string{"standard", "direct"} {
 		b.Run(mode, func(b *testing.B) {
 			w := bufio.NewWriter(io.Discard)
+			kvs := make([]headerKV, 0, 34)
 			b.ReportAllocs()
 			for b.Loop() {
 				var err error
 				if mode == "standard" {
 					err = r.Write(w)
 				} else {
-					err = writeOriginRequest(w, r)
+					err = writeOriginRequest(w, r, kvs)
 				}
 				if err != nil {
 					b.Fatal(err)
@@ -104,7 +105,7 @@ func TestWriteOriginRequest(t *testing.T) {
 		"invalid-query":   func(r *http.Request) { r.URL.RawQuery = "bad\r\n" },
 	} {
 		t.Run(name, func(t *testing.T) {
-			write := func(standard bool) (string, error) {
+			write := func(standard bool, kvs []headerKV) (string, error) {
 				r := originRequest(t)
 				customize(r)
 				var out bytes.Buffer
@@ -113,18 +114,21 @@ func TestWriteOriginRequest(t *testing.T) {
 				if standard {
 					err = r.Write(w)
 				} else {
-					err = writeOriginRequest(w, r)
+					err = writeOriginRequest(w, r, kvs)
 				}
 				require.NoError(t, w.Flush())
 				return out.String(), err
 			}
-			want, wantErr := write(true)
-			got, gotErr := write(false)
-			require.Equal(t, want, got)
-			if wantErr == nil {
-				require.NoError(t, gotErr)
-			} else {
-				require.EqualError(t, gotErr, wantErr.Error())
+			want, wantErr := write(true, nil)
+			// Without enough scratch space, net/http writes the headers.
+			for _, kvs := range [][]headerKV{make([]headerKV, 0, 34), nil} {
+				got, gotErr := write(false, kvs)
+				require.Equal(t, want, got)
+				if wantErr == nil {
+					require.NoError(t, gotErr)
+				} else {
+					require.EqualError(t, gotErr, wantErr.Error())
+				}
 			}
 		})
 	}
@@ -135,7 +139,7 @@ func TestWriteOriginRequestTrace(t *testing.T) {
 	called := false
 	trace := &httptrace.ClientTrace{WroteHeaders: func() { called = true }}
 	r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
-	require.NoError(t, writeOriginRequest(bufio.NewWriter(io.Discard), r))
+	require.NoError(t, writeOriginRequest(bufio.NewWriter(io.Discard), r, nil))
 	require.True(t, called)
 }
 
@@ -147,5 +151,5 @@ func TestWriteOriginRequestFlushError(t *testing.T) {
 	r := originRequest(t)
 	r.Header.Set("X-Large", strings.Repeat("v", 512))
 	w := bufio.NewWriterSize(failedOriginWrite{}, 128)
-	require.ErrorIs(t, writeOriginRequest(w, r), io.ErrClosedPipe)
+	require.ErrorIs(t, writeOriginRequest(w, r, make([]headerKV, 0, 34)), io.ErrClosedPipe)
 }

@@ -55,23 +55,27 @@ type cancelOnWrite struct {
 	cancel context.CancelFunc
 }
 
+// longHeader makes forwardBodyless leave a response to http.ReadResponse.
+var longHeader = "HTTP/1.1 200 OK\r\nX-Pad: " + strings.Repeat("x", 4096) + "\r\n"
+
 func TestDirectResponseHandoff(t *testing.T) {
-	p, origin := directTestPipe(t)
-	defer p.shutdown()
+	d := newDirectTest(t, backendOptions{})
+	var origin *originConn
 	for _, payload := range []string{"private", "", "ok"} {
-		resp := directTestResponse(t, p, origin, t.Context(),
-			"HTTP/1.1 200 OK\r\nSet-Cookie: origin\r\nContent-Length: "+strconv.Itoa(len(payload))+"\r\n\r\n"+payload)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		r.Header.Set("Accept-Encoding", "identity")
 		w := httptest.NewRecorder()
 		w.Header().Set("Set-Cookie", "edge")
-		s := &directRequest{w: w}
-		require.NoError(t, s.writeResponse(resp))
-		require.NoError(t, resp.Body.Close())
+		served := make(chan bool, 1)
+		go func() { served <- d.b.serveBodyless(w, r, "192.0.2.1") }()
+		if origin == nil {
+			origin = d.accept()
+		}
+		origin.serve("/", longHeader+"Set-Cookie: origin\r\nContent-Length: "+strconv.Itoa(len(payload))+"\r\n\r\n"+payload)
+		require.True(t, <-served)
 		require.Equal(t, payload, w.Body.String())
 		require.Equal(t, []string{"edge", "origin"}, w.Header().Values("Set-Cookie"))
-		c := p.take()
-		require.NotNil(t, c)
-		require.Equal(t, make([]byte, len(payload)), c.bw.AvailableBuffer()[:len(payload)])
-		p.put(c)
+		require.Equal(t, make([]byte, len(payload)), d.waitIdle().bw.AvailableBuffer()[:len(payload)])
 	}
 }
 
@@ -83,18 +87,29 @@ func (w cancelOnWrite) Write(p []byte) (int, error) {
 func TestDirectResponseInterrupted(t *testing.T) {
 	for _, mode := range []string{"truncated", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
-			p, origin := directTestPipe(t)
-			defer p.shutdown()
+			d := newDirectTest(t, backendOptions{})
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			resp := directTestResponse(t, p, origin, ctx, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc")
 			w := httptest.NewRecorder()
-			s := &directRequest{w: w}
+			s := &directRequest{
+				w: w, r: httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), ip: "192.0.2.1",
+				director: d.b.ReverseProxy.Director, header: make(http.Header),
+			}
 			if mode == "canceled" {
 				s.w = cancelOnWrite{w, cancel}
-			} else {
+			}
+			received := make(chan *http.Response, 1)
+			go func() {
+				_, resp, _, _ := d.b.direct.forwardBodyless(s)
+				received <- resp
+			}()
+			origin := d.accept()
+			origin.serve("/", longHeader+"Content-Length: 8\r\n\r\nabc")
+			if mode == "truncated" {
 				require.NoError(t, origin.Close())
 			}
+			resp := <-received
+			require.NotNil(t, resp)
 			body := resp.Body.(*directBody)
 			err := s.writeResponse(resp)
 			require.Error(t, err)
@@ -104,7 +119,7 @@ func TestDirectResponseInterrupted(t *testing.T) {
 			require.Equal(t, "abc", w.Body.String())
 			require.Equal(t, make([]byte, 8), body.c.bw.AvailableBuffer()[:8])
 			_ = resp.Body.Close()
-			require.Nil(t, p.take())
+			require.Empty(t, d.idle())
 		})
 	}
 }

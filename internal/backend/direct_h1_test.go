@@ -6,85 +6,19 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 )
-
-func startDirectH1Backend(t *testing.T, handler http.HandlerFunc, advertiseH3 bool) (*Backend, string, *x509.CertPool) {
-	t.Helper()
-	if !supportsIdleCheck {
-		t.Skip("direct forwarding unavailable")
-	}
-	certPEM, keyPEM, err := generateSelfSignedCert()
-	require.NoError(t, err)
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "edge.crt")
-	keyFile := filepath.Join(dir, "edge.key")
-	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(certPEM)
-
-	origin := httptest.NewServer(handler)
-	t.Cleanup(origin.Close)
-	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
-	require.NoError(t, err)
-
-	b, err := NewBackendFromConfig(config.BackendConfig{
-		Hostname:          "one.test",
-		TerminateTLS:      true,
-		TLSCertFile:       certFile,
-		TLSKeyFile:        keyFile,
-		OriginServer:      host,
-		OriginPort:        port,
-		DirectHTTPMaxIdle: 8,
-	}, config.BackendHookPlan{})
-	require.NoError(t, err)
-	routeOneTest(b)
-	b.AdvertiseHTTP3 = advertiseH3
-	tr := &http.Transport{DialContext: dialLoopback}
-	b.SetOriginTransport(tr)
-	t.Cleanup(tr.CloseIdleConnections)
-	t.Cleanup(b.CloseDirectConnections)
-	require.True(t, b.canServeDirectH1())
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ln.Close() })
-
-	connCtx, cancelConns := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = b.Shutdown(shutdownCtx)
-		cancelConns()
-	})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() { _ = b.HandleContext(connCtx, c, "one.test") }()
-		}
-	}()
-	return b, ln.Addr().String(), roots
-}
 
 func dialDirectH1TLS(t *testing.T, addr string, roots *x509.CertPool, alpn string) *tls.Conn {
 	t.Helper()
@@ -105,7 +39,7 @@ func dialDirectH1TLS(t *testing.T, addr string, roots *x509.CertPool, alpn strin
 
 func TestDirectH1EndToEndAndReuse(t *testing.T) {
 	largeBody := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Origin-Peer", r.RemoteAddr)
 		w.Header().Set("X-Seen-Proto", r.Header.Get("X-Forwarded-Proto"))
 		w.Header().Set("X-Seen-XFF", r.Header.Get("X-Forwarded-For"))
@@ -129,7 +63,7 @@ func TestDirectH1EndToEndAndReuse(t *testing.T) {
 				_, _ = io.WriteString(w, body)
 			}
 		}
-	}, true)
+	}, backendOptions{http3: true})
 
 	conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
 	rd := bufio.NewReader(conn)
@@ -205,7 +139,7 @@ func TestDirectH1EndToEndAndReuse(t *testing.T) {
 
 func TestDirectH1SlowOriginResponses(t *testing.T) {
 	var calls atomic.Int32
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch r.URL.Path {
 		case "/hints-chunked":
@@ -235,7 +169,7 @@ func TestDirectH1SlowOriginResponses(t *testing.T) {
 			w.Header().Set("Content-Length", "2")
 			_, _ = io.WriteString(w, "ok")
 		}
-	}, false)
+	}, backendOptions{})
 
 	conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
 	rd := bufio.NewReader(conn)
@@ -291,14 +225,14 @@ func TestDirectH1SlowOriginResponses(t *testing.T) {
 }
 
 func TestDirectH1FallbackAndHTTP2Handoff(t *testing.T) {
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("X-Method", r.Method)
 		w.Header().Set("X-Host", r.Host)
 		reply := r.Method + ":" + r.URL.Path + ":" + string(body)
 		w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
 		_, _ = io.WriteString(w, reply)
-	}, true)
+	}, backendOptions{http3: true})
 
 	// 1. Fast GET followed by POST fallback on the same TLS connection.
 	conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
@@ -388,7 +322,7 @@ func TestDirectH1FallbackAndHTTP2Handoff(t *testing.T) {
 func TestDirectH1GracefulAndForcedShutdown(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
-	b, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	b, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/slow" {
 			started <- struct{}{}
 			select {
@@ -399,7 +333,7 @@ func TestDirectH1GracefulAndForcedShutdown(t *testing.T) {
 		}
 		w.Header().Set("Content-Length", "2")
 		_, _ = io.WriteString(w, "ok")
-	}, false)
+	}, backendOptions{})
 
 	// Idle connection should be closed immediately when Shutdown starts.
 	idleConn := dialDirectH1TLS(t, addr, roots, "http/1.1")
@@ -440,15 +374,15 @@ func TestDirectH1GracefulAndForcedShutdown(t *testing.T) {
 	require.NoError(t, <-shutdownErr)
 
 	// Late handoff returns ErrServerClosed.
-	left, right := net.Pipe()
-	defer left.Close()
-	defer right.Close()
-	require.True(t, errors.Is(b.Handle(left, "one.test"), http.ErrServerClosed))
+	client, late := pipePair() // With an address, or net/http would get it.
+	defer client.Close()
+	defer late.Close()
+	require.ErrorIs(t, b.HandleContext(t.Context(), late, "one.test"), http.ErrServerClosed)
 }
 
 func TestDirectH1OriginRetryBadGatewayAndTruncated(t *testing.T) {
 	var attempts atomic.Int32
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/warm":
 			w.Header().Set("Content-Length", "5")
@@ -470,7 +404,7 @@ func TestDirectH1OriginRetryBadGatewayAndTruncated(t *testing.T) {
 				_ = c.Close()
 			}
 		}
-	}, false)
+	}, backendOptions{})
 
 	conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
 	rd := bufio.NewReader(conn)
@@ -507,12 +441,12 @@ func TestDirectH1OriginRetryBadGatewayAndTruncated(t *testing.T) {
 }
 
 func TestDirectH1PipelinedFastThenFallback(t *testing.T) {
-	_, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	_, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		reply := r.Method + ":" + r.URL.Path + ":" + string(body)
 		w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
 		_, _ = io.WriteString(w, reply)
-	}, false)
+	}, backendOptions{})
 
 	conn := dialDirectH1TLS(t, addr, roots, "http/1.1")
 	rd := bufio.NewReader(conn)
@@ -542,13 +476,13 @@ func TestDirectH1ForcedShutdown(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	defer close(release)
-	b, addr, roots := startDirectH1Backend(t, func(w http.ResponseWriter, r *http.Request) {
+	b, addr, roots := startBackendFor(t, func(w http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
 		select {
 		case <-release:
 		case <-r.Context().Done():
 		}
-	}, false)
+	}, backendOptions{})
 
 	// Stalled raw TCP connection (never sends TLS ClientHello).
 	stalledRaw, err := net.DialTimeout("tcp", addr, 2*time.Second)
