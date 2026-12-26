@@ -195,7 +195,7 @@ type directH2Conn struct {
 	pending           []*h2Stream
 	headerBytes       int // sum over handlers and pending
 	connSendWindow    int64
-	maxSendWindow     int64                // highest connSendWindow so far
+	sent              int64                // body bytes of all streams
 	creditWait        [h2Kinds]h2WaitQueue // for connSendWindow
 	creditUsed        [h2Kinds]int         // compared to the kind that has had most of it lately
 	windowWait        h2WaitQueue          // for their own window, which has not grown since
@@ -244,7 +244,6 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 		trusted:        b.trusts(remoteIP),
 		streams:        make(map[uint32]*h2Stream),
 		connSendWindow: h2DefaultWindow,
-		maxSendWindow:  h2DefaultWindow,
 		peerInitWindow: h2DefaultWindow,
 		peerMaxFrame:   h2MinMaxFrameSize,
 		connRecvAvail:  h2ConnRecvWindow,
@@ -641,7 +640,6 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		if c.connSendWindow > h2MaxWindow {
 			return h2ConnError{h2ErrFlowControl, "connection window overflow"}
 		}
-		c.maxSendWindow = max(c.maxSendWindow, c.connSendWindow)
 		c.wakeCreditLocked()
 		return nil
 	}
@@ -662,7 +660,6 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		return nil
 	}
 	c.maxSendDelta = max(c.maxSendDelta, st.sendDelta)
-	st.maxDelta = max(st.maxDelta, st.sendDelta)
 	st.cond.Broadcast()
 	return nil
 }
@@ -1437,14 +1434,18 @@ func (c *directH2Conn) takeCreditLocked(st *h2Stream, want int) int {
 func (c *directH2Conn) useCreditLocked(st *h2Stream, n int) {
 	st.sendDelta -= int64(n)
 	c.connSendWindow -= int64(n)
-	used := n
-	if st.kind() == h2Short {
+	c.sent += int64(n)
+	kind, used := st.kind(), n
+	if kind == h2Short {
 		used = (n + 1) / 2 // so that short pieces get twice as much as others
 	}
-	c.creditUsed[st.kind()] += used
+	c.creditUsed[kind] += used
 	most := slices.Max(c.creditUsed[:])
 	for kind, used := range c.creditUsed {
 		c.creditUsed[kind] = max(used-most, -h2CreditLead[kind])
+	}
+	if st.turnKind != kind {
+		st.turn, st.turnKind = 0, kind
 	}
 	if st.turn += n; st.turn >= h2DataChunk {
 		st.turn = 0
@@ -1493,8 +1494,9 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 			c.windowWait.remove(st)
 		} else {
 			if queue == nil {
-				queue = &c.creditWait[st.kind()]
-				if st.turn > 0 {
+				kind := st.kind()
+				queue = &c.creditWait[kind]
+				if st.turn > 0 && st.turnKind == kind {
 					*queue = slices.Insert(*queue, 0, st)
 				} else {
 					*queue = append(*queue, st)

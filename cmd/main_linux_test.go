@@ -119,6 +119,8 @@ func TestPermissionErrors(t *testing.T) {
 			"cannot write to DIR/acme/acme.test: permission denied"},
 		{"ACME account", acmeBackend, []perm{{"acme/", 0o777}, {"acme/acme.test/", 0o777}, {"acme/acme.test/acme_account+key", 0}},
 			"open DIR/acme/acme.test/acme_account+key: permission denied"},
+		{"old ACME account", acmeBackend, []perm{{"acme/", 0o777}, {"acme/acme.test/", 0o777}, {"acme/acme.test/acme_account.key", 0}},
+			"open DIR/acme/acme.test/acme_account.key: permission denied"},
 		{"ACME certificate", acmeBackend, []perm{{"acme/", 0o777}, {"acme/acme.test/", 0o777}, {"acme/acme.test/acme.test", 0}},
 			"open DIR/acme/acme.test/acme.test: permission denied"},
 	} {

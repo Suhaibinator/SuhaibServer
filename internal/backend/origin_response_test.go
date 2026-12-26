@@ -78,7 +78,8 @@ func TestUntypedResponseWithCompletionHook(t *testing.T) {
 	defer origin.Close()
 	b, results := completionBackend(t, origin)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b.serveProxy(w, r, b.buildRequestContext(r, "", nil), time.Now())
+		rc := b.buildRequestContext(r, "", nil)
+		b.serveProxy(w, r, rc, rc, time.Now())
 	}))
 	defer proxy.Close()
 	resp, err := proxy.Client().Get(proxy.URL)

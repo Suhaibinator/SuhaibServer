@@ -276,9 +276,13 @@ func (c *stallConn) Write(p []byte) (int, error) {
 // without sending any of it.
 const serverBuffer = 4 << 10
 
-// connActivity is when the client last took data of a response. Small responses
+// connActivity tells how responses of a connection fare, for the others on it. last
+// is when the client last took data of one. Small responses
 // do not count, because they can remain in the server's buffers.
-type connActivity struct{ last atomic.Int64 }
+type connActivity struct {
+	last  atomic.Int64
+	large atomic.Int32 // responses in progress of more than serverBuffer
+}
 
 type connActivityKey struct{}
 
@@ -322,11 +326,25 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.activity, _ = r.Context().Value(connActivityKey{}).(*connActivity)
 	}
 	s := &stallWriter{ResponseWriter: w, limit: h.limit, activity: h.activity, client: r.RemoteAddr}
+	if r.ProtoMajor == 3 {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		s.cancel, r = cancel, r.WithContext(ctx)
+	}
+	defer s.leave()
 	h.next.ServeHTTP(s, r)
+	s.leave()
 	// The server sends the rest once this returns: the end of the body or, over
 	// HTTP/3, all of a small response. See also noWriteTimeout.
 	if s.timer != nil || r.ProtoMajor == 3 {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(stallLimit(h.limit, s.sent)))
+		wait := stallLimit(h.limit, s.sent)
+		if h.activity != nil && h.activity.large.Load() > 0 {
+			// Large responses may go first. A flush waits for as long as these move.
+			// Only the end of the stream comes after it, so allow a lot of time for it.
+			_ = s.FlushError()
+			wait = stallLimit(h.limit, math.MaxInt64)
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait))
 	}
 }
 
@@ -338,8 +356,10 @@ type stallWriter struct {
 	limit    time.Duration
 	activity *connActivity
 	client   string
-	accepted int   // bytes since the last activity.touch
-	sent     int64 // body bytes; the servers do not tell how many were read
+	cancel   func() // ends the request, or nil if the server does when a write fails
+	accepted int    // bytes since the last activity.touch
+	sent     int64  // body bytes; the servers do not tell how many were read
+	large    bool   // counted in activity.large
 
 	mu    sync.Mutex
 	timer *time.Timer // nil before the first write
@@ -382,6 +402,10 @@ func (w *stallWriter) expired() {
 	zap.L().Info("Ending a stalled response that takes no data",
 		zap.String("remoteAddr", w.client), zap.Duration("limit", w.limit))
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(aLongTimeAgo)
+	// ReverseProxy ignores that a flush fails and goes on to wait for the origin.
+	if w.cancel != nil {
+		w.cancel()
+	}
 }
 
 // WriteHeader sends informational responses at once, and over HTTP/3 these are
@@ -395,6 +419,10 @@ func (w *stallWriter) WriteHeader(code int) {
 }
 
 func (w *stallWriter) Write(p []byte) (int, error) {
+	if !w.large && w.activity != nil && w.sent+int64(len(p)) > serverBuffer {
+		w.large = true
+		w.activity.large.Add(1)
+	}
 	w.begin()
 	defer w.end()
 	n, err := w.ResponseWriter.Write(p)
@@ -404,6 +432,14 @@ func (w *stallWriter) Write(p []byte) (int, error) {
 		w.activity.touch()
 	}
 	return n, err
+}
+
+// leave ends what others know of this response.
+func (w *stallWriter) leave() {
+	if w.large {
+		w.large = false
+		w.activity.large.Add(-1)
+	}
 }
 
 func (w *stallWriter) FlushError() error {
@@ -442,17 +478,19 @@ func (c *directH2Conn) resetStalledLocked(now time.Time) int {
 	return n
 }
 
-// stallDueLocked returns when st, which waits for credit, counts as stalled.
+// stallDueLocked returns when st, which waits for credit, counts as stalled. The
+// client may have to read the data of other streams first. Its credit does not tell
+// how much it has read, because it can also grant some to enlarge its windows. So
+// all that it was sent counts.
 func (c *directH2Conn) stallDueLocked(st *h2Stream) time.Time {
 	limit := c.b.ClientStallTimeout
-	since, unread := st.blockedSince, st.maxDelta-st.sendDelta
+	since := st.blockedSince
 	if st.sendWindow() > 0 { // It waits for the connection's credit, which others can take.
-		unread = c.maxSendWindow - c.connSendWindow
 		if spared := c.connCreditAt.Add(limit/stallChecks - limit); spared.After(since) {
 			since = spared
 		}
 	}
-	return since.Add(stallLimit(limit, unread))
+	return since.Add(stallLimit(limit, c.sent))
 }
 
 // scheduleStallLocked has the monitor look for stalled streams in time for st.

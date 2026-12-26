@@ -28,17 +28,22 @@ func TestOriginResponseTimeout(t *testing.T) {
 		if r.URL.Path == "/silent" {
 			<-r.Context().Done()
 		}
+		if r.URL.Path == "/ready" { // The limit is for requests, and checks have their own.
+			time.Sleep(600 * time.Millisecond)
+		}
 	}))
 	defer origin.Close()
 	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
 	require.NoError(t, err)
 	members := []OriginConfig{{OriginServer: host, OriginPort: port}}
+	checked := []OriginConfig{{OriginServer: host, OriginPort: port, HealthCheckPath: "/ready"}}
 	p := startConfigProxy(t, &Config{
 		OriginResponseTimeout: Duration{Duration: 300 * time.Millisecond},
 		Backends: []BackendConfig{
 			{Hostname: "one.test", OriginServer: host, OriginPort: port},
 			{Hostname: "direct.test", OriginServer: host, OriginPort: port, DirectHTTPMaxIdle: 8},
 			{Hostname: "pool.test", OriginServer: host, OriginPort: port, Routes: []RouteConfig{{PathPrefix: "/", Origins: members}}},
+			{Hostname: "checked.test", OriginServer: host, OriginPort: port, Routes: []RouteConfig{{PathPrefix: "/", Origins: checked}}},
 		},
 	})
 	for _, b := range p.cfg.Backends {
