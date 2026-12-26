@@ -254,8 +254,7 @@ func (s *directRequest) informational(code int, header textproto.MIMEHeader) err
 }
 
 func (s *directRequest) WriteHeader(status int) {
-	cleanOriginHeader(s.w.Header(), status)
-	s.w.WriteHeader(status)
+	writeOriginHeader(s.w, status)
 }
 
 // Hide ReaderFrom so the server uses our copy buffer. Do not expose
