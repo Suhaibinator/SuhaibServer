@@ -602,7 +602,7 @@ func TestLogTarget(t *testing.T) {
 	for target, want := range map[string]string{
 		"/":                                 "/",
 		"/a%20b?":                           "/a%20b",
-		"/?a=1&b=2=3&c=":                    "/?a=***&b=***&c=***",
+		"/?a=1&b=2=3&c3VwZXI=&c2VjcmV0MQ==": "/?a=***&b=***&=***&=***",
 		"/" + long:                          "/" + long[:255],
 		"/?" + long + "=1&token=1":          "/?" + long[:254],
 		"/?" + strings.Repeat("a=1&", 1000): ("/?" + strings.Repeat("a=***&", 1000))[:256],
