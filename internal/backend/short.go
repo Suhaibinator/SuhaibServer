@@ -122,7 +122,11 @@ func (s *directRequest) dialOrigin(p *directTransport) (*directConn, error) {
 	return p.dialDirect(s.r.Context(), p.originAddr)
 }
 
-func (s *directRequest) attachOrigin(c *directConn, _ *directTransport) bool {
+func (s *directRequest) attachOrigin(c *directConn, dt *directTransport) bool {
+	if s.clientGone() {
+		dt.put(c) // Nothing has been sent on it.
+		return false
+	}
 	s.stop = context.AfterFunc(s.r.Context(), c.interrupt)
 	return true
 }

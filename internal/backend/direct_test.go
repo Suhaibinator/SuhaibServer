@@ -271,20 +271,20 @@ func TestDirectClosedDuringDial(t *testing.T) {
 		cancel()
 		go func() { _ = d.b.Shutdown(ctx) }()
 
-		closed := make(chan error, 1)
+		type result struct {
+			sent []byte
+			err  error
+		}
+		closed := make(chan result, 1)
 		go func() {
-			_, err := io.Copy(io.Discard, origin)
-			closed <- err
+			sent, err := io.ReadAll(origin)
+			closed <- result{sent, err}
 		}()
-		eventually(t, "the connection to be kept or closed", func() bool {
-			select {
-			case err := <-closed:
-				require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
-				return true
-			default:
-				return len(d.idle()) == 1
-			}
-		})
+		eventually(t, "the connection to be kept or closed", func() bool { return len(closed) == 1 || len(d.idle()) == 1 })
+		d.b.CloseDirectConnections()
+		got := <-closed
+		require.NotErrorIs(t, got.err, os.ErrDeadlineExceeded)
+		require.Empty(t, string(got.sent), "the origin got the request of a client that has left")
 	})
 }
 
