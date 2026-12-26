@@ -610,7 +610,12 @@ func TestUploadEndedByHook(t *testing.T) {
 			b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{
 				Name: "limit", Kind: hooks.OnRequestReceived,
 				Handler: hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
-					rc.Req.Body = &uploadBody{Reader: io.MultiReader(io.LimitReader(rc.Req.Body, 3), iotest.ErrReader(<-reasons))}
+					reason := <-reasons
+					end := iotest.ErrReader(reason)
+					if reason == http.ErrContentLength {
+						end = strings.NewReader("more than before")
+					}
+					rc.Req.Body = &uploadBody{Reader: io.MultiReader(io.LimitReader(rc.Req.Body, 3), end)}
 					return nil
 				}),
 			}}}
@@ -631,7 +636,7 @@ func TestUploadEndedByHook(t *testing.T) {
 			}{"HTTP/1.1": {h1, tcp}, "HTTP/2.0": {h2, tcp}, "HTTP/3.0": {h3, udp}} {
 				t.Run(fmt.Sprintf("%s/%s/observed=%t", path, proto, observed), func(t *testing.T) {
 					for reason, want := range map[error]error{
-						&http.MaxBytesError{Limit: 3}: nil, os.ErrDeadlineExceeded: nil, io.EOF: io.ErrUnexpectedEOF,
+						&http.MaxBytesError{Limit: 3}: nil, os.ErrDeadlineExceeded: nil, io.EOF: io.ErrUnexpectedEOF, http.ErrContentLength: nil,
 					} {
 						if want == nil {
 							want = reason
