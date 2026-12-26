@@ -331,8 +331,8 @@ The standard proxy still handles uploads, upgrades and requests with
 hop-by-hop headers other than `Connection: keep-alive` and `Keep-Alive`, or with
 [client address headers](#client-address-headers) from a trusted proxy. An
 HTTP/1.1 connection with such a request is served by Go's server from then on.
-Later GET and HEAD requests on it still use the direct origin connections, but
-take more CPU time than on other connections.
+Later HEAD requests, and GET requests with `Accept-Encoding`, still use the direct
+origin connections, but take more CPU time than on other connections.
 
 Request or completion hooks, metrics or an embedding application's own proxy
 selector also keep forwarding on the standard path. Direct reuse requires TCP

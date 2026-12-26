@@ -140,8 +140,9 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 			if err := checkACMECache(bcfg); err != nil {
 				return nil, fmt.Errorf("ACME.CacheDir: %w", config.ExplainPermission(err, config.NeedsOwnership))
 			}
-			b.acme = &acmeTransport{}
+			b.acme = newACMETransport()
 			tlsCfg = newACMEManager(bcfg, b.acme).TLSConfig()
+			tlsCfg.GetCertificate = b.acme.endHandshakes(tlsCfg.GetCertificate)
 			err = b.configureClientAuth(tlsCfg, bcfg.MTLSEnabled)
 		} else {
 			tlsCfg, err = b.buildInboundTLSConfig(bcfg.MTLSEnabled)

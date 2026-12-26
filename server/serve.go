@@ -152,8 +152,9 @@ func newRedirectServer(routes routing, httpsPort string) *http.Server {
 	}
 }
 
-// serve owns all listeners and waits for all connection handlers to exit.
-func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gracePeriod time.Duration) error {
+// serve owns all listeners and waits for all connection handlers to exit. It
+// calls atGraceEnd when they have to.
+func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gracePeriod time.Duration, atGraceEnd ...func()) error {
 	_, httpsPort, err := net.SplitHostPort(httpsLn.Addr().String())
 	if err != nil {
 		_ = httpLn.Close()
@@ -219,7 +220,9 @@ func serve(ctx context.Context, httpLn, httpsLn net.Listener, routes routing, gr
 	_ = httpsLn.Close()
 	grace, cancel := context.WithTimeout(context.Background(), gracePeriod)
 	defer cancel()
-	context.AfterFunc(grace, forceClose)
+	for _, f := range append(atGraceEnd, forceClose) {
+		context.AfterFunc(grace, f)
+	}
 	var http3Done chan struct{}
 	if h3 != nil {
 		http3Done = make(chan struct{})

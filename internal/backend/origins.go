@@ -263,10 +263,12 @@ func (b originBody) Read(p []byte) (int, error) {
 type clientBody struct {
 	io.ReadCloser
 	length  int64                           // as in http.Request.ContentLength
-	read    int64                           // used by Read
 	failure atomic.Pointer[clientBodyError] // the last one, or nil
 	closed  atomic.Bool
-	reading sync.Mutex
+
+	reading sync.Mutex // held by Read
+	read    int64
+	ended   bool // by io.EOF
 }
 
 type clientBodyError struct{ error }
@@ -290,6 +292,9 @@ func (b *clientBody) Read(p []byte) (int, error) {
 			err = http.ErrContentLength
 		}
 	}
+	if err == io.EOF {
+		b.ended = true
+	}
 	// A transport also ends a Read by closing the body when the origin fails.
 	if err == nil || err == io.EOF || b.closed.Load() && b.failure.Load() == nil {
 		return n, err
@@ -304,13 +309,14 @@ func (b *clientBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// finished reports whether nothing reads the client's request any longer.
-func (b *clientBody) finished() bool {
-	if !b.closed.Load() || !b.reading.TryLock() {
+// complete reports whether the client's request has been read to its end. The
+// servers set its trailers during the last Read.
+func (b *clientBody) complete() bool {
+	if !b.reading.TryLock() {
 		return false
 	}
-	b.reading.Unlock()
-	return true
+	defer b.reading.Unlock()
+	return b.ended
 }
 
 func (e clientBodyError) Unwrap() error { return e.error }

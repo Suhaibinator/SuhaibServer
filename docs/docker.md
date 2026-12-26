@@ -88,7 +88,9 @@ disturb a server that is still running.
    Then run the check again with this volume.
 4. If you use host networking, Podman or Kubernetes, see [ports](#ports-80-and-443).
 5. Start the new image. If you mount `config.yaml` itself, change that to its
-   [directory](#configuration-directory).
+   [directory](#configuration-directory). With `ReusePort` and host networking,
+   stop all old containers first, because only processes with the same user ID can
+   share a port.
 
 If you cannot change permissions right away, `--user 0:0` (in Compose,
 `user: "0:0"`) runs the server as root as before. Remove it once you have.
