@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -369,18 +370,91 @@ func TestCompletionHooksShareNoRequest(t *testing.T) { // for the race detector
 }
 
 func TestCompletionHookSeesTrailers(t *testing.T) {
-	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) }))
-	defer origin.Close()
-	b, completed := completionBackend(t, origin)
-	proxy := httptest.NewTLSServer(http.HandlerFunc(b.serveHTTP))
-	defer proxy.Close()
-	r, err := http.NewRequest(http.MethodPost, proxy.URL, io.MultiReader(strings.NewReader("body")))
-	require.NoError(t, err)
-	r.Trailer = http.Header{"X-Sum": {"1"}}
-	resp, err := proxy.Client().Do(r)
-	require.NoError(t, err)
-	resp.Body.Close()
-	require.Equal(t, http.Header{"X-Sum": {"1"}}, (<-completed).ReqCtx.Req.Trailer)
+	started := make(chan struct{}, 1)
+	origin := localOrigin(t, func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadFull(r.Body, make([]byte, 4))
+		started <- struct{}{}
+		_, _ = io.Copy(io.Discard, r.Body)
+	})
+	for path, b := range uploadPaths(t, origin) {
+		routeOneTest(b)
+		b.ClientStallTimeout = time.Minute // replaces the context of HTTP/3 requests
+		completed := observeUploads(b)
+		tcp, udp, roots := serveLocalBackend(t, b)
+		for proto, client := range clientsOf(t, tcp, udp, roots) {
+			t.Run(path+"/"+proto, func(t *testing.T) {
+				for _, complete := range []bool{true, false} {
+					body, upload := io.Pipe()
+					r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://one.test/", body)
+					require.NoError(t, err)
+					r.Trailer = http.Header{"X-Sum": {"1"}}
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						if resp, err := client.RoundTrip(r); err == nil {
+							resp.Body.Close()
+						}
+					}()
+					_, err = io.WriteString(upload, "body")
+					require.NoError(t, err)
+					<-started
+					var want http.Header
+					if complete {
+						want = r.Trailer
+						upload.Close()
+					} else {
+						_ = upload.CloseWithError(errors.New("gave up"))
+					}
+					<-done
+					require.Equal(t, want, (<-completed).ReqCtx.Req.Trailer, "complete: %t", complete)
+				}
+			})
+		}
+	}
+}
+
+// Go's transport and ReverseProxy refuse such requests without asking the origin, so
+// they must not count as its failures.
+func TestRequestThatCannotBeForwarded(t *testing.T) {
+	origin := localOrigin(t, func(http.ResponseWriter, *http.Request) { t.Error("the origin got a request") })
+	for path, b := range uploadPaths(t, origin) {
+		routeOneTest(b)
+		if b.origins != nil {
+			warmOrigins(b.origins.fallback)
+		}
+		tcp, _, roots := serveLocalBackend(t, b)
+		check := func(t *testing.T, status int) {
+			require.Equal(t, http.StatusBadRequest, status)
+			if b.origins != nil {
+				pool := b.origins.fallback
+				pool.mu.Lock()
+				defer pool.mu.Unlock()
+				require.True(t, pool.members[0].healthy, "the origin is set aside")
+			}
+		}
+		for name, request := range map[string]string{
+			"connect": "CONNECT /x HTTP/1.1\r\nHost: one.test\r\n\r\n",
+			"trailer": "POST / HTTP/1.1\r\nHost: one.test\r\nTrailer: a b\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		} {
+			t.Run(path+"/h1/"+name, func(t *testing.T) {
+				conn := dialDirectH1TLS(t, tcp, roots, "http/1.1")
+				_, err := io.WriteString(conn, request)
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				check(t, resp.StatusCode)
+			})
+		}
+		h2 := newRawH2Client(t, tcp, roots)
+		for name, fields := range map[string][][2]string{
+			"method":  h2Req("GE T", "/"),
+			"trailer": h2Req("GET", "/", [2]string{"trailer", "a b"}),
+		} {
+			t.Run(path+"/h2/"+name, func(t *testing.T) {
+				check(t, h2.wait(h2.getBlock(appendLiterals(nil, fields))).status)
+			})
+		}
+	}
 }
 
 // A request hook can parse a form. Its files stay until the completion hooks have
