@@ -43,6 +43,8 @@ type Backend struct {
 	OriginPort   string
 
 	InboundTLSConfig *tls.Config
+	ticketKeys       *tls.Config // see setTicketKeys
+	mtlsPolicy       *config.MTLSPolicy
 	ReverseProxy     *httputil.ReverseProxy
 
 	directMaxIdle          int
@@ -139,8 +141,12 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 		var tlsCfg *tls.Config
 		var err error
 		if bcfg.ACME != nil {
-			b.acme = &acmeTransport{}
+			if err := checkACMECache(bcfg); err != nil {
+				return nil, fmt.Errorf("ACME.CacheDir: %w", config.ExplainPermission(err, config.NeedsOwnership))
+			}
+			b.acme = newACMETransport()
 			tlsCfg = newACMEManager(bcfg, b.acme).TLSConfig()
+			tlsCfg.GetCertificate = b.acme.endHandshakes(tlsCfg.GetCertificate)
 			err = b.configureClientAuth(tlsCfg, bcfg.MTLSEnabled)
 		} else {
 			tlsCfg, err = b.buildInboundTLSConfig(bcfg.MTLSEnabled)
@@ -149,6 +155,8 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 			return nil, fmt.Errorf("buildInboundTLSConfig error: %w", err)
 		}
 		b.InboundTLSConfig = tlsCfg
+		b.mtlsPolicy = bcfg.MTLSPolicy
+		b.setTicketKeys(&tls.Config{})
 		zap.L().Debug("Inbound TLS config successfully built.")
 	} else {
 		zap.L().Debug("TerminateTLS is false; no TLS config will be built.")

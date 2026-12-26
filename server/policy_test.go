@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ type policyProxy struct {
 	header        atomic.Value
 	cfg           *Config
 	routes        *reloadableRoutes
+	stop          func() error // also runs at the end of the test
 }
 
 // startPolicyProxy runs backends that differ only in what is set in them.
@@ -74,15 +76,19 @@ func startConfigProxy(t *testing.T, cfg *Config) *policyProxy {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, plain, secure, p.routes, time.Second) }()
-	t.Cleanup(func() {
+	p.stop = sync.OnceValue(func() error {
 		cancel()
 		select {
 		case err := <-done:
-			require.ErrorIs(t, err, context.Canceled)
+			if !errors.Is(err, context.Canceled) {
+				return err
+			}
+			return nil
 		case <-time.After(5 * time.Second):
-			t.Error("proxy did not stop")
+			return errors.New("proxy did not stop")
 		}
 	})
+	t.Cleanup(func() { require.NoError(t, p.stop()) })
 	// The HTTP listener answers once the HTTP/3 socket is bound.
 	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://" + p.plain)
 	require.NoError(t, err)

@@ -4,13 +4,28 @@ services:
     ports:
       - "80:80"
       - "443:443"
-    configs:
-      - source: suhaibserver_config
-        target: /etc/suhaibserver/config.yaml
     volumes:
+      # The directory with your config.yaml. Do not mount the file itself: when
+      # an editor or a script replaces it, the container keeps the old one, and
+      # reloads do not see the changes.
+      - type: bind
+        source: ./config
+        target: /etc/suhaibserver
+        read_only: true
+        bind:
+          create_host_path: false
       - /etc/nginx/ssl/:/etc/certs/:ro
+      # Only for automatic certificates. See docs/acme.md.
+      # - acme:/var/lib/suhaibserver/acme
+    # The server runs as UID and GID 65532, not as root, and has to be able to
+    # read the private keys. Do not make them readable by everyone. On the host:
+    #   chgrp 65532 /etc/nginx/ssl/example.com.key
+    #   chmod 640 /etc/nginx/ssl/example.com.key
+    # If a group can already read them, add its number here instead.
+    # group_add: ["115"]
+    # When the server stops, connections have 30 seconds to finish.
+    stop_grace_period: 35s
     restart: always
 
-configs:
-  suhaibserver_config:
-    file: ./config.example.yaml
+# volumes:
+#   acme:

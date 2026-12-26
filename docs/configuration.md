@@ -9,7 +9,9 @@ backend and hook settings and loads the configured certificate and key files.
 A successful check exits with status 0. An invalid configuration prints the
 reason to standard error and exits with a nonzero status. Validation opens no
 listeners and makes no origin connections, so port availability and origin
-reachability still need to be checked at deployment.
+reachability still need to be checked at deployment. Run it as the user of the
+server. It also fails if this user may not read a file or, with
+[ACME](acme.md), write to `CacheDir`.
 
 For custom hooks, register the Go handlers before calling
 `server.ValidateFile(path)` in the same binary that serves traffic. The stock
@@ -337,7 +339,9 @@ throughput, tail latency and memory before deploying. Raising `GOGC` (for
 example to `300`) trades more memory for less frequent garbage collection.
 See the [Go garbage collector guide](https://go.dev/doc/gc-guide#GOGC).
 
-Each worker has its own heap, origin pool, health checks and metrics.
+Each worker has its own heap, origin pool, health checks and metrics. It also has
+its own keys for TLS session tickets. Clients that return to another worker need a
+full handshake, which costs more CPU time, above all with RSA certificates.
 Leave `MetricsAddr` empty or assign a distinct address per worker. Use
 externally managed certificates because ACME challenges need process-local
 state. [Reload](reload.md) every worker when changing configuration. Changes
@@ -363,6 +367,10 @@ Backends:
     OriginServer: files.internal
     OriginPort: "443"
 ```
+
+Buffered copying takes 64 KiB of memory for each open tunnel, also while it is
+idle. With thousands of long-lived connections, such as WebSockets or MQTT, enable
+splice to save this memory, which needs more file descriptors instead.
 
 `TCPSplice: true` requires `TerminateTLS: false`. On Linux, budget four extra
 file descriptors per active tunnel for two pipes. Go may retain idle pipes
@@ -447,12 +455,17 @@ have set zap's global logger now [keep it](#embed-from-go).
 The metric `suhaibserver_origin_errors_total` no longer counts requests that fail
 because of the client, for example when it breaks off an upload.
 
+The Docker image no longer runs as root. Before you upgrade, follow the
+[steps](docker.md#upgrade-from-an-image-that-ran-as-root) that give it access to
+your private keys and ACME storage.
+
 ## Embed from Go
 
 Applications can construct a `server.Config` and call `server.Validate(cfg)`
 or `server.Run(ctx, cfg)` directly. Validation and startup apply defaults to a
 copy. The file-based equivalents are `server.ValidateFile(path)` and
-`server.RunWithConfigFile(ctx, path)`.
+`server.RunWithConfigFile(ctx, path)`. They accept a `server.Config` that you have
+written with `json.Marshal` or `yaml.Marshal`.
 
 The server logs to the global logger of [zap](https://pkg.go.dev/go.uber.org/zap).
 If your application sets one with `zap.ReplaceGlobals` before it starts the

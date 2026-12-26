@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
+	"gopkg.in/yaml.v3"
 )
 
 func loadFixture(t *testing.T, data string) (*Config, error) {
@@ -55,6 +57,76 @@ func TestLoadConfigStrict(t *testing.T) {
 	} {
 		if _, err := loadFixture(t, tc.data); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("load %q: expected %q in error, got %v", tc.data, tc.want, err)
+		}
+	}
+}
+
+// YAML is almost a superset of JSON, but the YAML decoder rejects some valid
+// documents. PHP, for example, writes "\/" for every slash.
+func TestLoadConfigJSON(t *testing.T) {
+	const format = `{"CertsPath":%s,"Backends":[{"Hostname":"example.com","OriginServer":"localhost","OriginPort":"443"}]}`
+	for name, tc := range map[string]struct{ data, want string }{
+		"escaped slashes":       {fmt.Sprintf(format, `"\/etc\/ssl"`), "/etc/ssl"},
+		"escaped quote":         {fmt.Sprintf(format, `"\/a\"\\\/b\\"`), `/a"\/b\`},
+		"surrogate pair":        {fmt.Sprintf(format, `"/\ud83d\ude00\u00e9"`), "/😀é"},
+		"literal characters":    {fmt.Sprintf(format, `"/😀é: # 'x'"`), "/😀é: # 'x'"},
+		"tab at the start":      {"\t" + fmt.Sprintf(format, `"/a"`), "/a"},
+		"byte order mark":       {"\uFEFF" + fmt.Sprintf(format, `"\/a"`), "/a"},
+		"spread over lines":     {strings.NewReplacer(":", "\r\n\t:\n", ",", "\n,\t").Replace(fmt.Sprintf(format, `"/a"`)), "/a"},
+		"flow style YAML":       {"{CertsPath: '/a', Backends: [{Hostname: example.com, OriginServer: localhost, OriginPort: 443}]}", "/a"},
+		"number for a string":   {strings.Replace(fmt.Sprintf(format, `"/a"`), `"443"`, "443", 1), "/a"},
+		"YAML-like JSON string": {fmt.Sprintf(format, `"/~"`), "/~"},
+	} {
+		cfg, err := loadFixture(t, tc.data)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if cfg.CertsPath != tc.want || cfg.Backends[0].OriginPort != "443" {
+			t.Errorf("%s: got %q, want %q", name, cfg.CertsPath, tc.want)
+		}
+	}
+	// JSON gets the same strict checks as YAML, with the lines of the file.
+	for data, want := range map[string]string{
+		"{\n\"CertsPath\":\"\\/a\",\n\"certsPath\":\"\\/b\"}": "line 3: field certsPath not found",
+		"{\"CertsPath\":\"\\/a\",\n\n\"CertsPath\":\"\\/b\"}": `line 3: mapping key "CertsPath" already defined`,
+		"{\"CertsPath\":\"\\/a\"} {}":                         "",
+	} {
+		if _, err := loadFixture(t, data); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("load %q: expected %q in error, got %v", data, want, err)
+		}
+	}
+}
+
+// An embedding application can write a configuration that the server loads.
+func TestConfigRoundTrip(t *testing.T) {
+	second := Duration{time.Second}
+	want, err := (&Config{
+		ClientIdleTimeout: Duration{90 * time.Second}, OriginResponseTimeout: Duration{1500 * time.Millisecond},
+		SniSniffer: SniSnifferConfig{MaxReadSize: 5000, Timeout: second},
+		Hooks:      []HookConfig{{Name: "a", Kind: hooks.OnRequestReceived, Timeout: second}},
+		Backends: []BackendConfig{
+			{Hostname: "one.test", OriginServer: "localhost", OriginPort: "80"},
+			{Hostname: "pool.test", Origins: []OriginConfig{{OriginServer: "localhost", OriginPort: "80"}}},
+			{Hostname: "tls.test", TerminateTLS: true, TLSCertFile: "a", TLSKeyFile: "b", OriginServer: "localhost", OriginPort: "80",
+				MTLSEnabled: true, RootCAFile: "c", MTLSPolicy: &MTLSPolicy{Default: true, Paths: []string{"/a"}}},
+			{Hostname: "acme.test", TerminateTLS: true, OriginServer: "localhost", OriginPort: "80", ACME: &ACMEConfig{AcceptTerms: true, CacheDir: "/a"}},
+		},
+	}).Prepared()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, marshal := range map[string]func(any) ([]byte, error){"JSON": json.Marshal, "YAML": yaml.Marshal} {
+		data, err := marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := loadFixture(t, string(data))
+		if err != nil {
+			t.Errorf("%s: %v\n%s", name, err, data)
+			continue
+		}
+		// Empty lists can come back as nil. The settings are the same.
+		if again, err := marshal(got); err != nil || string(again) != string(data) {
+			t.Errorf("%s: got %s, want %s", name, again, data)
 		}
 	}
 }

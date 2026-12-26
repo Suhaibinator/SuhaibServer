@@ -2,6 +2,9 @@
 
 The server binds the HTTP and HTTPS ports before accepting traffic. If either
 port is unavailable, startup releases any port it opened and returns an error.
+If only root may use ports below 1024 on your system, see
+[ports in a container](docker.md#ports-80-and-443) or, with systemd, set
+`AmbientCapabilities=CAP_NET_BIND_SERVICE`.
 If a listener fails later, the server shuts down the other listener and returns
 the serving error to the caller.
 
@@ -24,16 +27,24 @@ listeners stop accepting new connections. Active HTTP requests and TCP
 tunnels have up to 30 seconds to finish before remaining connections close.
 On Linux, this includes responses over HTTP/1.1 and HTTP/2 that a slow client
 has yet to receive in full. A single client that has stopped reading is enough to
-take up all of this time. Allow at least this much time before forcing a process
-exit during deployment. `docker stop`, for example, waits only 10 seconds unless
-you set `--stop-timeout`, or `stop_grace_period` in Docker Compose.
+take up all of this time.
 On the [direct path](configuration.md#direct-http-forwarding), an HTTP/2 client
 that keeps sending frames can use up the 30 seconds without an active request.
+
+Allow at least this much time before forcing a process exit during deployment.
+Docker and Compose kill a container after 10 seconds by default. Use
+`docker run --stop-timeout 35` or `stop_grace_period: 35s`, as in
+[docker-compose.yaml](../docker-compose.yaml). To stop the CLI without waiting any
+longer, send SIGINT or SIGTERM again. For the same reason, make sure that your setup
+sends the signal only once. For example, if systemd runs a script that passes SIGTERM
+on to the server, set `KillMode=mixed`.
 
 Completion hooks have the rest of the 30 seconds before their context is
 cancelled. This includes the hooks of WebSockets that end during this time.
 Requests that are cut off at the end leave their hooks no time. Their context has
 ended as well, and the process may exit before they do anything.
+A request hook that ignores its context can delay the exit by one more second if
+the request came over HTTP/3.
 
 On other systems, HTTP/2 downloads can end sooner. The server closes a connection
 one second after it has passed the last data to the operating system, even if the
