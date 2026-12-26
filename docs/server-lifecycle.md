@@ -30,6 +30,11 @@ you set `--stop-timeout`, or `stop_grace_period` in Docker Compose.
 On the [direct path](configuration.md#direct-http-forwarding), an HTTP/2 client
 that keeps sending frames can use up the 30 seconds without an active request.
 
+Completion hooks have the rest of the 30 seconds before their context is
+cancelled. This includes the hooks of WebSockets that end during this time.
+Requests that are cut off at the end leave their hooks no time. Their context has
+ended as well, and the process may exit before they do anything.
+
 On other systems, HTTP/2 downloads can end sooner. The server closes a connection
 one second after it has passed the last data to the operating system, even if the
 client has not received all of it. A slow client can lose the end of a large

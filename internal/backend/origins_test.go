@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -270,16 +271,18 @@ func TestDeadOriginIsNotSuspect(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
 	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{originAt(t, s.Listener.Addr().String())}})
 	b.SetOriginTransport(&http.Transport{DisableKeepAlives: true})
-	get := func() string {
-		w := httptest.NewRecorder()
-		b.ReverseProxy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
-		return w.Body.String()
+	get := func() error {
+		resp, err := b.origins.RoundTrip(httptest.NewRequest(http.MethodGet, "http://origin/", nil))
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
 	}
-	require.Equal(t, "404 page not found\n", get())
+	require.NoError(t, get())
 	s.Close()
-	require.Contains(t, get(), "dial tcp")
+	require.ErrorIs(t, get(), syscall.ECONNREFUSED)
 	require.False(t, b.origins.fallback.members[0].suspect)
-	require.Equal(t, "no healthy origins\n", get())
+	require.Equal(t, errNoHealthyOrigins, get())
 }
 
 // controlledOrigin is a pool with one member. The test decides how it answers.
@@ -339,7 +342,7 @@ func TestOriginFailureRecovery(t *testing.T) {
 				if tc.wait {
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					checks := c.checks
-					c.fallback.markFailed(c.fallback.members[0], false) // an older request ends
+					c.fallback.markFailed(c.fallback.members[0], io.EOF, false) // an older request ends
 					time.Sleep(healthInterval - 1)
 					require.ErrorIs(t, c.get(), errNoHealthyOrigins)
 					require.Equal(t, checks, c.checks, "checked again before its time")
@@ -365,8 +368,8 @@ func TestSuspectOriginSharedCheck(t *testing.T) {
 	}{
 		{"healthy", http.StatusOK, func(*originPool) {}, nil},
 		{"unhealthy", http.StatusServiceUnavailable, func(*originPool) {}, errNoHealthyOrigins},
-		{"older_request_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], false) }, nil},
-		{"dial_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], true) }, errNoHealthyOrigins},
+		{"older_request_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], io.EOF, false) }, nil},
+		{"dial_fails", http.StatusOK, func(p *originPool) { p.markFailed(p.members[0], net.ErrClosed, true) }, errNoHealthyOrigins},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -475,7 +478,10 @@ func serveLocalBackend(t *testing.T, b *Backend) (tcp, udp string, roots *x509.C
 			go b.HandleContext(t.Context(), c, "one.test")
 		}
 	}()
-	s := &http3.Server{Handler: b.HTTP3Handler(t.Context()), TLSConfig: http3.ConfigureTLSConfig(b.InboundTLSConfig.Clone())}
+	s := &http3.Server{Handler: b.HTTP3Handler(t.Context()), TLSConfig: http3.ConfigureTLSConfig(b.InboundTLSConfig.Clone()),
+		ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
+			return context.WithValue(ctx, http.ServerContextKey, b) // as the server package does
+		}}
 	go s.Serve(pc)
 	t.Cleanup(func() { s.Close() })
 	pem, err := os.ReadFile(b.TLSCertFile)
@@ -604,7 +610,12 @@ func TestUploadEndedByHook(t *testing.T) {
 			b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{
 				Name: "limit", Kind: hooks.OnRequestReceived,
 				Handler: hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
-					rc.Req.Body = &uploadBody{Reader: io.MultiReader(io.LimitReader(rc.Req.Body, 3), iotest.ErrReader(<-reasons))}
+					reason := <-reasons
+					end := iotest.ErrReader(reason)
+					if reason == http.ErrContentLength {
+						end = strings.NewReader("more than before")
+					}
+					rc.Req.Body = &uploadBody{Reader: io.MultiReader(io.LimitReader(rc.Req.Body, 3), end)}
 					return nil
 				}),
 			}}}
@@ -624,7 +635,12 @@ func TestUploadEndedByHook(t *testing.T) {
 				addr string
 			}{"HTTP/1.1": {h1, tcp}, "HTTP/2.0": {h2, tcp}, "HTTP/3.0": {h3, udp}} {
 				t.Run(fmt.Sprintf("%s/%s/observed=%t", path, proto, observed), func(t *testing.T) {
-					for _, reason := range []error{&http.MaxBytesError{Limit: 3}, os.ErrDeadlineExceeded} {
+					for reason, want := range map[error]error{
+						&http.MaxBytesError{Limit: 3}: nil, os.ErrDeadlineExceeded: nil, io.EOF: io.ErrUnexpectedEOF, http.ErrContentLength: nil,
+					} {
+						if want == nil {
+							want = reason
+						}
 						if b.origins != nil {
 							warmOrigins(b.origins.fallback)
 						}
@@ -635,12 +651,18 @@ func TestUploadEndedByHook(t *testing.T) {
 						require.NoError(t, err)
 						resp.Body.Close()
 						require.Equal(t, proto, resp.Proto)
-						require.Equal(t, http.StatusBadGateway, resp.StatusCode, reason)
+						// The origin can answer before the proxy notices that the body is too long.
+						answered := reason == http.ErrContentLength && resp.StatusCode == http.StatusOK
+						if !answered {
+							require.Equal(t, http.StatusBadGateway, resp.StatusCode, reason)
+						}
 						if observed {
 							result := <-results
-							require.Equal(t, http.StatusBadGateway, result.Status, reason)
-							require.ErrorIs(t, result.Err, reason)
-							require.ErrorAs(t, result.Err, new(clientBodyError))
+							require.Equal(t, resp.StatusCode, result.Status, reason)
+							if !answered {
+								require.ErrorIs(t, result.Err, want)
+								require.ErrorAs(t, result.Err, new(clientBodyError))
+							}
 						}
 						if b.origins != nil {
 							pool := b.origins.fallback
@@ -653,5 +675,70 @@ func TestUploadEndedByHook(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Once the completion hooks run, the body belongs to the server again.
+func TestClientBodyEnd(t *testing.T) {
+	for _, all := range []bool{true, false} {
+		inner := &countedBody{Reader: strings.NewReader("body")}
+		b := &clientBody{ReadCloser: inner, length: -1}
+		want := http.ErrBodyReadAfterClose
+		if all {
+			_, err := io.ReadAll(b)
+			require.NoError(t, err)
+			want = io.EOF
+		}
+		require.Equal(t, all, b.end())
+		reads := inner.reads
+		_, err := b.Read(make([]byte, 1))
+		require.ErrorIs(t, err, want)
+		require.Equal(t, reads, inner.reads)
+	}
+}
+
+type countedBody struct {
+	io.Reader
+	reads int
+}
+
+func (b *countedBody) Read(p []byte) (int, error) { b.reads++; return b.Reader.Read(p) }
+func (b *countedBody) Close() error               { return nil }
+
+// Go's transport reads once more after the last byte of a body with a known
+// length. By then, the origin may have answered and the server closed the body.
+func TestUploadClosedAfterLastByte(t *testing.T) {
+	for name, last := range map[string]error{"end with data": io.EOF, "end later": nil} {
+		t.Run(name, func(t *testing.T) {
+			answered, rest := make(chan struct{}), make(chan struct{})
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, "first ")
+				_ = http.NewResponseController(w).Flush()
+				<-rest
+				_, _ = io.WriteString(w, "second")
+			}))
+			defer origin.Close()
+			reads := 0
+			body := readerFunc(func(p []byte) (int, error) {
+				if reads++; reads == 1 {
+					return copy(p, "body"), last
+				}
+				<-answered
+				return 0, http.ErrBodyReadAfterClose
+			})
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin.URL, &clientBody{ReadCloser: io.NopCloser(body), length: 4})
+			require.NoError(t, err)
+			req.ContentLength = 4
+			resp, err := origin.Client().Transport.RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			close(answered)
+			time.Sleep(50 * time.Millisecond) // for the transport to see the error
+			close(rest)
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "first second", string(got))
+		})
 	}
 }

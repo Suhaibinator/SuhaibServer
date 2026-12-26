@@ -28,7 +28,7 @@ func (s *SniSniffer) SniffSNI(conn net.Conn) (sni string, allData []byte, err er
 	var handshake []byte
 	for {
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
-			return "", allData, fmt.Errorf("failed reading record header: %v", err)
+			return "", allData, fmt.Errorf("failed reading record header: %w", err)
 		}
 
 		size := int(header[3])<<8 | int(header[4])
@@ -46,7 +46,7 @@ func (s *SniSniffer) SniffSNI(conn net.Conn) (sni string, allData []byte, err er
 		end := len(allData) + size
 		payload := allData[len(allData):end:end]
 		if _, err := io.ReadFull(conn, payload); err != nil {
-			return "", allData, fmt.Errorf("failed reading record payload: %v", err)
+			return "", allData, fmt.Errorf("failed reading record payload: %w", err)
 		}
 		allData = allData[:end]
 		if header[0] != 0x16 {

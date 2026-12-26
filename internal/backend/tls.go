@@ -20,12 +20,7 @@ func (b *Backend) buildInboundTLSConfig(mtlsEnabled bool) (*tls.Config, error) {
 
 	cert, err := tls.LoadX509KeyPair(b.TLSCertFile, b.TLSKeyFile)
 	if err != nil {
-		zap.L().Error("Failed to load key pair",
-			zap.String("certFile", b.TLSCertFile),
-			zap.String("keyFile", b.TLSKeyFile),
-			zap.Error(err),
-		)
-		return nil, fmt.Errorf("failed to load key pair: %w", err)
+		return nil, fmt.Errorf("failed to load key pair %s and %s: %w", b.TLSCertFile, b.TLSKeyFile, err)
 	}
 	zap.L().Debug("Loaded X509 key pair successfully.")
 
@@ -45,10 +40,6 @@ func (b *Backend) configureClientAuth(tlsCfg *tls.Config, mtlsEnabled bool) erro
 		)
 		pool, err := loadCertPool(b.RootCAFile)
 		if err != nil {
-			zap.L().Error("Could not load root CA file",
-				zap.String("rootCAFile", b.RootCAFile),
-				zap.Error(err),
-			)
 			return fmt.Errorf("could not load root CA file: %w", err)
 		}
 
@@ -69,18 +60,12 @@ func loadCertPool(caFile string) (*x509.CertPool, error) {
 
 	caBytes, err := os.ReadFile(caFile)
 	if err != nil {
-		zap.L().Error("Could not read CA file",
-			zap.String("caFile", caFile),
-			zap.Error(err),
-		)
 		return nil, err
 	}
 
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caBytes) {
-		e := fmt.Errorf("failed to append certs from %s", caFile)
-		zap.L().Error(e.Error())
-		return nil, e
+		return nil, fmt.Errorf("failed to append certs from %s", caFile)
 	}
 
 	zap.L().Debug("Exiting loadCertPool with success", zap.String("caFile", caFile))

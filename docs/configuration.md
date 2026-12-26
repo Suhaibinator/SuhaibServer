@@ -31,7 +31,7 @@ CLI cannot resolve hook handlers from an embedding application.
 | `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
 | `TrustedProxies` | none | IP addresses and prefixes of [proxies in front](#behind-another-proxy-or-a-cdn). |
-| `LogLevel` | `info` | A zap log level. |
+| `LogLevel` | `info` | A zap log level. See [logging](#logging). |
 | `DirectHTTPMaxIdle` | 0 | Additional idle connections per backend for direct HTTP forwarding. |
 | `OriginScheme` | `http` | `http` or `https`. Only used when terminating TLS. |
 
@@ -41,6 +41,32 @@ Listener port `"0"` lets the OS choose an ephemeral port. Other listener ports
 must differ. An origin requires a host and port in the range 1–65535. Omit URL
 schemes, paths and ports from `OriginServer`. Unlike `Hostname`, it can contain
 underscores, as in the service names of Docker Compose.
+
+## Logging
+
+The server writes its log to standard error as JSON. When something goes wrong,
+clients only get a fixed text such as `Bad Gateway`. The reason, which can name
+internal addresses, is in the log:
+
+| Message | Level | Meaning |
+| --- | --- | --- |
+| `Request to the origin failed` | `warn` | The client got status 502 or 504. |
+| `Response from the origin was cut short` | `warn` | The origin failed after it had started its response, so the client got only a part. |
+| `Connection to the origin failed` | `warn` | The proxy closed a client's TCP pass-through connection. |
+| `Origin is unavailable`, `Origin is available again` | `warn`, `info` | The state of a [pool member](origins.md#health-and-failure) has changed. |
+| `request hook blocked request` | `warn` | The client got status 403. |
+| `TLS handshake failed` | `info` | Often caused by clients, for example if they do not trust the certificate. With [ACME](acme.md), it can also say why there is no certificate. Failed HTTP/3 handshakes are not logged. |
+
+For each backend, the server logs at most five of the first three messages in ten
+seconds, so that an outage does not flood the log. The field `omitted` says how
+many it has left out since the last one. In the [metrics](metrics.md),
+`suhaibserver_origin_errors_total` counts every failed request and connection,
+but not responses that were cut short.
+
+Logged URLs contain the names of query parameters but not their values, for
+example `/reset?token=***`. Paths are logged as they are. Anything beyond 256
+characters is left out. The reason for an origin failure can quote what the
+origin has sent, so it is cut after 1024 characters.
 
 ## Client timeouts
 
@@ -396,12 +422,36 @@ proxies included. The server now [connects to them directly](#environment-proxie
 Requests that fail because an origin took too long, for example to accept the
 connection, now get status 504 instead of 502.
 
+Earlier versions sent clients the reason for a status 502 or 504 and the error of
+a request hook that refused them. Both are now only in the [log](#logging).
+Request hooks that ignore their `timeout` and return no error in the end now
+refuse the request as well. [Completion hooks](../README.md#registering-hooks)
+no longer delay the response and can run at the same time as those of other
+requests.
+
+Log messages no longer contain addresses and hostnames, which are now in fields
+such as `remoteAddr`, `sni` and `origin`. Check filters and alerts that match the
+text. The server's own logger writes the first 100 entries with the same message
+in a second, and then every 100th. This now also applies to `New connection`, so
+the log is no basis for counting connections. Connections that end before a
+ClientHello, such as port checks, are only logged at `debug`. Applications that
+have set zap's global logger now [keep it](#embed-from-go).
+
+The metric `suhaibserver_origin_errors_total` no longer counts requests that fail
+because of the client, for example when it breaks off an upload.
+
 ## Embed from Go
 
 Applications can construct a `server.Config` and call `server.Validate(cfg)`
 or `server.Run(ctx, cfg)` directly. Validation and startup apply defaults to a
 copy. The file-based equivalents are `server.ValidateFile(path)` and
 `server.RunWithConfigFile(ctx, path)`.
+
+The server logs to the global logger of [zap](https://pkg.go.dev/go.uber.org/zap).
+If your application sets one with `zap.ReplaceGlobals` before it starts the
+server, the server uses it as it is and ignores `LogLevel`. Otherwise, the server
+sets one and removes it when it stops. Several servers in one process share it, at
+the most detailed `LogLevel` among them.
 
 The server clones Go's default HTTP transport for each pool, preserving
 dial and HTTP/2 settings. If your application replaces `http.DefaultTransport`
