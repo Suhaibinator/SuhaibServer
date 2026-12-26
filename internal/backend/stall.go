@@ -487,7 +487,7 @@ func (c *directH2Conn) resetStalledLocked(now time.Time) int {
 func (c *directH2Conn) stallDueLocked(st *h2Stream) time.Time {
 	limit := c.b.ClientStallTimeout
 	since := st.blockedSince
-	if st.sendWindow > 0 { // It waits for the connection's credit, which others can take.
+	if st.sendWindow() > 0 { // It waits for the connection's credit, which others can take.
 		if spared := c.connCreditAt.Add(limit/stallChecks - limit); spared.After(since) {
 			since = spared
 		}
