@@ -33,6 +33,14 @@ func limitResponses(t *testing.T, b *Backend, d time.Duration) {
 // directly, but with other code than for requests that stay out of net/http.
 var viaNetHTTP = [2]string{"content-length", "0"}
 
+// partialHeaders are where an origin can stop, by path.
+var partialHeaders = map[string]string{
+	"/partial/status": "HTTP/1.1 2",
+	"/partial/name":   "HTTP/1.1 200 OK\r\nX-Pa",
+	"/partial/value":  "HTTP/1.1 200 OK\r\nX-Part: ",
+	"/partial/end":    "HTTP/1.1 200 OK\r\nX-Part: 1\r\n\r",
+}
+
 func TestOriginResponseTimeout(t *testing.T) {
 	origin := func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -41,9 +49,8 @@ func TestOriginResponseTimeout(t *testing.T) {
 			panic(err)
 		}
 		defer conn.Close()
+		_, _ = io.WriteString(conn, partialHeaders[r.URL.Path])
 		switch r.URL.Path {
-		case "/partial":
-			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nX-Part: ")
 		case "/early":
 			// Informational responses do not extend the time.
 			for range 3 {
@@ -70,7 +77,10 @@ func TestOriginResponseTimeout(t *testing.T) {
 			}{
 				{"GET", "/silent", 0},
 				{"HEAD", "/silent", 0},
-				{"GET", "/partial", 0},
+				{"GET", "/partial/status", 0},
+				{"GET", "/partial/name", 0},
+				{"GET", "/partial/value", 0},
+				{"GET", "/partial/end", 0},
 				{"GET", "/early", 3},
 				{"POST", "/silent", 0}, // last, because net/http takes over the HTTP/1.1 connection
 			} {
@@ -270,7 +280,7 @@ func TestOriginResponseTimeoutInPool(t *testing.T) {
 			warmOrigins(b.origins.fallback)
 			for i := range 4 {
 				w := httptest.NewRecorder()
-				b.serveProxy(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://one.test/", nil), hooks.RequestCtx{}, time.Now())
+				b.serveProxy(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://one.test/", nil), hooks.RequestCtx{}, hooks.RequestCtx{}, time.Now())
 				want := http.StatusNoContent
 				if i == 0 {
 					want = http.StatusGatewayTimeout

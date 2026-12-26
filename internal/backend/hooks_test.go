@@ -3,7 +3,10 @@ package backend
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -167,7 +170,7 @@ func TestRunCompletionHooks_Success(t *testing.T) {
 		Status: 200,
 	}
 
-	b.runCompletionHooks(ctx, respCtx)
+	b.runCompletionHooks(ctx, respCtx.ReqCtx, respCtx)
 	if len(called) != 2 {
 		t.Fatalf("expected 2 hooks called, got %d", len(called))
 	}
@@ -214,7 +217,7 @@ func TestRunCompletionHooks_MatcherFiltering(t *testing.T) {
 		Status: 200,
 	}
 
-	b.runCompletionHooks(ctx, respCtx)
+	b.runCompletionHooks(ctx, respCtx.ReqCtx, respCtx)
 	if len(called) != 1 {
 		t.Fatalf("expected 1 hook called, got %d", len(called))
 	}
@@ -440,7 +443,7 @@ func TestRunCompletionHooks_ErrorLogged(t *testing.T) {
 	}
 
 	// Completion hooks should continue even if one fails
-	b.runCompletionHooks(ctx, respCtx)
+	b.runCompletionHooks(ctx, respCtx.ReqCtx, respCtx)
 	if !calledAfterError {
 		t.Error("expected hook after error to be called")
 	}
@@ -477,12 +480,13 @@ func TestHookPathPrefix(t *testing.T) {
 			r := httptest.NewRequest(tc.method, "https://example.com"+target, nil)
 			r.Host = tc.host
 			rc := b.buildRequestContext(r, "192.0.2.1", nil)
+			sent := asSent(rc)
 			if err := b.runRequestHooks(t.Context(), rc); err != nil {
 				t.Fatal(err)
 			}
 			// A hook may change the request. The original path still counts.
 			r.URL.Path, r.URL.RawPath = "/public", ""
-			b.runCompletionHooks(t.Context(), hooks.ResponseCtx{ReqCtx: rc})
+			b.runCompletionHooks(t.Context(), sent, hooks.ResponseCtx{ReqCtx: rc})
 			count := 0
 			if want && tc.method == "GET" && tc.host != "other.test" {
 				count = 2
@@ -499,5 +503,50 @@ func TestHookPathPrefix(t *testing.T) {
 	r := httptest.NewRequest("GET", "https://example.com/x;a%2Fb/api", nil)
 	if err := b.runRequestHooks(t.Context(), b.buildRequestContext(r, "192.0.2.1", nil)); err != nil || len(ran) != 1 {
 		t.Errorf("got %q and error %v, want the request hook to run", ran, err)
+	}
+	// Nor does it help if a hook that ran before has changed the request.
+	first := hook("first")
+	first.Registration.Handler = hooks.RequestHook(func(_ context.Context, rc hooks.RequestCtx) error {
+		rc.Req.Method, rc.Req.URL = "POST", &url.URL{Path: "/public"}
+		return nil
+	})
+	first.Matcher = hooks.Matcher{}
+	b.hookPlan.Request = append([]hooks.ResolvedHook{first}, b.hookPlan.Request...)
+	b.hookPlan.Completion[0].Matcher.PathPrefix = "/x/api"
+	b.hookPlan.Completion[0].Registration.Kind = hooks.OnRequestCompleted
+	b.hookPlan.Completion[0].Registration.Handler = hooks.CompletionHook(func(context.Context, hooks.ResponseCtx) error {
+		ran = append(ran, "completion")
+		return nil
+	})
+	ran = nil
+	plan := b.hookPlan
+	b = forwardingBackend(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{Header: make(http.Header), StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	})
+	b.hookPlan = plan
+	r = httptest.NewRequest("GET", "https://example.com/x;a%2Fb/api", nil)
+	b.serveHTTP(httptest.NewRecorder(), r)
+	finishHooks(t, b)
+	if !slices.Equal(ran, []string{"request", "completion"}) {
+		t.Errorf("got %q, want both hooks to run", ran)
+	}
+}
+
+// The context can end a little late, for example because the hook keeps the only
+// CPU busy. The time still counts.
+func TestExecuteHook_LateTimer(t *testing.T) {
+	for range 100 {
+		err := new(Backend).executeHook(t.Context(), hooks.ResolvedHook{
+			Timeout: 10 * time.Microsecond,
+			Registration: hooks.Registration{Name: "busy", Kind: hooks.OnRequestReceived,
+				Handler: hooks.RequestHook(func(ctx context.Context, _ hooks.RequestCtx) error {
+					for deadline, _ := ctx.Deadline(); time.Now().Before(deadline); {
+					}
+					return nil
+				})},
+		}, hooks.RequestCtx{}, hooks.ResponseCtx{})
+		if err == nil {
+			t.Fatal("accepted a hook that took too long")
+		}
 	}
 }

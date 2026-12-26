@@ -35,13 +35,19 @@ func acmeCache(b config.BackendConfig) autocert.DirCache {
 	return autocert.DirCache(filepath.Join(b.ACME.CacheDir, strings.ToLower(b.Hostname)))
 }
 
-// checkACMECache reports files that autocert is not permitted to use. It would
-// only notice during handshakes, which then fail, or when a renewal is due. The
-// check leaves nothing behind, because another user may run --validate.
+// checkACMECache reports files and directories that autocert cannot use, for lack
+// of permission or because they are something else. It would only notice during
+// handshakes, which then fail, or when a renewal is due. The check leaves nothing
+// behind, because another user may run --validate.
 func checkACMECache(b config.BackendConfig) error {
 	cache, host := acmeCache(b), strings.ToLower(b.Hostname)
-	for _, name := range []string{"acme_account+key", host, host + "+rsa"} {
-		if _, err := cache.Get(context.Background(), name); errors.Is(err, fs.ErrPermission) {
+	names := []string{host, host + "+rsa", "acme_account+key", "acme_account.key"} // the last one is from old versions
+	for _, name := range names {
+		_, err := cache.Get(context.Background(), name)
+		if err == nil && name == "acme_account+key" {
+			break // Autocert does not look for the old one then.
+		}
+		if err != nil && !errors.Is(err, autocert.ErrCacheMiss) {
 			return err
 		}
 	}
@@ -51,6 +57,9 @@ func checkACMECache(b config.BackendConfig) error {
 		if err == nil {
 			_ = f.Close()
 			return os.Remove(f.Name())
+		}
+		if _, lerr := os.Lstat(dir); lerr == nil && errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s: broken symbolic link", dir) // Autocert does not create its target.
 		}
 		if !errors.Is(err, fs.ErrNotExist) || dir == filepath.Dir(dir) {
 			if errors.Is(err, fs.ErrPermission) {
