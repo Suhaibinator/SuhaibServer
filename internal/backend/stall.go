@@ -275,9 +275,13 @@ func (c *stallConn) Write(p []byte) (int, error) {
 // without sending any of it.
 const serverBuffer = 4 << 10
 
-// connActivity is when the client last took data of a response. Small responses
+// connActivity tells how responses of a connection fare, for the others on it. last
+// is when the client last took data of one. Small responses
 // do not count, because they can remain in the server's buffers.
-type connActivity struct{ last atomic.Int64 }
+type connActivity struct {
+	last  atomic.Int64
+	large atomic.Int32 // responses in progress of more than serverBuffer
+}
 
 type connActivityKey struct{}
 
@@ -326,11 +330,20 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		s.cancel, r = cancel, r.WithContext(ctx)
 	}
+	defer s.leave()
 	h.next.ServeHTTP(s, r)
+	s.leave()
 	// The server sends the rest once this returns: the end of the body or, over
 	// HTTP/3, all of a small response. See also noWriteTimeout.
 	if s.timer != nil || r.ProtoMajor == 3 {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(stallLimit(h.limit, s.sent)))
+		wait := stallLimit(h.limit, s.sent)
+		if h.activity != nil && h.activity.large.Load() > 0 {
+			// Large responses may go first. A flush waits for as long as these move.
+			// Only the end of the stream comes after it, so allow a lot of time for it.
+			_ = s.FlushError()
+			wait = stallLimit(h.limit, math.MaxInt64)
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait))
 	}
 }
 
@@ -345,6 +358,7 @@ type stallWriter struct {
 	cancel   func() // ends the request, or nil if the server does when a write fails
 	accepted int    // bytes since the last activity.touch
 	sent     int64  // body bytes; the servers do not tell how many were read
+	large    bool   // counted in activity.large
 
 	mu    sync.Mutex
 	timer *time.Timer // nil before the first write
@@ -403,6 +417,10 @@ func (w *stallWriter) WriteHeader(code int) {
 }
 
 func (w *stallWriter) Write(p []byte) (int, error) {
+	if !w.large && w.activity != nil && w.sent+int64(len(p)) > serverBuffer {
+		w.large = true
+		w.activity.large.Add(1)
+	}
 	w.begin()
 	defer w.end()
 	n, err := w.ResponseWriter.Write(p)
@@ -412,6 +430,14 @@ func (w *stallWriter) Write(p []byte) (int, error) {
 		w.activity.touch()
 	}
 	return n, err
+}
+
+// leave ends what others know of this response.
+func (w *stallWriter) leave() {
+	if w.large {
+		w.large = false
+		w.activity.large.Add(-1)
+	}
 }
 
 func (w *stallWriter) FlushError() error {

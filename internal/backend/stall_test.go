@@ -967,6 +967,38 @@ func TestStallTimeoutAllowsForPriorities(t *testing.T) {
 	})
 }
 
+// The servers keep up to 4 KB of a response until its handler has returned. This rest
+// can also have to wait for others, here because these use up a slow connection.
+func TestStallTimeoutAllowsForPrioritiesAtEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		endless := endlessOrigin(make(chan struct{}, 2))
+		p := startBubbleProxy(t, 0, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/endless" {
+				endless(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		})
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+		require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
+		large := []uint32{h2.get("/endless", [2]string{"priority", "u=1"}), h2.get("/endless", [2]string{"priority", "u=1"})}
+		for len(h2.resp(large[0]).body) == 0 {
+			require.True(t, h2.readFrame())
+		}
+		id := h2.get("/", [2]string{"priority", "u=5"})
+		small := h2.resp(id)
+		for start := time.Now(); time.Since(start) < 2*testStallTimeout; time.Sleep(testStallTimeout / 5000) {
+			require.True(t, h2.readFrame())
+			require.False(t, small.rst, "ended after %v", time.Since(start))
+		}
+		require.Empty(t, small.body, "the test needs a response that waits")
+		for _, id := range large {
+			require.NoError(t, h2.fr.WriteRSTStream(id, http2.ErrCodeCancel))
+		}
+		require.Equal(t, "ok", string(h2.wait(id).body))
+	})
+}
+
 // The end of one stalled response must not spare the others on its connection.
 func TestStalledResponsesEndOnTheirOwn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
