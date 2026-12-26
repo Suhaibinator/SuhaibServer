@@ -58,7 +58,7 @@ func brokenOrigin(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(conn, header+"Content-Length: 100\r\n\r\npart")
 	case "/hop":
 		_, _ = io.WriteString(conn, header+"Connection: X-Hop\r\nContent-Length: 100\r\n\r\npart")
-	case "/untyped": // The type must be guessed from the body.
+	case "/untyped":
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
 	case "/chunked":
 		_, _ = io.WriteString(conn, header+"Transfer-Encoding: chunked\r\n\r\n4\r\npart\r\n")

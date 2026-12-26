@@ -656,7 +656,9 @@ func TestDirectH2HeaderLimits(t *testing.T) {
 		}
 		return f
 	}
-	require.Equal(t, 431, c.wait(c.send(fields(h2MaxHeaderFields+1), true)).status)
+	refused := c.wait(c.send(fields(h2MaxHeaderFields+1), true))
+	require.Equal(t, 431, refused.status)
+	require.Equal(t, "text/html; charset=utf-8", refused.header.Get("Content-Type"))
 	require.Zero(t, dials.Load(), "the origin must not be the one that answers 431")
 	require.Equal(t, 200, c.wait(c.send(fields(h2MaxHeaderFields), true)).status)
 	require.EqualValues(t, 1, hits.Load())

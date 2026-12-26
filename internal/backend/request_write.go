@@ -157,7 +157,8 @@ func writeBodylessOriginRequest(w *bufio.Writer, r *http.Request, ip string, kvs
 
 	kvs = kvs[:0]
 	for k, vv := range r.Header {
-		if found, _ := forwardingHeader(k); found || isOriginExcluded(k) || !validHeaderNameString(k) {
+		if found, _ := forwardingHeader(k); found || isOriginExcluded(k) || !validHeaderNameString(k) ||
+			k == "Connection" || k == "Keep-Alive" {
 			continue
 		}
 		kvs = append(kvs, headerKV{key: k, values: vv})

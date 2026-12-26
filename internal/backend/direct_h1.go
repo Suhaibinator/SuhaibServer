@@ -27,6 +27,7 @@ const (
 	directH1ReadHeaderTimeout = 10 * time.Second
 	directH1MaxFastHeader     = 4096
 	directH1MonitorInterval   = 50 * time.Millisecond
+	directH1MonitorQuiet      = time.Second // interval while nothing changes
 )
 
 var aLongTimeAgo = time.Unix(1, 0)
@@ -130,6 +131,7 @@ func (h *directH1Conn) releaseOrigin(c *directConn, dt *directTransport) {
 
 func (h *directH1Conn) beginOriginWait() {
 	h.originWaitSeq.Add(1)
+	h.b.wakeDirectMonitor()
 }
 
 func (h *directH1Conn) endOriginWait() {
@@ -214,9 +216,29 @@ func (b *Backend) ensureDirectMonitorLocked() {
 	}
 	stop := make(chan struct{})
 	b.directMonStop = stop
+	if b.directMonWake == nil {
+		b.directMonWake = make(chan struct{}, 1)
+	}
+	b.directMonQuiet.Store(false)
 	go b.runDirectMonitor(stop)
 }
 
+// wakeDirectMonitor ends the monitor's long interval. Only a request that waits
+// for its origin needs that, to notice soon when the client leaves. For all
+// else that the monitor does, a second more or less makes no difference.
+func (b *Backend) wakeDirectMonitor() {
+	if b.directMonQuiet.Load() && b.directMonQuiet.CompareAndSwap(true, false) {
+		select {
+		case b.directMonWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// runDirectMonitor scans all connections every directH1MonitorInterval. Once
+// two scans in a row have found nothing to do, it slows down. The first one sets
+// directMonQuiet, so a request that begins later wakes the monitor. The second
+// one sees requests that began before.
 func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 	ticker := time.NewTicker(directH1MonitorInterval)
 	defer ticker.Stop()
@@ -226,7 +248,10 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 		select {
 		case <-stop:
 			return
+		case <-b.directMonWake:
+			ticker.Reset(directH1MonitorInterval)
 		case now := <-ticker.C:
+			quiet := true
 			b.directMu.Lock()
 			if len(b.directConns) == 0 && len(b.directH2Conns) == 0 {
 				if b.directMonStop == stop {
@@ -260,10 +285,13 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 				// Steady traffic also leaves nothing in flight most of the
 				// time, so look for streams served since the last tick.
 				if served := c.fastStreams.Load() + c.slowStreams.Load(); busy || served != c.lastServed {
+					quiet = quiet && served == c.lastServed
 					c.lastServed = served
 					c.idleTicks = 0
-					c.idleSince = now
 					continue
+				}
+				if c.idleTicks == 0 {
+					c.idleSince = now
 				}
 				if b.ClientIdleTimeout > 0 && now.Sub(c.idleSince) >= b.ClientIdleTimeout {
 					c.idleSince = now
@@ -271,6 +299,7 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 				}
 				if c.idleTicks < 2 {
 					c.idleTicks++
+					quiet = false
 					continue
 				}
 				c.trimIdleWorkers()
@@ -280,11 +309,12 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 
 			for _, h := range conns {
 				// Reclaim per-connection scratch buffers after sitting idle for
-				// two ticks (~50-100 ms) so thousands of idle connections hold
-				// only their 4 KiB read buffer.
+				// two ticks so thousands of idle connections hold only their
+				// 4 KiB read buffer.
 				if h.idle.Load() {
 					if h.idleTicks < 2 {
 						h.idleTicks++
+						quiet = false
 					}
 					if h.idleTicks >= 2 {
 						if sc := h.scratch.Swap(nil); sc != nil {
@@ -295,6 +325,7 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 					// Each request changes the sequence.
 					if seq := h.originWaitSeq.Load(); seq != h.idleSeq {
 						h.idleSeq, h.idleSince = seq, now
+						quiet = false
 					} else if b.ClientIdleTimeout > 0 && now.Sub(h.idleSince) >= b.ClientIdleTimeout &&
 						h.idle.CompareAndSwap(true, false) {
 						// serveLoop now ends the connection, whatever arrives.
@@ -306,7 +337,9 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 
 				seq := h.originWaitSeq.Load()
 				if seq&1 == 1 {
-					if seq == h.lastWaitSeq && !h.probeActive.Load() {
+					probing := h.probeActive.Load()
+					quiet = quiet && probing && seq == h.lastWaitSeq
+					if seq == h.lastWaitSeq && !probing {
 						h.startClientProbe(seq)
 					} else {
 						h.lastWaitSeq = seq
@@ -316,6 +349,16 @@ func (b *Backend) runDirectMonitor(stop <-chan struct{}) {
 				}
 			}
 			clear(conns)
+
+			switch {
+			case !quiet:
+				b.directMonQuiet.Store(false)
+				ticker.Reset(directH1MonitorInterval)
+			case !b.directMonQuiet.Load():
+				b.directMonQuiet.Store(true)
+			default:
+				ticker.Reset(directH1MonitorQuiet)
+			}
 		}
 	}
 }
@@ -512,8 +555,13 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 					return nil
 				}
 			}
+			checked := 0
 			for hdrEnd < 0 {
-				if rend == len(h.rbuf) {
+				// Do not wait for the end of a header that net/http has to
+				// handle anyway. With bare LF line endings, for example, it
+				// ends without the CRLFs expected here.
+				checked = checkUnfinishedHeader(h.rbuf[:rend], checked)
+				if checked < 0 || rend == len(h.rbuf) {
 					if deadlineSet {
 						_ = h.tlsConn.SetReadDeadline(time.Time{})
 					}
@@ -531,13 +579,9 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 						_ = h.tlsConn.SetReadDeadline(time.Now().Add(directH1ReadHeaderTimeout))
 						deadlineSet = true
 					}
-				}
-				if err != nil {
+				} else if err != nil { // Otherwise, the next Read returns it again.
 					if deadlineSet {
 						_ = h.tlsConn.SetReadDeadline(time.Time{})
-					}
-					if hdrEnd >= 0 {
-						break
 					}
 					return nil
 				}
@@ -604,38 +648,20 @@ func (h *directH1Conn) serveLoop(b *Backend, ctx context.Context, remoteIP strin
 // parseAndStageOriginReq strictly validates a bodyless HTTP/1.1 GET or HEAD
 // request and serializes the outbound origin request into h.originReqBuf in one
 // pass with zero allocations. Any non-standard syntax, smuggling risk,
-// hop-by-hop header, body framing or forwarding header from a trusted proxy
-// returns eligible=false so the raw bytes are handed off to net/http.
+// hop-by-hop header other than keep-alive, body framing or forwarding header from
+// a trusted proxy returns eligible=false so the raw bytes are handed off to
+// net/http.
 func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disableCompression bool) (method string, isHEAD bool, eligible bool) {
 	end := len(raw) - 4
 	lineEnd := findCRLF(raw[:end+2])
-	if lineEnd < 14 { // minimum "GET / HTTP/1.1"
+	if lineEnd < 0 {
 		return "", false, false
 	}
-
-	var uriStart int
-	if raw[0] == 'G' && raw[1] == 'E' && raw[2] == 'T' && raw[3] == ' ' {
-		method = http.MethodGet
-		uriStart = 4
-	} else if raw[0] == 'H' && raw[1] == 'E' && raw[2] == 'A' && raw[3] == 'D' && raw[4] == ' ' {
-		method = http.MethodHead
-		isHEAD = true
-		uriStart = 5
-	} else {
+	method, uri, ok := parseRequestLine(raw[:lineEnd])
+	if !ok {
 		return "", false, false
 	}
-
-	// Strict " HTTP/1.1" suffix on the request line.
-	if lineEnd < uriStart+1+9 ||
-		raw[lineEnd-9] != ' ' || raw[lineEnd-8] != 'H' || raw[lineEnd-7] != 'T' || raw[lineEnd-6] != 'T' ||
-		raw[lineEnd-5] != 'P' || raw[lineEnd-4] != '/' || raw[lineEnd-3] != '1' || raw[lineEnd-2] != '.' || raw[lineEnd-1] != '1' {
-		return "", false, false
-	}
-
-	uri := raw[uriStart : lineEnd-9]
-	if !validFastRequestURI(uri) {
-		return "", false, false
-	}
+	isHEAD = method == http.MethodHead
 	h.uri = uri
 
 	dst := append(h.originReqBuf[:0], raw[:lineEnd+2]...)
@@ -653,24 +679,11 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 		if rel <= 0 {
 			return "", false, false
 		}
-		line := raw[pos : pos+rel]
+		name, val, ok := parseHeaderLine(raw[pos : pos+rel])
+		if !ok {
+			return "", false, false
+		}
 		pos += rel + 2
-
-		if line[0] == ' ' || line[0] == '\t' {
-			return "", false, false
-		}
-		colon := bytes.IndexByte(line, ':')
-		if colon <= 0 {
-			return "", false, false
-		}
-		name := line[:colon]
-		if !validHeaderNameBytes(name) {
-			return "", false, false
-		}
-		val := trimOWSBytes(line[colon+1:])
-		if !validHeaderValueBytes(val) {
-			return "", false, false
-		}
 		if found, exact := forwardingHeader(name); found {
 			if exact && h.trusted {
 				return "", false, false
@@ -708,8 +721,17 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 				return "", false, false
 			}
 		case 10:
-			if equalFoldLower(name, "connection") || equalFoldLower(name, "keep-alive") {
-				return "", false, false
+			if equalFoldLower(name, "connection") {
+				// Many clients send "Connection: keep-alive", which only
+				// restates the HTTP/1.1 default. Drop it, and the Keep-Alive
+				// header, as ReverseProxy would.
+				if !onlyKeepAliveTokens(val) {
+					return "", false, false
+				}
+				continue
+			}
+			if equalFoldLower(name, "keep-alive") {
+				continue
 			}
 		case 14:
 			if equalFoldLower(name, "content-length") {
@@ -768,6 +790,65 @@ func (h *directH1Conn) parseAndStageOriginReq(raw []byte, fwdSuffix []byte, disa
 	dst = append(dst, fwdSuffix...)
 	h.originReqBuf = dst
 	return method, isHEAD, true
+}
+
+// parseRequestLine accepts a GET or HEAD request for HTTP/1.1 and a plain path.
+func parseRequestLine(line []byte) (method string, uri []byte, ok bool) {
+	end := len(line)
+	if end < 14 { // minimum "GET / HTTP/1.1"
+		return "", nil, false
+	}
+
+	var uriStart int
+	if line[0] == 'G' && line[1] == 'E' && line[2] == 'T' && line[3] == ' ' {
+		method = http.MethodGet
+		uriStart = 4
+	} else if line[0] == 'H' && line[1] == 'E' && line[2] == 'A' && line[3] == 'D' && line[4] == ' ' {
+		method = http.MethodHead
+		uriStart = 5
+	} else {
+		return "", nil, false
+	}
+
+	// Strict " HTTP/1.1" suffix on the request line.
+	if end < uriStart+1+9 ||
+		line[end-9] != ' ' || line[end-8] != 'H' || line[end-7] != 'T' || line[end-6] != 'T' ||
+		line[end-5] != 'P' || line[end-4] != '/' || line[end-3] != '1' || line[end-2] != '.' || line[end-1] != '1' {
+		return "", nil, false
+	}
+	uri = line[uriStart : end-9]
+	return method, uri, validFastRequestURI(uri)
+}
+
+func parseHeaderLine(line []byte) (name, val []byte, ok bool) {
+	colon := bytes.IndexByte(line, ':')
+	if colon <= 0 || !validHeaderNameBytes(line[:colon]) {
+		return nil, nil, false
+	}
+	val = trimOWSBytes(line[colon+1:])
+	return line[:colon], val, validHeaderValueBytes(val)
+}
+
+// checkUnfinishedHeader looks at the complete lines of buf from pos on, where
+// pos is 0 or its last result. It returns the position of the unfinished line,
+// or -1 if there is a line that the direct path does not take.
+func checkUnfinishedHeader(buf []byte, pos int) int {
+	for {
+		lf := bytes.IndexByte(buf[pos:], '\n')
+		if lf < 0 {
+			return pos
+		}
+		line, ok := bytes.CutSuffix(buf[pos:pos+lf], []byte("\r"))
+		if ok && pos == 0 {
+			_, _, ok = parseRequestLine(line)
+		} else if ok {
+			_, _, ok = parseHeaderLine(line)
+		}
+		if !ok {
+			return -1
+		}
+		pos += lf + 1
+	}
 }
 
 var validFastPathByte = func() [256]bool {
@@ -1067,6 +1148,7 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 			return h.writeOriginError(errors.New("unexpected HTTP response"), isHEAD, altSvcLine)
 		}
 		// Forward 1xx informational response (e.g. 103 Early Hints).
+		cleanOriginHeader(resp.Header, resp.StatusCode)
 		_, _ = fmt.Fprintf(bw, "HTTP/1.1 %03d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
 		_ = resp.Header.Write(bw)
 		_, _ = bw.WriteString("\r\n")
@@ -1097,6 +1179,7 @@ func (h *directH1Conn) forwardSlowOriginResponse(
 	} {
 		resp.Header.Del(hop)
 	}
+	cleanOriginHeader(resp.Header, resp.StatusCode)
 
 	ct, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 	isSSE := strings.EqualFold(strings.TrimSpace(ct), "text/event-stream")
