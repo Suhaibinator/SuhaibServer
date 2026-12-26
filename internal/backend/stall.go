@@ -276,9 +276,9 @@ func (c *stallConn) Write(p []byte) (int, error) {
 // without sending any of it.
 const serverBuffer = 4 << 10
 
-// connActivity tells how responses of a connection fare, for the others on it. last
-// is when the client last took data of one. Small responses
-// do not count, because they can remain in the server's buffers.
+// connActivity tells how the responses of a connection fare, for the others on it.
+// last is when the client last took data of one. Small responses do not count,
+// because they can remain in the server's buffers.
 type connActivity struct {
 	last  atomic.Int64
 	large atomic.Int32 // responses in progress of more than serverBuffer
