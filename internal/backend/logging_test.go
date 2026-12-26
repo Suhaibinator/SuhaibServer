@@ -532,14 +532,18 @@ func TestInvalidUpgradeIsNotAnOriginFailure(t *testing.T) {
 	b := forwardingBackend(t, func(*http.Request) (*http.Response, error) { return nil, errors.New("refused") })
 	b.metrics = &Metrics{}
 	logs := captureLogs(t, zap.WarnLevel)
-	for upgrade, failures := range map[string]int{"\x80": 0, "websocket": 1} {
+	for upgrade, status := range map[string]int{"\x80": http.StatusBadRequest, "websocket": http.StatusBadGateway} {
+		failures := 0
+		if status == http.StatusBadGateway {
+			failures = 1
+		}
 		r := httptest.NewRequest(http.MethodGet, "https://one.test/", nil)
 		r.Header.Set("Connection", "Upgrade")
 		r.Header.Set("Upgrade", upgrade)
 		w := httptest.NewRecorder()
 		before := b.metrics.httpErrors.Load()
 		b.serveHTTP(w, r)
-		require.Equal(t, http.StatusBadGateway, w.Code)
+		require.Equal(t, status, w.Code, "%q", upgrade)
 		require.Len(t, logs.TakeAll(), failures, "%q", upgrade)
 		require.EqualValues(t, failures, b.metrics.httpErrors.Load()-before, "%q", upgrade)
 	}
