@@ -196,7 +196,7 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 		return !sc.flushing && sc.handlers == 0
 	})
 
-	st := &h2Stream{c: sc, id: 1, sendWindow: 1 << 20}
+	st := &h2Stream{c: sc, id: 1, sendDelta: 1 << 20}
 	buf := make([]byte, h2FrameHeaderLen+h2LargeFrames*h2DataChunk)
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -205,7 +205,7 @@ func TestDirectH2LargeWriteIsOneSocketWrite(t *testing.T) {
 	require.NoError(t, sc.appendHeadersLocked(st, []byte{0x88}, false))
 	require.NoError(t, sc.sendBodyLocked(st, buf, false))
 	require.EqualValues(t, 1, wc.writes.Load()-before)
-	require.EqualValues(t, 1<<20-h2LargeFrames*h2DataChunk, st.sendWindow)
+	require.EqualValues(t, 1<<20-h2LargeFrames*h2DataChunk, st.sendDelta)
 
 	before = wc.writes.Load()
 	sc.wbuf = append(sc.wbuf, make([]byte, h2MaxPendingWrite)...)

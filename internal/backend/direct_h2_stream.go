@@ -54,13 +54,16 @@ type h2Stream struct {
 	noPool     bool // referenced by an http.Request; leave it to the GC
 
 	// Guarded by c.mu.
-	sendWindow   int64
+	sendDelta    int64 // send window less the connection's peerInitWindow
 	recvAvail    int64
 	recvUnsent   int64
 	remoteClosed bool // client sent END_STREAM
 	localClosed  bool // END_STREAM queued
 	reset        bool
 	body         *h2Body
+	sentFinal    bool // final response headers queued
+	sentAny      bool // response headers queued, final or informational
+	headerBytes  int  // decoded request header and trailer fields
 	declBodyLen  int64
 	bodyBytes    int64
 	blockedSince time.Time // when it ran out of flow-control credit, or zero
@@ -148,9 +151,19 @@ func (st *h2Stream) addSpan(b []byte) h2Span {
 	return h2Span{int32(off), int32(len(b))}
 }
 
+// noteHEAD looks for the method in what is left out of a header that is too large.
+// It can come after that, and the answer to HEAD must have no body.
+func (st *h2Stream) noteHEAD(name, value []byte) {
+	if string(name) == ":method" && string(value) == http.MethodHead && st.pseudoSet&(1<<h2PseudoMethod) == 0 {
+		st.pseudoSet |= 1 << h2PseudoMethod
+		st.pseudo[h2PseudoMethod] = st.addSpan(value)
+	}
+}
+
 // hpackField receives decoded request fields from the connection's decoder.
 func (st *h2Stream) hpackField(name, value []byte) error {
 	if st.truncated {
+		st.noteHEAD(name, value)
 		return nil
 	}
 	st.listSize += len(name) + len(value) + hpackEntryOverhead
@@ -162,6 +175,7 @@ func (st *h2Stream) hpackField(name, value []byte) error {
 	}
 	if st.listSize > h2MaxHeaderListSize || st.numFields > h2MaxHeaderFields || st.numTrailer > h2MaxHeaderFields {
 		st.truncated = true
+		st.noteHEAD(name, value)
 		return nil
 	}
 	if st.malformed {
@@ -242,6 +256,11 @@ func (st *h2Stream) declaredBodyLen() int64 {
 		return 0
 	}
 	return int64(n)
+}
+
+// sendWindow is how much the stream may send. Called with c.mu held.
+func (st *h2Stream) sendWindow() int64 {
+	return st.c.peerInitWindow + st.sendDelta
 }
 
 func (st *h2Stream) isReset() bool {
@@ -617,7 +636,7 @@ func (c *directH2Conn) serveFast(st *h2Stream) {
 	if rem <= int64(oc.br.Buffered()) && rem <= h2DataChunk {
 		body, _ := oc.br.Peek(int(rem))
 		c.mu.Lock()
-		if !st.reset && st.sendWindow >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
+		if !st.reset && st.sendWindow() >= rem && c.connSendWindow >= rem && rem <= int64(c.peerMaxFrame) {
 			if c.appendHeadersLocked(st, blk, false) == nil {
 				c.useCreditLocked(st, rem)
 				c.wbuf = appendH2FrameHeader(c.wbuf, int(rem), h2FrameData, h2FlagEndStream, st.id)

@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,10 +49,14 @@ const (
 	h2MaxConcurrentStreams = 250
 	h2StreamRecvWindow     = 1 << 20
 	h2ConnRecvWindow       = 1 << 20
-	h2MaxHeaderListSize    = http.DefaultMaxHeaderBytes
+	// HPACK lets a client repeat a large field for one byte each time, and the
+	// server copies every field. The first limit is for one request, the second
+	// for all requests of a connection: 16 KiB for each stream on average.
+	h2MaxHeaderListSize  = 64 << 10
+	h2MaxConnHeaderBytes = 4 << 20
 	// Encoded header blocks larger than this end the connection; it bounds
-	// the memory a CONTINUATION sequence can pin.
-	h2MaxHeaderBlock = h2MaxHeaderListSize + 64<<10
+	// the memory a CONTINUATION sequence can pin. Smaller ones get status 431.
+	h2MaxHeaderBlock = http.DefaultMaxHeaderBytes + 64<<10
 	// Requests whose decoded header list exceeds this take the handler path,
 	// matching the direct HTTP/1.1 4 KiB header limit in spirit.
 	h2MaxFastHeaderList = 8 << 10
@@ -75,6 +81,9 @@ const (
 	// still in flight would make the kernel reset the connection and discard
 	// response bytes the client has not read yet. net/http waits as long.
 	h2LingerTimeout = time.Second
+	// After a graceful end, it goes on for up to this long while the client sends
+	// something. The server allows as much time for a shutdown.
+	h2MaxLinger = 30 * time.Second
 	// A stream that flushes for the others stops after this many writes and
 	// hands the rest to a separate goroutine, so its own work can continue.
 	h2MaxInlineFlushes = 4
@@ -171,11 +180,15 @@ type directH2Conn struct {
 	// Guarded by mu.
 	streams           map[uint32]*h2Stream // open or half-closed streams
 	maxClientStreamID uint32               // highest accepted or refused; final once goAwaySent
+	resetStreams      []uint32             // ring of streams reset while the client was sending
+	resetNext         int                  // oldest entry once the ring is full
 	handlers          int                  // running handlers, including reset streams
 	pending           []*h2Stream
+	headerBytes       int // sum over handlers and pending
 	connSendWindow    int64
 	sent              int64 // body bytes of all streams
 	peerInitWindow    int64
+	maxSendDelta      int64 // at least the highest sendDelta of any stream
 	peerMaxFrame      int
 	connRecvAvail     int64
 	connRecvUnsent    int64
@@ -187,7 +200,7 @@ type directH2Conn struct {
 	wspare            []byte
 	flushing          bool
 	flushGen          uint64 // incremented whenever a flusher takes wbuf
-	queuedControl     int    // control frames queued since then
+	queuedControl     int    // control frames and 100 Continue queued since then
 	werr              error  // output is over: failed, closed or lingering
 	workClosed        bool
 	largeBuffers      int       // in use by streams; at most h2MaxLargeBuffers
@@ -301,7 +314,11 @@ func (c *directH2Conn) serve() bool {
 				c.goAway(ce.code)
 				return false
 			}
-			return c.isLingering()
+			if !c.isLingering() {
+				return false
+			}
+			c.drainInput(c.rend > c.rstart) // part of a frame
+			return true
 		}
 		if first {
 			if typ != h2FrameSettings || flags&h2FlagAck != 0 {
@@ -317,7 +334,7 @@ func (c *directH2Conn) serve() bool {
 		}
 		if stop, graceful := c.shouldStop(); stop {
 			if graceful {
-				c.drainInput()
+				c.drainInput(true) // This frame has just arrived.
 			}
 			return graceful
 		}
@@ -353,13 +370,26 @@ func (c *directH2Conn) isLingering() bool {
 	return c.lingering
 }
 
-// drainInput discards input until the client closes the connection or the
-// read deadline set by finishOutput passes.
-func (c *directH2Conn) drainInput() {
+// drainInput discards input after a graceful end until the client closes the
+// connection or sends nothing for h2LingerTimeout. While it sends something, such
+// as WINDOW_UPDATE, it may still be receiving a response. active tells whether
+// anything has arrived since finishOutput set the first deadline.
+//
+// On Linux, stallConn then goes on waiting for a silent client that has yet to
+// receive something. Other systems cannot tell.
+func (c *directH2Conn) drainInput(active bool) {
+	start := time.Now()
 	for {
-		if _, err := c.tlsConn.Read(c.rbuf); err != nil {
+		n, err := c.tlsConn.Read(c.rbuf)
+		active = active || n > 0
+		if err == nil {
+			continue
+		}
+		if !active || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) >= h2MaxLinger {
 			return
 		}
+		active = false
+		_ = c.tlsConn.SetReadDeadline(time.Now().Add(h2LingerTimeout))
 	}
 }
 
@@ -455,7 +485,7 @@ func (c *directH2Conn) processFrame(typ, flags byte, sid uint32, p []byte) error
 			return h2ConnError{h2ErrProtocol, "PRIORITY on stream 0"}
 		}
 		if len(p) != 5 {
-			c.writeRST(sid, h2ErrFrameSize)
+			c.resetStreamByID(sid, h2ErrFrameSize)
 			return nil
 		}
 		if binary.BigEndian.Uint32(p)&0x7fffffff == sid {
@@ -530,13 +560,13 @@ func (c *directH2Conn) processSettings(flags byte, sid uint32, p []byte) error {
 		return h2ConnError{h2ErrFrameSize, "bad SETTINGS length"}
 	}
 	if len(p)/6 > h2MaxSettings {
-		// Not in the RFC, but like net/http limit how much per-stream work
-		// one frame can ask for. Repeated parameters are valid and apply in
-		// order.
+		// Not in the RFC, but the same limit as in net/http. Repeated parameters
+		// are valid and apply in order.
 		return h2ConnError{h2ErrProtocol, "oversized SETTINGS"}
 	}
 	c.mu.Lock()
 	defer c.unlockQueued()
+	initWindow := c.peerInitWindow
 	for ; len(p) > 0; p = p[6:] {
 		id := binary.BigEndian.Uint16(p)
 		val := binary.BigEndian.Uint32(p[2:])
@@ -549,15 +579,7 @@ func (c *directH2Conn) processSettings(flags byte, sid uint32, p []byte) error {
 			if val > h2MaxWindow {
 				return h2ConnError{h2ErrFlowControl, "bad INITIAL_WINDOW_SIZE"}
 			}
-			delta := int64(val) - c.peerInitWindow
-			c.peerInitWindow = int64(val)
-			for _, st := range c.streams {
-				st.sendWindow += delta
-				if st.sendWindow > h2MaxWindow {
-					return h2ConnError{h2ErrFlowControl, "window overflow"}
-				}
-			}
-			c.flowCond.Broadcast()
+			initWindow = int64(val)
 		case h2SettingMaxFrameSize:
 			if val < h2MinMaxFrameSize || val > h2MaxFrameSizeLimit {
 				return h2ConnError{h2ErrProtocol, "bad MAX_FRAME_SIZE"}
@@ -566,6 +588,22 @@ func (c *directH2Conn) processSettings(flags byte, sid uint32, p []byte) error {
 		}
 		// HEADER_TABLE_SIZE needs no action: the encoder never uses the
 		// dynamic table and resets its size to zero in the first block.
+	}
+	// This must stay cheap with many streams, because SETTINGS frames are small
+	// and unlimited. maxSendDelta can be too high, as streams end and send.
+	if initWindow+c.maxSendDelta > h2MaxWindow {
+		c.maxSendDelta = 0
+		for _, st := range c.streams {
+			c.maxSendDelta = max(c.maxSendDelta, st.sendDelta)
+		}
+		if initWindow+c.maxSendDelta > h2MaxWindow {
+			return h2ConnError{h2ErrFlowControl, "window overflow"}
+		}
+	}
+	grows := initWindow > c.peerInitWindow
+	c.peerInitWindow = initWindow
+	if grows {
+		c.flowCond.Broadcast()
 	}
 	c.wbuf = appendH2FrameHeader(c.wbuf, 0, h2FrameSettings, h2FlagAck, 0)
 	c.queuedControl++
@@ -604,11 +642,12 @@ func (c *directH2Conn) processWindowUpdate(sid uint32, p []byte) error {
 		c.resetStreamLocked(st, h2ErrProtocol, true)
 		return nil
 	}
-	st.sendWindow += inc
-	if st.sendWindow > h2MaxWindow {
+	st.sendDelta += inc
+	if st.sendWindow() > h2MaxWindow {
 		c.resetStreamLocked(st, h2ErrFlowControl, true)
 		return nil
 	}
+	c.maxSendDelta = max(c.maxSendDelta, st.sendDelta)
 	c.flowCond.Broadcast()
 	return nil
 }
@@ -677,10 +716,17 @@ func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block 
 	c.mu.Lock()
 	existing := c.streams[sid]
 	isNew := existing == nil && sid > c.maxClientStreamID
+	late := existing == nil && !isNew && c.takeResetLocked(sid)
 	c.mu.Unlock()
 
 	if existing != nil {
 		return c.onTrailers(sid, existing, endStream, block)
+	}
+	if late {
+		if err := c.dec.decode(block, discardH2Fields); err != nil {
+			return h2ConnError{h2ErrCompression, "bad header block"}
+		}
+		return nil
 	}
 	if !isNew {
 		// Like net/http: a HEADERS frame that neither opens a new stream
@@ -707,19 +753,23 @@ func (c *directH2Conn) onHeaderBlock(sid uint32, endStream, selfDep bool, block 
 		return nil
 	}
 	c.maxClientStreamID = sid
+	st.headerBytes = len(st.arena) + hpackEntryOverhead*len(st.fields)
+	refuse := h2ErrNo
 	if selfDep || st.malformed {
-		c.mu.Unlock()
+		refuse = h2ErrProtocol
+	} else if len(c.streams) >= h2MaxConcurrentStreams || c.headerBytes+st.headerBytes > h2MaxConnHeaderBytes {
+		refuse = h2ErrRefusedStream
+	}
+	if refuse != h2ErrNo {
+		c.queueRSTLocked(sid, refuse)
+		if !endStream {
+			c.rememberResetLocked(sid)
+		}
+		c.unlockQueued()
 		st.release()
-		c.writeRST(sid, h2ErrProtocol)
 		return nil
 	}
-	if len(c.streams) >= h2MaxConcurrentStreams {
-		c.mu.Unlock()
-		st.release()
-		c.writeRST(sid, h2ErrRefusedStream)
-		return nil
-	}
-	st.sendWindow = c.peerInitWindow
+	c.headerBytes += st.headerBytes
 	st.recvAvail = h2StreamRecvWindow
 	st.remoteClosed = endStream
 	st.declBodyLen = -1
@@ -878,6 +928,12 @@ func (c *directH2Conn) onTrailers(sid uint32, st *h2Stream, endStream bool, bloc
 		c.resetStreamLocked(st, h2ErrProtocol, true)
 		return nil
 	}
+	if c.headerBytes+sink.size > h2MaxConnHeaderBytes {
+		c.resetStreamLocked(st, h2ErrEnhanceYourCalm, true)
+		return nil
+	}
+	c.headerBytes += sink.size
+	st.headerBytes += sink.size
 	st.body.trailer = sink.header
 	c.remoteEndLocked(st)
 	return nil
@@ -895,6 +951,9 @@ func (c *directH2Conn) resetStreamLocked(st *h2Stream, code h2ErrCode, send bool
 	}
 	if send && !(st.localClosed && st.remoteClosed) {
 		c.queueRSTLocked(st.id, code)
+		if !st.remoteClosed {
+			c.rememberResetLocked(st.id)
+		}
 	}
 	st.cancelWork()
 	if st.body != nil {
@@ -925,19 +984,34 @@ func (c *directH2Conn) resetStreamByID(sid uint32, code h2ErrCode) {
 	c.queueRSTLocked(sid, code)
 }
 
-// writeRST is called by the reader for streams that never started.
-func (c *directH2Conn) writeRST(sid uint32, code h2ErrCode) {
-	c.mu.Lock()
-	c.queueRSTLocked(sid, code)
-	c.unlockQueued()
-}
-
 func (c *directH2Conn) queueRSTLocked(sid uint32, code h2ErrCode) {
 	if c.closed {
 		return
 	}
 	c.wbuf = appendH2RST(c.wbuf, sid, code)
 	c.queuedControl++
+}
+
+// rememberResetLocked records that the server reset sid before the client had
+// finished the request. Its trailers may be on their way.
+func (c *directH2Conn) rememberResetLocked(sid uint32) {
+	if len(c.resetStreams) < h2MaxConcurrentStreams {
+		c.resetStreams = append(c.resetStreams, sid)
+		return
+	}
+	c.resetStreams[c.resetNext] = sid
+	c.resetNext = (c.resetNext + 1) % h2MaxConcurrentStreams
+}
+
+// takeResetLocked reports whether sid was recorded, and forgets it: a request
+// has trailers only once.
+func (c *directH2Conn) takeResetLocked(sid uint32) bool {
+	i := slices.Index(c.resetStreams, sid)
+	if i < 0 {
+		return false
+	}
+	c.resetStreams[i] = 0
+	return true
 }
 
 // goAway ends the connection after a connection error: it cancels every
@@ -958,7 +1032,7 @@ func (c *directH2Conn) goAway(code h2ErrCode) {
 	c.wbuf = appendH2GoAway(c.wbuf, c.maxClientStreamID, code)
 	c.mu.Unlock()
 	c.finishOutput()
-	c.drainInput()
+	_, _ = io.Copy(io.Discard, c.tlsConn) // finishOutput has set a deadline.
 }
 
 // startGracefulShutdown sends GOAWAY(NO_ERROR) and lets in-flight streams
@@ -980,7 +1054,7 @@ func (c *directH2Conn) startGracefulShutdown() {
 
 // finishOutput writes every queued frame, including those another goroutine
 // is flushing, and then closes the sending side. The reader goes on discarding
-// input until the client closes too or h2LingerTimeout passes, and only then
+// input until the client closes too or drainInput gives up, and only then
 // closes the socket.
 func (c *directH2Conn) finishOutput() {
 	c.mu.Lock()
@@ -1132,10 +1206,25 @@ func (c *directH2Conn) runStream(st *h2Stream) {
 	if st.fastEligible() {
 		c.fastStreams.Add(1)
 		c.serveFast(st)
-		return
+	} else {
+		c.slowStreams.Add(1)
+		c.serveSlow(st)
 	}
-	c.slowStreams.Add(1)
-	c.serveSlow(st)
+	if st.canceled.Load() {
+		c.waitQueued(st)
+	}
+}
+
+// waitQueued waits while too much is pending if st, which was reset, has queued
+// response headers. They stay in wbuf until the client reads. If st did not count
+// as a handler for that time, a client could open and reset streams without
+// reading until their headers fill the memory.
+func (c *directH2Conn) waitQueued(st *h2Stream) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st.sentAny && len(c.wbuf) >= h2MaxPendingWrite {
+		_ = c.flushLocked()
+	}
 }
 
 // handlerDone retires a finished stream and returns the next queued stream to
@@ -1147,6 +1236,7 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 			// The response is complete but the client is still sending a
 			// body nobody will read. Tell it to stop (RFC 9113 section 8.1).
 			c.queueRSTLocked(st.id, h2ErrNo)
+			c.rememberResetLocked(st.id)
 		}
 		st.reset = true
 		if c.streams[st.id] == st {
@@ -1157,12 +1247,14 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 		st.body.closeLocked()
 	}
 	c.handlers--
+	c.headerBytes -= st.headerBytes
 	var next *h2Stream
 	for len(c.pending) > 0 && next == nil {
 		cand := c.pending[0]
 		c.pending[0] = nil
 		c.pending = c.pending[1:]
 		if cand.reset {
+			c.headerBytes -= cand.headerBytes
 			cand.cancelWork()
 			continue
 		}
@@ -1176,7 +1268,13 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 		c.doneCond.Broadcast()
 	}
 	last := c.goAwaySent && c.handlers == 0
-	c.unlockFlush()
+	// Do not wait for a goroutine that is already writing. This one no longer
+	// counts as a handler, so a client that resets streams without reading could
+	// pile up any number of them.
+	if !c.flushing {
+		_ = c.flushLocked()
+	}
+	c.mu.Unlock()
 	st.release()
 	if last {
 		c.finishOutput()
@@ -1186,7 +1284,7 @@ func (c *directH2Conn) handlerDone(st *h2Stream) *h2Stream {
 
 // useCreditLocked records that st sends n bytes.
 func (c *directH2Conn) useCreditLocked(st *h2Stream, n int64) {
-	st.sendWindow -= n
+	st.sendDelta -= n
 	c.connSendWindow -= n
 	c.sent += n
 }
@@ -1201,7 +1299,7 @@ func (c *directH2Conn) acquireSendLocked(st *h2Stream, want int) (int, error) {
 			return 0, errH2ConnClosed
 		}
 		n := int64(min(want, c.peerMaxFrame))
-		n = min(n, st.sendWindow, c.connSendWindow)
+		n = min(n, st.sendWindow(), c.connSendWindow)
 		if n > 0 {
 			c.useCreditLocked(st, n)
 			st.blockedSince = time.Time{}
@@ -1270,6 +1368,7 @@ func (c *directH2Conn) appendHeadersLocked(st *h2Stream, block []byte, endStream
 	if c.closed || c.werr != nil {
 		return errH2ConnClosed
 	}
+	st.sentAny = true
 	var first byte
 	extra := 0
 	if !c.sentTableUpdate {
@@ -1458,7 +1557,7 @@ func (c *directH2Conn) writeBody(b []byte, sid uint32, endStream bool) error {
 func (c *directH2Conn) sendBodyLocked(st *h2Stream, b []byte, endStream bool) error {
 	for len(b) > h2FrameHeaderLen {
 		rest := len(b) - h2FrameHeaderLen
-		n := int(min(int64(rest), st.sendWindow, c.connSendWindow))
+		n := int(min(int64(rest), st.sendWindow(), c.connSendWindow))
 		if c.flushing || n <= 0 || st.reset || c.closed || c.werr != nil {
 			// Queue one frame, or wait, or fail.
 			n = min(rest, h2DataChunk)

@@ -55,6 +55,11 @@ func (c *pipeEnd) Write(p []byte) (int, error) {
 	select {
 	case <-c.closed:
 		return 0, net.ErrClosed
+	default:
+	}
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
 	case c.queued <- bytes.Clone(p):
 		return len(p), nil
 	}
@@ -65,21 +70,45 @@ func (c *pipeEnd) Close() error {
 	return c.Conn.Close()
 }
 
-// pipePair returns a client, whose writes are queued, and a server.
-func pipePair() (client, server *pipeEnd) {
-	a, b := net.Pipe()
-	client = &pipeEnd{Conn: a, queued: make(chan []byte, 64), closed: make(chan struct{})}
-	server = &pipeEnd{Conn: b, closed: make(chan struct{})}
+func (c *pipeEnd) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
+// SetWriteDeadline does not apply to what is queued already.
+func (c *pipeEnd) SetWriteDeadline(t time.Time) error {
+	if c.queued != nil {
+		return nil
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// queue lets up to n writes wait for the other end, like a send buffer.
+func (c *pipeEnd) queue(n int) {
+	c.queued = make(chan []byte, n)
 	go func() {
 		for {
 			select {
-			case p := <-client.queued:
-				_, _ = client.Conn.Write(p)
-			case <-client.closed:
+			case p := <-c.queued:
+				if _, err := c.Conn.Write(p); err != nil {
+					_ = c.Close()
+					return
+				}
+			case <-c.closed:
 				return
 			}
 		}
 	}()
+}
+
+// pipePair returns a client, whose writes are queued, and a server.
+func pipePair() (client, server *pipeEnd) {
+	a, b := net.Pipe()
+	client = &pipeEnd{Conn: a, closed: make(chan struct{})}
+	server = &pipeEnd{Conn: b, closed: make(chan struct{})}
+	client.queue(64)
 	return client, server
 }
 
@@ -139,6 +168,11 @@ func startBubbleProxy(t *testing.T, directIdle int, origin http.HandlerFunc) *bu
 func (p *bubbleProxy) dial(t *testing.T, alpn string) *tls.Conn {
 	t.Helper()
 	client, server := pipePair()
+	return p.dialOn(t, alpn, client, server)
+}
+
+func (p *bubbleProxy) dialOn(t *testing.T, alpn string, client, server *pipeEnd) *tls.Conn {
+	t.Helper()
 	go p.HandleConnectionContext(p.ctx, server)
 	c := tls.Client(client, &tls.Config{RootCAs: p.roots, ServerName: "one.test", NextProtos: []string{alpn}})
 	t.Cleanup(func() { _ = c.Close() })

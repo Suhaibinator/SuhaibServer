@@ -211,15 +211,27 @@ any other `Connection` value takes the regular path.
 
 On an eligible backend, the server also runs HTTP/2 connections itself
 instead of handing them to Go's HTTP/2 server. Each connection allows 250
-concurrent streams, advertises 1 MiB stream and connection receive windows
-and limits request header lists to 1 MiB and 500 fields, the same limits
-Go's server uses.
+concurrent streams and advertises 1 MiB stream and connection receive windows,
+like Go's server.
+
+The headers of one HTTP/2 request, including its URL, may take up to 64 KiB,
+counted uncompressed and with 32 bytes added for each field, and have up to 500
+fields. Larger ones get status 431, and those of more than about 1 MiB in
+compressed form end the connection. The standard path and direct HTTP/1.1 allow
+about 1 MiB. All unfinished requests of a connection together may hold 4 MiB of
+headers and trailers, which is 16 KiB for each of 250 streams. Beyond that, new
+streams are refused with `REFUSED_STREAM`, which tells the client that it can
+safely send the request again. The trailers of one request have the same limits
+as its headers, and trailers beyond a limit reset the stream.
+
 Requests the direct path does not handle, such as uploads, run the regular
 proxy handler on the same connection, with the same request and response
 behavior as Go's HTTP/2 server. Bursts of streams the client resets
 immediately are limited, and a connection that keeps opening streams beyond
-the limit is closed with `ENHANCE_YOUR_CALM`. A client that sends control
-frames without reading the replies is disconnected once 10,000 are waiting.
+the limit is closed with `ENHANCE_YOUR_CALM`. If the client does not read, a
+stream that it resets can count until its queued response has been sent. A
+client that sends control frames without reading the replies is disconnected
+once 10,000 are waiting.
 
 A GET without `Accept-Encoding` or `Range` is sent to the origin with
 `Accept-Encoding: gzip`, and a gzip response is decompressed for the client,
