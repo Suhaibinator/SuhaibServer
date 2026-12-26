@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -165,11 +166,14 @@ func (b *Backend) FinishHooks(ctx context.Context) error {
 	}
 	select {
 	case <-finished:
-		return nil
+		if b.hookCtx.Err() == nil {
+			return nil
+		}
+		// Shutdown has cut them off at the deadline, just before ctx noticed it.
 	case <-ctx.Done():
 		b.cancelHooks()
-		return fmt.Errorf("requests or their completion hooks still running: %w", ctx.Err())
 	}
+	return fmt.Errorf("requests or their completion hooks still running: %w", cmp.Or(ctx.Err(), context.DeadlineExceeded))
 }
 
 // requestCount is like a WaitGroup, but it can also rise from zero during a wait.
