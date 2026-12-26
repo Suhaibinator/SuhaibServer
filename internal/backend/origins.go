@@ -214,7 +214,7 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 		if errors.As(err, &upload) {
 			return nil, err // Says nothing about the origin.
 		}
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && refusedRequest(err) == 0 {
 			pool.markFailed(o, err, errors.As(err, &op) && op.Op == "dial")
 		}
 	}
@@ -307,9 +307,10 @@ func (b *clientBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// complete reports whether the client's request has been read to its end. The
-// servers set its trailers during the last Read.
-func (b *clientBody) complete() bool {
+// end prevents further reads and reports whether the client's request has been read
+// to its end. The servers set its trailers during the last Read.
+func (b *clientBody) end() bool {
+	b.closed.Store(true) // Before Go 1.27, ReverseProxy does not pass on that it closes the body.
 	if !b.reading.TryLock() {
 		return false
 	}
