@@ -1367,6 +1367,10 @@ func (c *directH2Conn) waitRoomLocked(st *h2Stream) error {
 	defer func() {
 		queue.remove(st)
 		queue.wakeFirst()
+		if kind == h2Short && len(*queue) == 0 { // The others have all of their room again.
+			c.roomWait[h2Part].wakeFirst()
+			c.roomWait[h2Full].wakeFirst()
+		}
 	}()
 	for {
 		if err := c.sendErrLocked(st); err != nil {
@@ -1730,7 +1734,9 @@ func (c *directH2Conn) writePassLocked(body []byte, sid uint32, endStream bool) 
 		err = c.writeBody(body, sid, endStream)
 	}
 	c.mu.Lock()
-	if cap(buf) <= 4*h2MaxPendingWrite { // Only large header blocks need more.
+	// All kinds together take less than 4*h2MaxPendingWrite, and append adds up to a
+	// quarter. Only large header blocks need more.
+	if cap(buf) <= 5*h2MaxPendingWrite {
 		c.wspare = buf[:0]
 	}
 	if err != nil && c.werr == nil {
