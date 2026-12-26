@@ -548,17 +548,18 @@ func TestConnectionCreditGoesToOthers(t *testing.T) {
 				for range streams - 1 {
 					h2.get("/endless")
 				}
-				start := time.Now()
+				start, sent := time.Now(), int64(tc.window)
 				for time.Since(start) < 3*testStallTimeout { // Most streams get nothing within the limit.
 					time.Sleep(tc.every)
 					require.NoError(t, h2.fr.WriteWindowUpdate(0, tc.credit))
+					sent += int64(tc.credit)
 				}
 				require.Empty(t, ended)
 				start = time.Now()
 				for range streams {
 					<-ended
 				}
-				extra := stallLimit(testStallTimeout, int64(tc.window)) - testStallTimeout
+				extra := stallLimit(testStallTimeout, sent) - testStallTimeout
 				within(t, extra+testStallTimeout/stallChecks, testStallTimeout, start)
 			})
 		})
@@ -758,6 +759,58 @@ func TestDefaultConnectionWindowExtendsStallTimeout(t *testing.T) {
 	})
 }
 
+// Everything on a connection counts, whichever response it belongs to and however
+// the client has granted the credit for it. A client that enlarges its windows
+// step by step, before it reads anything, looks like one that has read each step.
+func TestUnreadDataOfConnectionCounts(t *testing.T) {
+	const (
+		limit = 30 * time.Second
+		step  = 256 << 10
+		steps = 4
+		// At the lowest speed that is supported.
+		pause = steps*step/minReadRate*time.Second - time.Second
+	)
+	body := bytes.Repeat([]byte("0123456789abcdef"), step/16)
+	for name, streams := range map[string]int{"one download with a growing window": 1, "parallel downloads": steps} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := startBubbleProxy(t, 8, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Length", strconv.Itoa(step*(steps/streams)+step))
+					for range steps/streams + 1 {
+						_, _ = w.Write(body)
+					}
+				})
+				p.b.ClientStallTimeout = limit
+				h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: step})
+				h2.autoWindow = false
+				require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
+				var ids []uint32
+				for range streams {
+					ids = append(ids, h2.get("/"))
+				}
+				received := func(n int) {
+					for _, id := range ids {
+						for r := h2.resp(id); len(r.body) < n; {
+							require.True(t, h2.readFrame())
+							require.False(t, r.rst, "a response ended after %d bytes", len(r.body))
+						}
+					}
+				}
+				received(step)
+				for n := 2; n <= steps/streams; n++ {
+					require.NoError(t, h2.fr.WriteWindowUpdate(ids[0], step))
+					received(n * step)
+				}
+				time.Sleep(pause) // It reads everything before it reports anything.
+				for _, id := range ids {
+					require.NoError(t, h2.fr.WriteWindowUpdate(id, step))
+				}
+				received((steps/streams + 1) * step)
+			})
+		})
+	}
+}
+
 // Only the data that a client may have yet to read gives it more time, and not
 // without end.
 func TestUnreadDataExtendsStallTimeout(t *testing.T) {
@@ -776,6 +829,10 @@ func TestUnreadDataExtendsStallTimeout(t *testing.T) {
 		require.NoError(t, h2.fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0}))
 		start := time.Now()
 		require.Equal(t, http2.ErrCodeInternal, h2.wait(h2.get("/endless")).rstCode)
+		if directIdle > 0 { // The client may have to read the large response first.
+			within(t, 7*limit, time.Second, start)
+			return
+		}
 		within(t, limit, time.Second, start)
 		require.False(t, h2.resp(large).done)
 		require.Equal(t, http2.ErrCodeInternal, h2.wait(large).rstCode)
@@ -944,6 +1001,38 @@ func TestStallTimeoutAllowsForPriorities(t *testing.T) {
 	})
 }
 
+// The servers keep up to 4 KB of a response until its handler has returned. This rest
+// can also have to wait for others, here because these use up a slow connection.
+func TestStallTimeoutAllowsForPrioritiesAtEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		endless := endlessOrigin(make(chan struct{}, 2))
+		p := startBubbleProxy(t, 0, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/endless" {
+				endless(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		})
+		h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+		require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
+		large := []uint32{h2.get("/endless", [2]string{"priority", "u=1"}), h2.get("/endless", [2]string{"priority", "u=1"})}
+		for len(h2.resp(large[0]).body) == 0 {
+			require.True(t, h2.readFrame())
+		}
+		id := h2.get("/", [2]string{"priority", "u=5"})
+		small := h2.resp(id)
+		for start := time.Now(); time.Since(start) < 2*testStallTimeout; time.Sleep(testStallTimeout / 5000) {
+			require.True(t, h2.readFrame())
+			require.False(t, small.rst, "ended after %v", time.Since(start))
+		}
+		require.Empty(t, small.body, "the test needs a response that waits")
+		for _, id := range large {
+			require.NoError(t, h2.fr.WriteRSTStream(id, http2.ErrCodeCancel))
+		}
+		require.Equal(t, "ok", string(h2.wait(id).body))
+	})
+}
+
 // The end of one stalled response must not spare the others on its connection.
 func TestStalledResponsesEndOnTheirOwn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -967,6 +1056,44 @@ func TestStalledResponsesEndOnTheirOwn(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+// ReverseProxy ignores that a flush fails. A stalled event stream must still end,
+// although the origin sends nothing more that would have to be written.
+func TestStalledFlushReleasesOrigin(t *testing.T) {
+	ended := make(chan struct{})
+	p := startBubbleProxy(t, 0, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: 1\n\n")
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+		close(ended)
+	})
+	p.b.ClientStallTimeout = 100 * time.Millisecond
+	ctx := context.WithValue(t.Context(), http.ServerContextKey, &http.Server{})
+	r, err := http.NewRequestWithContext(ctx, "GET", "https://one.test/", nil)
+	require.NoError(t, err)
+	r.ProtoMajor = 3
+	go func() {
+		defer func() { _ = recover() }() // This is how the server learns of it.
+		p.b.HTTP3Handler(p.ctx).ServeHTTP(&bufferingWriter{newGatedWriter()}, r)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the origin's response is still open")
+	}
+}
+
+// bufferingWriter keeps what is written until it is flushed, like HTTP/3 with the
+// first 4 KB of a response.
+type bufferingWriter struct{ *gatedWriter }
+
+func (w *bufferingWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (w *bufferingWriter) FlushError() error {
+	_, err := w.gatedWriter.Write(nil)
+	return err
 }
 
 // HTTP/3 also applies flow control to the headers of informational responses.

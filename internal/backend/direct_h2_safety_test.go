@@ -170,6 +170,9 @@ func TestDirectH2RequestHeaderSize(t *testing.T) {
 		"field": func(pad string) [][2]string { return h2Req("GET", "/", ae, [2]string{"x-pad", pad}) },
 		"path":  func(pad string) [][2]string { return h2Req("GET", "/"+pad, ae) },
 		"HEAD":  func(pad string) [][2]string { return h2Req("HEAD", "/", ae, [2]string{"x-pad", pad}) },
+		"HEAD after path": func(pad string) [][2]string {
+			return append([][2]string{{":path", "/" + pad}}, h2Req("HEAD", "/")[:3]...)
+		},
 	} {
 		size := 0
 		for _, f := range build("") {
@@ -181,7 +184,7 @@ func TestDirectH2RequestHeaderSize(t *testing.T) {
 			require.Falsef(t, r.rst, "%s, %d bytes: %v", name, total, r.rstCode)
 			require.Equalf(t, status, r.status, "%s, %d bytes", name, total)
 			require.Equal(t, status == 200, hits.Load() == 1)
-			require.Equal(t, status == 431 && name != "HEAD", len(r.body) > 0)
+			require.Equal(t, status == 431 && !strings.HasPrefix(name, "HEAD"), len(r.body) > 0, "%s, %d bytes", name, total)
 		}
 	}
 }
