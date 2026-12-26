@@ -58,9 +58,20 @@ func hookMatches(m hooks.Matcher, rc hooks.RequestCtx) bool {
 	return m.Matches(rc)
 }
 
+// asSent keeps what hookMatches needs of a request, before request hooks change it.
+// All hooks are matched with this as well as with what the request has become, so
+// that one hook cannot make another one miss it.
+func asSent(rc hooks.RequestCtx) hooks.RequestCtx {
+	if rc.Req != nil && rc.Req.URL != nil {
+		rc.Req = &http.Request{Method: rc.Req.Method, URL: &url.URL{RawPath: rc.Req.URL.RawPath}}
+	}
+	return rc
+}
+
 func (b *Backend) runRequestHooks(ctx context.Context, reqCtx hooks.RequestCtx) error {
+	sent := asSent(reqCtx)
 	for _, rh := range b.hookPlan.Request {
-		if !hookMatches(rh.Matcher, reqCtx) {
+		if !hookMatches(rh.Matcher, sent) && !hookMatches(rh.Matcher, reqCtx) {
 			continue
 		}
 		if err := b.executeHook(ctx, rh, reqCtx, hooks.ResponseCtx{}); err != nil {
@@ -70,9 +81,9 @@ func (b *Backend) runRequestHooks(ctx context.Context, reqCtx hooks.RequestCtx) 
 	return nil
 }
 
-func (b *Backend) runCompletionHooks(ctx context.Context, respCtx hooks.ResponseCtx) {
+func (b *Backend) runCompletionHooks(ctx context.Context, sent hooks.RequestCtx, respCtx hooks.ResponseCtx) {
 	for _, rh := range b.hookPlan.Completion {
-		if !hookMatches(rh.Matcher, respCtx.ReqCtx) {
+		if !hookMatches(rh.Matcher, sent) && !hookMatches(rh.Matcher, respCtx.ReqCtx) {
 			continue
 		}
 		if err := b.executeHook(ctx, rh, respCtx.ReqCtx, respCtx); err != nil {
@@ -104,8 +115,9 @@ func (b *Backend) executeHook(ctx context.Context, rh hooks.ResolvedHook, reqCtx
 		err = fmt.Errorf("unknown hook kind %s", rh.Registration.Kind)
 	}
 
-	if err == nil && errors.Is(hookCtx.Err(), context.DeadlineExceeded) {
-		err = context.DeadlineExceeded // The handler took no notice.
+	// The handler may have taken no notice. The context's timer can also be late.
+	if deadline, ok := hookCtx.Deadline(); err == nil && ok && !time.Now().Before(deadline) {
+		err = context.DeadlineExceeded
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("hook %s timed out", rh.Registration.Name)

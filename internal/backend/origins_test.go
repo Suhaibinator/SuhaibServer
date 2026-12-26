@@ -630,7 +630,12 @@ func TestUploadEndedByHook(t *testing.T) {
 				addr string
 			}{"HTTP/1.1": {h1, tcp}, "HTTP/2.0": {h2, tcp}, "HTTP/3.0": {h3, udp}} {
 				t.Run(fmt.Sprintf("%s/%s/observed=%t", path, proto, observed), func(t *testing.T) {
-					for _, reason := range []error{&http.MaxBytesError{Limit: 3}, os.ErrDeadlineExceeded} {
+					for reason, want := range map[error]error{
+						&http.MaxBytesError{Limit: 3}: nil, os.ErrDeadlineExceeded: nil, io.EOF: io.ErrUnexpectedEOF,
+					} {
+						if want == nil {
+							want = reason
+						}
 						if b.origins != nil {
 							warmOrigins(b.origins.fallback)
 						}
@@ -645,7 +650,7 @@ func TestUploadEndedByHook(t *testing.T) {
 						if observed {
 							result := <-results
 							require.Equal(t, http.StatusBadGateway, result.Status, reason)
-							require.ErrorIs(t, result.Err, reason)
+							require.ErrorIs(t, result.Err, want)
 							require.ErrorAs(t, result.Err, new(clientBodyError))
 						}
 						if b.origins != nil {
