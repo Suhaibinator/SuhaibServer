@@ -23,7 +23,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"golang.org/x/net/http/httpguts"
 )
 
 func completionBackend(t *testing.T, origin *httptest.Server) (*Backend, <-chan hooks.ResponseCtx) {
@@ -475,12 +474,12 @@ func TestRequestRefusedByTransport(t *testing.T) {
 	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{{OriginScheme: "https", OriginServer: host, OriginPort: port}}})
 	b.SetOriginTransport(origin.Client().Transport)
 	t.Cleanup(b.StopHealthChecks)
-	NewProxy(proxy_router.SniSniffer{}, map[string]*Backend{"other.test": {}}, b) // It gets requests for all other hosts.
+	NewProxy(proxy_router.SniSniffer{}, map[string]*Backend{"one.test": b}, nil)
 	tcp, udp, roots := serveLocalBackend(t, b)
 	clients := clientsOf(t, tcp, udp, roots)
-	h1 := func(header string) int {
+	h1 := func(method, header string) int {
 		conn := dialDirectH1TLS(t, tcp, roots, "http/1.1")
-		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: one.test\r\n"+header+"\r\n\r\n")
+		_, err := io.WriteString(conn, method+" / HTTP/1.1\r\nHost: one.test\r\n"+header+"\r\n\r\n")
 		require.NoError(t, err)
 		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		require.NoError(t, err)
@@ -490,8 +489,8 @@ func TestRequestRefusedByTransport(t *testing.T) {
 		c := newRawH2Client(t, tcp, roots)
 		return c.wait(c.getBlock(appendLiterals(nil, [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", host}, {":path", "/"}}))).status
 	}
-	trailer := func(proto, names string) int {
-		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://one.test/", io.MultiReader(strings.NewReader("body")))
+	trailer := func(proto string, body io.Reader, names string) int {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://one.test/", body)
 		require.NoError(t, err)
 		r.Header["Trailer"] = []string{names}
 		resp, err := clients[proto].RoundTrip(r)
@@ -499,20 +498,22 @@ func TestRequestRefusedByTransport(t *testing.T) {
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	notUTF8 := http.StatusOK
-	if _, err := httpguts.PunycodeHostPort("\xfc.test"); err != nil { // since Go 1.27
-		notUTF8 = http.StatusBadRequest
-	}
+	body := func() io.Reader { return io.MultiReader(strings.NewReader("body")) } // of unknown length
+	const names = "X-A, Content-Length, Trailer, Transfer-Encoding,"
 	for name, tc := range map[string]struct {
 		send func() int
 		want int
 	}{
-		"upgrade":         {func() int { return h1("Connection: Upgrade\r\nUpgrade: x") }, http.StatusBadRequest},
-		"large header":    {func() int { return h1("X-Large: " + strings.Repeat("a", 20<<10)) }, http.StatusRequestHeaderFieldsTooLarge},
-		"host with space": {func() int { return h2("a b") }, http.StatusBadRequest},
-		"host not UTF-8":  {func() int { return h2("\xfc.test") }, notUTF8},
-		"h2 trailers":     {func() int { return trailer("h2", "X-A, Content-Length, Trailer, Transfer-Encoding,") }, http.StatusOK},
-		"h3 trailers":     {func() int { return trailer("h3", "X-A, Content-Length, Trailer, Transfer-Encoding,") }, http.StatusOK},
+		"upgrade":              {func() int { return h1("GET", "Connection: Upgrade\r\nUpgrade: x") }, http.StatusBadRequest},
+		"upgrade: \xff":        {func() int { return h1("GET", "Connection: Upgrade\r\nUpgrade: \xff") }, http.StatusBadRequest},
+		"upgrade: chunked":     {func() int { return h1("GET", "Connection: Upgrade\r\nUpgrade: chunked") }, http.StatusBadRequest},
+		"large header":         {func() int { return h1("GET", "X-Large: "+strings.Repeat("a", 20<<10)) }, http.StatusRequestHeaderFieldsTooLarge},
+		"host with space":      {func() int { return h2("a b") }, http.StatusMisdirectedRequest},
+		"host not UTF-8":       {func() int { return h2("\xfc.test") }, http.StatusMisdirectedRequest},
+		"h1 trailers, no body": {func() int { return h1("GET", "Trailer: X-A") }, http.StatusOK},
+		"h2 trailers, no body": {func() int { return trailer("h2", nil, names) }, http.StatusOK},
+		"h2 trailers":          {func() int { return trailer("h2", body(), names) }, http.StatusOK},
+		"h3 trailers":          {func() int { return trailer("h3", body(), names) }, http.StatusOK},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pool := b.origins.fallback
