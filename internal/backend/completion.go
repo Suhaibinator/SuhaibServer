@@ -35,20 +35,20 @@ func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err er
 // clientCaused reports whether a request failed without any fault of the origin.
 func clientCaused(r *http.Request, err error) bool {
 	var upload clientBodyError
-	return r.Context().Err() != nil || errors.As(err, &upload) || refusedRequest(err) != 0 ||
-		// ReverseProxy says this about an invalid Upgrade header.
-		strings.HasPrefix(err.Error(), "client tried to switch to invalid protocol")
+	return r.Context().Err() != nil || errors.As(err, &upload) || refusedRequest(err) != 0
 }
 
-// refusedRequest returns the status for an error of Go's transport that says that it
-// has not sent the request because of its header, or 0. That depends on the origin.
+// refusedRequest returns the status for an error of ReverseProxy or Go's transport
+// that says that the request was not sent because of its header, or 0.
 func refusedRequest(err error) int {
 	var named originError
 	if errors.As(err, &named) {
 		err = named.error
 	}
 	switch text := err.Error(); {
-	case strings.HasPrefix(text, "http2: invalid Upgrade request header"): // HTTP/2 only has WebSockets.
+	case strings.HasPrefix(text, "client tried to switch to invalid protocol"),
+		strings.HasPrefix(text, "http2: invalid Upgrade request header"),    // HTTP/2 only has WebSockets.
+		strings.HasPrefix(text, "http2: invalid Connection request header"): // for "Upgrade: chunked"
 		return http.StatusBadRequest
 	case text == "http2: request header list larger than peer's advertised limit":
 		return http.StatusRequestHeaderFieldsTooLarge

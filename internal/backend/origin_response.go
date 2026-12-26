@@ -25,8 +25,20 @@ func cleanOriginHeader(h http.Header, status int) {
 type originWriter struct{ http.ResponseWriter }
 
 func (w originWriter) WriteHeader(status int) {
-	cleanOriginHeader(w.Header(), status)
-	w.ResponseWriter.WriteHeader(status)
+	writeOriginHeader(w.ResponseWriter, status)
+}
+
+func writeOriginHeader(w http.ResponseWriter, status int) {
+	h := w.Header()
+	cleanOriginHeader(h, status)
+	if status < http.StatusOK && status != http.StatusSwitchingProtocols {
+		// If the client resets its stream, WriteHeader of Go's HTTP/2 server returns
+		// while the header is still in use. The next change would crash the process.
+		// This key has no value to send, but makes the server use a copy.
+		h["Transfer-Encoding"] = nil
+		defer delete(h, "Transfer-Encoding")
+	}
+	w.WriteHeader(status)
 }
 
 // Unwrap lets http.ResponseController flush or hijack the original writer.

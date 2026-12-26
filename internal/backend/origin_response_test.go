@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 type tripper func(*http.Request) (*http.Response, error)
@@ -231,6 +233,40 @@ func TestCompletionHooksGetSentHeader(t *testing.T) {
 					require.Equal(t, values, resp.Header[name], name)
 				}
 			}
+		})
+	}
+}
+
+// If the client resets its stream, WriteHeader of net/http's HTTP/2 server returns
+// while the header is still being sent. Changing it then can crash the process.
+// The race detector reports it without the exact timing.
+func TestResetDuringInformationalResponse(t *testing.T) {
+	origin := localOrigin(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Hint", "1")
+		for range 20 {
+			w.WriteHeader(http.StatusEarlyHints)
+		}
+		_, _ = io.WriteString(w, "ok")
+	})
+	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
+		t.Run(name, func(t *testing.T) {
+			b := localHTTPBackend(t, config.BackendConfig{OriginServer: origin.OriginServer, OriginPort: origin.OriginPort, DirectHTTPMaxIdle: directIdle})
+			b.UseMTLS = func(*url.URL) bool { return false } // so that net/http serves the client
+			tcp, _, roots := serveLocalBackend(t, b)
+			c := newRawH2Client(t, tcp, roots)
+			direct := [2]string{"accept-encoding", "gzip"} // Others use ReverseProxy.
+			for range 500 {
+				id := c.get("/", direct)
+				for c.resp(id).infos == nil {
+					require.True(t, c.readFrame())
+				}
+				require.NoError(t, c.fr.WriteRSTStream(id, http2.ErrCodeCancel))
+			}
+			id := c.get("/", direct)
+			require.Equal(t, http.StatusOK, c.wait(id).status)
+			require.Len(t, c.resp(id).infos, 20)
+			require.Equal(t, "1", c.resp(id).infoHdrs[19].Get("X-Hint"))
+			require.Len(t, c.resp(id).infoHdrs[19], 1)
 		})
 	}
 }

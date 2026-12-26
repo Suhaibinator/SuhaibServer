@@ -9,7 +9,9 @@ For a backend with `TerminateTLS: true`, the proxy chooses the backend from TLS 
 | HTTP/2 | Negotiate ALPN `h2` over TLS. | Multiple streams share one TCP connection. |
 | HTTP/3 | See [HTTP/3 setup](http3.md). | Uses QUIC over UDP. |
 
-A request must name a path such as `/a?b=1`, a full `http` or `https` URL, or `*` with `OPTIONS`. The proxy and the plaintext HTTP listener refuse anything else before mTLS policy, hooks and routing, including `CONNECT host:port` and a query with an unencoded space. The client gets status 400 or, for an invalid `:path` over HTTP/2 or HTTP/3, a stream error.
+A request must name a path such as `/a?b=1`, a full `http` or `https` URL, or `*` with `OPTIONS`. The proxy and the plaintext HTTP listener refuse anything else before mTLS policy, hooks and routing, including `CONNECT host:port` and a query with an unencoded space. The client gets status 400 or, for an invalid `:path` over HTTP/2 or HTTP/3, a stream error. Invalid methods and invalid names in `Trailer` also get status 400.
+
+If the origin speaks HTTP/2, requests for upgrades other than WebSocket get status 400 as well, and requests with headers above the origin's limit get status 431. The proxy only knows this limit after a response on the same connection to the origin. Before that, the origin usually closes the connection, and the client gets status 502.
 
 After an upgrade, for example to WebSocket, the proxy only copies bytes. It therefore ignores requests to upgrade to another form of HTTP, such as HTTP/2 without TLS (`h2c`) or HTTP over TLS (`TLS/1.2`). Otherwise the client could send the origin requests that mTLS policy and hooks do not see. The origin does not receive the `Upgrade` header, and the client continues with HTTP/1.1.
 
