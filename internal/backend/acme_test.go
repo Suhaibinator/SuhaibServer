@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/acme"
 )
 
@@ -62,6 +64,48 @@ func TestACMEBackend(t *testing.T) {
 	b.StopACME()
 	if _, err := b.acme.RoundTrip(httptest.NewRequest("GET", "https://ca.test/directory", nil)); err != context.Canceled {
 		t.Fatalf("expected ACME requests to stop after server shutdown, got %v", err)
+	}
+}
+
+// The server would start with these, but never get or renew a certificate.
+func TestACMECacheMustWork(t *testing.T) {
+	const host = "app.example.com"
+	for _, tc := range []struct {
+		name  string
+		setup func(dir string) error // dir exists, and dir/cache is the CacheDir
+		want  string                 // or "" if it works
+	}{
+		{"new", func(string) error { return nil }, ""},
+		{"file", func(dir string) error { return os.WriteFile(dir+"/cache", nil, 0600) }, "not a directory"},
+		{"file for host", func(dir string) error {
+			return errors.Join(os.Mkdir(dir+"/cache", 0700), os.WriteFile(dir+"/cache/"+host, nil, 0600))
+		}, "not a directory"},
+		{"broken link", func(dir string) error { return os.Symlink("missing", dir+"/cache") }, "cache: broken symbolic link"},
+		{"broken link for host", func(dir string) error {
+			return errors.Join(os.Mkdir(dir+"/cache", 0700), os.Symlink("missing", dir+"/cache/"+host))
+		}, host + ": broken symbolic link"},
+		{"link", func(dir string) error { return errors.Join(os.Mkdir(dir+"/x", 0700), os.Symlink("x", dir+"/cache")) }, ""},
+		{"account", func(dir string) error { return os.MkdirAll(dir+"/cache/"+host+"/acme_account+key", 0700) }, "is a directory"},
+		{"old account", func(dir string) error { return os.MkdirAll(dir+"/cache/"+host+"/acme_account.key", 0700) }, "is a directory"},
+		{"unused old account", func(dir string) error {
+			return errors.Join(os.MkdirAll(dir+"/cache/"+host+"/acme_account.key", 0700),
+				os.WriteFile(dir+"/cache/"+host+"/acme_account+key", nil, 0600))
+		}, ""},
+		{"certificate", func(dir string) error { return os.MkdirAll(dir+"/cache/"+host+"/"+host, 0700) }, "is a directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, tc.setup(dir))
+			_, err := NewBackendFromConfig(config.BackendConfig{
+				Hostname: host, OriginServer: "localhost", OriginPort: "80", TerminateTLS: true,
+				ACME: &config.ACMEConfig{CacheDir: dir + "/cache", AcceptTerms: true},
+			}, config.BackendHookPlan{})
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
 	}
 }
 
