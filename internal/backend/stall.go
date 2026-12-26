@@ -328,7 +328,8 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor == 3 {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		s.cancel, r = cancel, r.WithContext(ctx)
+		s.cancel = cancel
+		*r = *r.WithContext(ctx) // The server adds the trailers to this request later.
 	}
 	defer s.leave()
 	h.next.ServeHTTP(s, r)
