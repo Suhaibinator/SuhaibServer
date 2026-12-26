@@ -191,7 +191,7 @@ func plainConnectionContext(base context.Context, conn net.Conn) context.Context
 func (b *Backend) Shutdown(ctx context.Context) error {
 	// Requests that wait for their hooks can hold up a shutdown, and one can start
 	// after the end of it, so no hook may last longer, whatever is waited for.
-	if end, ok := ctx.Deadline(); ok {
+	if end, ok := ctx.Deadline(); ok && len(b.hookPlan.Completion) != 0 {
 		time.AfterFunc(time.Until(end), b.cancelHooks)
 	}
 
