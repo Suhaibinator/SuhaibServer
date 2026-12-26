@@ -524,3 +524,32 @@ func TestFinishHooks(t *testing.T) {
 		})
 	}
 }
+
+// The handler of a connection's last request can start after Shutdown and
+// FinishHooks have returned. The context of its hooks must end in time as well.
+func TestShutdownEndsHooksOfLateRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const grace = 30 * time.Second
+		b := forwardingBackend(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{Header: make(http.Header), StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		})
+		ended := make(chan time.Time, 1)
+		b.hookPlan.Completion = []hooks.ResolvedHook{{Registration: hooks.Registration{Kind: hooks.OnRequestCompleted,
+			Handler: hooks.CompletionHook(func(ctx context.Context, _ hooks.ResponseCtx) error {
+				select {
+				case <-ctx.Done():
+				case <-time.After(24 * time.Hour):
+				}
+				ended <- time.Now()
+				return ctx.Err()
+			})}}}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), grace)
+		require.NoError(t, b.Shutdown(ctx))
+		require.NoError(t, b.FinishHooks(ctx))
+		cancel()
+		time.Sleep(time.Second)
+		b.serveHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://one.test/", nil))
+		require.Equal(t, grace, (<-ended).Sub(start))
+	})
+}
