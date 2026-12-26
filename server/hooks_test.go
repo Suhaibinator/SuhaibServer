@@ -97,7 +97,8 @@ func TestShutdownDoesNotWaitForHTTP3Hooks(t *testing.T) {
 		}),
 	}))
 	p := startPolicyProxy(t, []HookConfig{{Name: "stuck", Kind: hooks.OnRequestReceived}},
-		BackendConfig{Hostname: "stuck.test", Hooks: BackendHooks{OnRequestReceived: []string{"stuck"}}})
+		BackendConfig{Hostname: "stuck.test", Hooks: BackendHooks{OnRequestReceived: []string{"stuck"}}},
+		BackendConfig{Hostname: "slow.test"})
 	tr := p.transport(t, "stuck.test", "h3")
 	req, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+p.secure, nil)
 	require.NoError(t, err)
@@ -112,7 +113,22 @@ func TestShutdownDoesNotWaitForHTTP3Hooks(t *testing.T) {
 	case err := <-failed:
 		t.Fatalf("the request ended before its hook: %v", err)
 	}
+	// quic-go also waits for a handshake, but that time must not come on top.
+	shaking, shaken := make(chan struct{}), make(chan struct{})
+	p.routes.GetBackend("slow.test").InboundTLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		close(shaking)
+		<-shaken
+		return nil, errors.New("no certificate")
+	}
+	p.routes.release(p.routes.acquire()) // Its mutex makes the change visible to the server.
+	go func() {
+		_, _ = quic.DialAddr(t.Context(), p.secure, &tls.Config{ServerName: "slow.test", NextProtos: []string{"h3"}}, nil)
+	}()
+	<-shaking
+	time.AfterFunc(1900*time.Millisecond, func() { close(shaken) })
+	start := time.Now()
 	require.NoError(t, p.stop())
+	require.Less(t, time.Since(start), 3*time.Second)
 	var closed *quic.ApplicationError
 	require.ErrorAs(t, <-failed, &closed)
 }

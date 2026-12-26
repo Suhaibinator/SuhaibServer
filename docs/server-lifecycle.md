@@ -44,7 +44,8 @@ cancelled. This includes the hooks of WebSockets that end during this time.
 Requests that are cut off at the end leave their hooks no time. Their context has
 ended as well, and the process may exit before they do anything.
 A request hook that ignores its context can delay the exit by one more second if
-the request came over HTTP/3.
+the request came over HTTP/3. A TLS handshake that waits for a certificate from
+Let's Encrypt can take up the whole 30 seconds, but not more.
 
 On other systems, HTTP/2 downloads can end sooner. The server closes a connection
 one second after it has passed the last data to the operating system, even if the
