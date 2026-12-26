@@ -49,11 +49,7 @@ func canForward(r *http.Request) bool {
 	if r.Method == http.MethodConnect || !httpguts.ValidHeaderFieldName(r.Method) {
 		return false
 	}
-	// net/http checks this only for HTTP/1.1.
-	if host, err := httpguts.PunycodeHostPort(r.Host); err != nil || !httpguts.ValidHostHeader(host) {
-		return false
-	}
-	// It drops these where they are not allowed, but quic-go does not.
+	// net/http drops these where they are not allowed, but quic-go does not.
 	for _, name := range []string{"", "Content-Length", "Trailer", "Transfer-Encoding"} {
 		delete(r.Trailer, name)
 	}
@@ -61,6 +57,9 @@ func canForward(r *http.Request) bool {
 		if !httpguts.ValidHeaderFieldName(name) {
 			return false
 		}
+	}
+	if r.ContentLength == 0 {
+		r.Trailer = nil // Go's HTTP/2 transport would never end such a request.
 	}
 	return true
 }

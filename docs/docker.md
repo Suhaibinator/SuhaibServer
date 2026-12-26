@@ -98,6 +98,10 @@ If you cannot change permissions right away, `--user 0:0` (in Compose,
 If you build an image of your own on top of this one, steps such as `RUN apk add`
 need `USER root` before them. Put `USER 65532:65532` after them.
 
+This user cannot write to `/tmp`. The server does not need it, but hooks of your own
+may, for example if they call `ParseMultipartForm`. Mount a directory there, for
+example with `--tmpfs /tmp`.
+
 ## Ports 80 and 443
 
 Since version 20.10, Docker lets every user listen on these ports in a container with

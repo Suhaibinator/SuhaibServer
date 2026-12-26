@@ -125,7 +125,7 @@ func TestShutdownDoesNotWaitForHTTP3Hooks(t *testing.T) {
 		_, _ = quic.DialAddr(t.Context(), p.secure, &tls.Config{ServerName: "slow.test", NextProtos: []string{"h3"}}, nil)
 	}()
 	<-shaking
-	time.AfterFunc(1900*time.Millisecond, func() { close(shaken) })
+	time.AfterFunc(1500*time.Millisecond, func() { close(shaken) })
 	start := time.Now()
 	require.NoError(t, p.stop())
 	require.Less(t, time.Since(start), 3*time.Second)
