@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"go/build"
 	"io"
 	"math"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1004,33 +1006,86 @@ func TestStallTimeoutAllowsForPriorities(t *testing.T) {
 // The servers keep up to 4 KB of a response until its handler has returned. This rest
 // can also have to wait for others, here because these use up a slow connection.
 func TestStallTimeoutAllowsForPrioritiesAtEnd(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		endless := endlessOrigin(make(chan struct{}, 2))
-		p := startBubbleProxy(t, 0, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/endless" {
-				endless(w, r)
-				return
+	const long = 9 * testStallTimeout // The longest limit for a write is 7 times as long.
+	t.Run("h2", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			endless := endlessOrigin(make(chan struct{}, 2))
+			p := startBubbleProxy(t, 0, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/endless" {
+					endless(w, r)
+					return
+				}
+				_, _ = io.WriteString(w, "ok")
+			})
+			h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
+			require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
+			large := []uint32{h2.get("/endless", [2]string{"priority", "u=1"}), h2.get("/endless", [2]string{"priority", "u=1"})}
+			for len(h2.resp(large[0]).body) == 0 {
+				require.True(t, h2.readFrame())
 			}
-			_, _ = io.WriteString(w, "ok")
+			id := h2.get("/", [2]string{"priority", "u=5"})
+			small := h2.resp(id)
+			for start := time.Now(); time.Since(start) < long; time.Sleep(testStallTimeout / 1000) {
+				require.True(t, h2.readFrame())
+				require.False(t, small.rst, "ended after %v", time.Since(start))
+			}
+			if slices.Contains(build.Default.ReleaseTags, "go1.27") { // Before, the server took turns.
+				require.Empty(t, small.body, "the test needs a response that waits")
+			}
+			for _, id := range large {
+				require.NoError(t, h2.fr.WriteRSTStream(id, http2.ErrCodeCancel))
+			}
+			require.Equal(t, "ok", string(h2.wait(id).body))
 		})
-		h2 := newRawH2ClientOn(t, p.dial(t, "h2"), http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 30})
-		require.NoError(t, h2.fr.WriteWindowUpdate(0, 1<<30))
-		large := []uint32{h2.get("/endless", [2]string{"priority", "u=1"}), h2.get("/endless", [2]string{"priority", "u=1"})}
-		for len(h2.resp(large[0]).body) == 0 {
-			require.True(t, h2.readFrame())
-		}
-		id := h2.get("/", [2]string{"priority", "u=5"})
-		small := h2.resp(id)
-		for start := time.Now(); time.Since(start) < 2*testStallTimeout; time.Sleep(testStallTimeout / 5000) {
-			require.True(t, h2.readFrame())
-			require.False(t, small.rst, "ended after %v", time.Since(start))
-		}
-		require.Empty(t, small.body, "the test needs a response that waits")
-		for _, id := range large {
-			require.NoError(t, h2.fr.WriteRSTStream(id, http2.ErrCodeCancel))
-		}
-		require.Equal(t, "ok", string(h2.wait(id).body))
 	})
+	for _, moves := range []bool{true, false} {
+		t.Run(fmt.Sprintf("h3/others_move=%t", moves), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &Backend{ClientStallTimeout: testStallTimeout}
+				h := b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/small" {
+						_, _ = io.WriteString(w, "ok")
+						return
+					}
+					for {
+						if _, err := w.Write(make([]byte, responseBufferSize)); err != nil {
+							return
+						}
+					}
+				}), new(connActivity))
+				large, small := newGatedWriter(), &bufferingWriter{newGatedWriter()}
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				serve := func(w http.ResponseWriter, path string) <-chan struct{} {
+					r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test"+path, nil)
+					require.NoError(t, err)
+					r.ProtoMajor = 3
+					ended := make(chan struct{}, 1)
+					wg.Go(func() {
+						h.ServeHTTP(w, r)
+						ended <- struct{}{}
+					})
+					synctest.Wait()
+					return ended
+				}
+				serve(large, "/large")
+				start := time.Now()
+				ended := serve(small, "/small")
+				limit := testStallTimeout
+				if moves {
+					for time.Since(start) < long {
+						time.Sleep(testStallTimeout / stallChecks / 2)
+						large.gate <- struct{}{}
+					}
+					require.Empty(t, ended, "it has to wait for the other one")
+					start, limit = time.Now(), testStallTimeout/stallChecks
+				}
+				<-ended
+				within(t, limit, time.Second, start)
+				require.Zero(t, small.deadline, "it has ended, so it must not get more time")
+			})
+		})
+	}
 }
 
 // The end of one stalled response must not spare the others on its connection.
@@ -1106,9 +1161,10 @@ func TestStalledInformationalResponse(t *testing.T) {
 		r, err := http.NewRequestWithContext(t.Context(), "GET", "https://one.test/", nil)
 		require.NoError(t, err)
 		r.ProtoMajor = 3
-		start := time.Now()
-		h.ServeHTTP(newGatedWriter(), r)
+		start, w := time.Now(), newGatedWriter()
+		h.ServeHTTP(w, r)
 		within(t, testStallTimeout, 0, start)
+		require.Zero(t, w.deadline, "it has ended, so it must not get more time")
 	})
 }
 
