@@ -17,10 +17,13 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
+	"github.com/Suhaibinator/SuhaibServer/internal/proxy_router"
 	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"golang.org/x/net/http/httpguts"
 )
 
 func completionBackend(t *testing.T, origin *httptest.Server) (*Backend, <-chan hooks.ResponseCtx) {
@@ -454,6 +457,74 @@ func TestRequestThatCannotBeForwarded(t *testing.T) {
 				check(t, h2.wait(h2.getBlock(appendLiterals(nil, fields))).status)
 			})
 		}
+	}
+}
+
+// The same goes for what only shows once the origin is known, and for clients of
+// Go's HTTP/2 server and quic-go, which let through more than its HTTP/1.1 server.
+func TestRequestRefusedByTransport(t *testing.T) {
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	origin.EnableHTTP2 = true
+	origin.Config.MaxHeaderBytes = 16 << 10
+	origin.StartTLS()
+	defer origin.Close()
+	host, port, err := net.SplitHostPort(origin.Listener.Addr().String())
+	require.NoError(t, err)
+	b := localHTTPBackend(t, config.BackendConfig{Origins: []config.OriginConfig{{OriginScheme: "https", OriginServer: host, OriginPort: port}}})
+	b.SetOriginTransport(origin.Client().Transport)
+	t.Cleanup(b.StopHealthChecks)
+	NewProxy(proxy_router.SniSniffer{}, map[string]*Backend{"other.test": {}}, b) // It gets requests for all other hosts.
+	tcp, udp, roots := serveLocalBackend(t, b)
+	clients := clientsOf(t, tcp, udp, roots)
+	h1 := func(header string) int {
+		conn := dialDirectH1TLS(t, tcp, roots, "http/1.1")
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: one.test\r\n"+header+"\r\n\r\n")
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		return resp.StatusCode
+	}
+	h2 := func(host string) int {
+		c := newRawH2Client(t, tcp, roots)
+		return c.wait(c.getBlock(appendLiterals(nil, [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", host}, {":path", "/"}}))).status
+	}
+	trailer := func(proto, names string) int {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://one.test/", io.MultiReader(strings.NewReader("body")))
+		require.NoError(t, err)
+		r.Header["Trailer"] = []string{names}
+		resp, err := clients[proto].RoundTrip(r)
+		require.NoError(t, err)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	notUTF8 := http.StatusOK
+	if _, err := httpguts.PunycodeHostPort("\xfc.test"); err != nil { // since Go 1.27
+		notUTF8 = http.StatusBadRequest
+	}
+	for name, tc := range map[string]struct {
+		send func() int
+		want int
+	}{
+		"upgrade":         {func() int { return h1("Connection: Upgrade\r\nUpgrade: x") }, http.StatusBadRequest},
+		"large header":    {func() int { return h1("X-Large: " + strings.Repeat("a", 20<<10)) }, http.StatusRequestHeaderFieldsTooLarge},
+		"host with space": {func() int { return h2("a b") }, http.StatusBadRequest},
+		"host not UTF-8":  {func() int { return h2("\xfc.test") }, notUTF8},
+		"h2 trailers":     {func() int { return trailer("h2", "X-A, Content-Length, Trailer, Transfer-Encoding,") }, http.StatusOK},
+		"h3 trailers":     {func() int { return trailer("h3", "X-A, Content-Length, Trailer, Transfer-Encoding,") }, http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := b.origins.fallback
+			warmOrigins(pool)
+			require.Equal(t, http.StatusOK, h2("one.test")) // The transport now knows the origin's limits.
+			logs := captureLogs(t, zap.InfoLevel)
+			require.Equal(t, tc.want, tc.send())
+			require.Empty(t, logs.FilterMessage("Request to the origin failed").All())
+			pool.mu.Lock()
+			defer pool.mu.Unlock()
+			require.True(t, pool.members[0].healthy, "the origin is set aside")
+		})
 	}
 }
 
