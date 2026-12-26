@@ -700,6 +700,23 @@ type countedBody struct {
 func (b *countedBody) Read(p []byte) (int, error) { b.reads++; return b.Reader.Read(p) }
 func (b *countedBody) Close() error               { return nil }
 
+// An upload that the server has closed early must not look complete to the origin.
+func TestClosedUploadIsIncomplete(t *testing.T) {
+	for _, length := range []int64{-1, 10} {
+		done := false
+		body := readerFunc(func(p []byte) (int, error) {
+			if done {
+				return 0, http.ErrBodyReadAfterClose
+			}
+			done = true
+			return copy(p, "part"), nil
+		})
+		got, err := io.ReadAll(&clientBody{ReadCloser: io.NopCloser(body), length: length})
+		require.Equal(t, "part", string(got))
+		require.ErrorIs(t, err, http.ErrBodyReadAfterClose, "length %d", length)
+	}
+}
+
 // Go's transport reads once more after the last byte of a body with a known
 // length. By then, the origin may have answered and the server closed the body.
 func TestUploadClosedAfterLastByte(t *testing.T) {

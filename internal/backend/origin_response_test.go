@@ -239,7 +239,7 @@ func TestCompletionHooksGetSentHeader(t *testing.T) {
 
 // If the client resets its stream, WriteHeader of net/http's HTTP/2 server returns
 // while the header is still being sent. Changing it then can crash the process.
-// The race detector reports it without the exact timing.
+// Only the race detector reports it without the exact timing.
 func TestResetDuringInformationalResponse(t *testing.T) {
 	origin := localOrigin(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Hint", "1")
@@ -251,10 +251,12 @@ func TestResetDuringInformationalResponse(t *testing.T) {
 	for name, directIdle := range map[string]int{"standard": 0, "direct": 8} {
 		t.Run(name, func(t *testing.T) {
 			b := localHTTPBackend(t, config.BackendConfig{OriginServer: origin.OriginServer, OriginPort: origin.OriginPort, DirectHTTPMaxIdle: directIdle})
+			b.SetOriginTransport(&http.Transport{DialContext: dialLoopback, DisableCompression: true})
+			require.Equal(t, directIdle > 0, b.direct != nil)
 			b.UseMTLS = func(*url.URL) bool { return false } // so that net/http serves the client
 			tcp, _, roots := serveLocalBackend(t, b)
 			c := newRawH2Client(t, tcp, roots)
-			direct := [2]string{"accept-encoding", "gzip"} // Others use ReverseProxy.
+			direct := [2]string{"accept-encoding", "gzip"} // so that directRequest can serve it
 			for range 500 {
 				id := c.get("/", direct)
 				for c.resp(id).infos == nil {
