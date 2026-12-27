@@ -527,8 +527,7 @@ func TestSlowUploadAfterEarlyAnswer(t *testing.T) {
 			}
 		}()
 		_, _, roots := serveLocalBackend(t, b)
-		upload := func(t *testing.T, target string) *http.Response {
-			c := dialDirectH1TLS(t, ln.Addr().String(), roots, "http/1.1")
+		upload := func(c net.Conn, target string, download int64) error {
 			_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 			fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: one.test\r\nContent-Length: %d\r\n\r\n", target, length)
 			go func() {
@@ -539,28 +538,40 @@ func TestSlowUploadAfterEarlyAnswer(t *testing.T) {
 				_, _ = c.Write(make([]byte, 300<<10))
 			}()
 			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
-			require.NoError(t, err)
-			return resp
+			if err != nil {
+				return err
+			}
+			if download > 0 { // Pause it.
+				if _, err := io.CopyN(io.Discard, resp.Body, download/2); err != nil {
+					return err
+				}
+				time.Sleep(3 * limit)
+				download -= download / 2
+			}
+			if n, err := io.Copy(io.Discard, resp.Body); err != nil || n != download {
+				return fmt.Errorf("got %d of %d bytes: %w", n, download, err)
+			}
+			return nil
 		}
-		// The header has to wait for the Read in progress, and often for the next
-		// one as well. Whether it does is a matter of luck, so there are several.
-		for i := range 5 {
-			t.Run(fmt.Sprint(path, i), func(t *testing.T) {
-				t.Parallel()
-				n, err := io.Copy(io.Discard, upload(t, "/").Body)
-				require.NoError(t, err)
-				require.Zero(t, n)
-			})
-		}
-		t.Run(path+" paused download", func(t *testing.T) {
+		t.Run(path, func(t *testing.T) {
 			t.Parallel()
-			body := upload(t, "/large").Body
-			_, err := io.CopyN(io.Discard, body, size/2)
-			require.NoError(t, err)
-			time.Sleep(3 * limit)
-			n, err := io.Copy(io.Discard, body)
-			require.NoError(t, err)
-			require.EqualValues(t, size/2, n)
+			results := make(chan error)
+			start := func(target string, download int64) {
+				c := dialDirectH1TLS(t, ln.Addr().String(), roots, "http/1.1")
+				go func() { results <- upload(c, target, download) }()
+			}
+			// The header has to wait for the Read in progress, and often for the next
+			// one as well. Whether it does is a matter of luck, so there are several.
+			const several = 5
+			for range several {
+				start("/", 0)
+			}
+			start("/large", size)
+			for range several + 1 {
+				if err := <-results; err != nil {
+					t.Error(err)
+				}
+			}
 		})
 	}
 }
