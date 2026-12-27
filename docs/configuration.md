@@ -62,8 +62,9 @@ internal addresses, is in the log:
 For each backend, the server logs at most five of the first three messages in ten
 seconds, so that an outage does not flood the log. The field `omitted` says how
 many it has left out since the last one. In the [metrics](metrics.md),
-`suhaibserver_origin_errors_total` counts every failed request and connection,
-but not responses that were cut short.
+`suhaibserver_origin_errors_total` counts every failed request and connection.
+It does not count responses that were cut short, nor the rare request that fails
+only because another one was cancelled at the same moment.
 
 Logged URLs contain the names of query parameters but not their values, for
 example `/reset?token=***`. Paths are logged as they are. Anything beyond 256
@@ -119,7 +120,8 @@ using them. A [reload](reload.md) applies changes to new connections.
   free again. The client gets status 408, unless SuhaibServer or the origin has
   answered already. Over HTTP/1.1, the client gets such an answer only after it has
   sent the rest of a small upload, or else at the end of the limit. One of the
-  origin can then be cut short.
+  origin can then be cut short. An upload that only lacks the end of its HTTP/2 or
+  HTTP/3 stream counts as complete after this time.
 
   As with downloads, up to 16 KB must get through within this time. The time that
   the origin takes to read the upload does not count. Over HTTP/2 and HTTP/3, the

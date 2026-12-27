@@ -501,9 +501,9 @@ type uploadLimit struct {
 	left   bool        // The handler has returned.
 
 	// Only for HTTP/1.1: see serverCall.
-	calls    int  // in progress
-	deadline bool // for these calls
-	begun    bool // by the first Read
+	calls    int           // in progress
+	deadline time.Duration // for these calls; zero if there is none
+	begun    bool          // by the first Read
 	closed   bool
 	over     bool // The server reads no more of the body.
 
@@ -564,7 +564,7 @@ func (l *uploadLimit) Read(p []byte) (int, error) {
 	}
 	l.begun = true
 	l.setUnread(false)
-	if l.limit > 0 && l.rest > 0 { // Only the end of the stream may be missing otherwise.
+	if l.limit > 0 {
 		l.due = time.Now().Add(l.limit)
 		l.timer.Reset(l.limit)
 	}
@@ -577,6 +577,9 @@ func (l *uploadLimit) Read(p []byte) (int, error) {
 		l.timer.Stop()
 	}
 	if l.ended {
+		if l.rest == 0 {
+			return n, io.EOF
+		}
 		return n, errUploadStalled
 	}
 	if n > 0 {
@@ -585,6 +588,10 @@ func (l *uploadLimit) Read(p []byte) (int, error) {
 	}
 	if err == nil {
 		l.setUnread(true)
+		if n > 0 && l.deadline > 0 && !l.left {
+			// The call may have to wait for one more Read, which gets its full time.
+			_ = http.NewResponseController(l.h1).SetReadDeadline(time.Now().Add(l.deadline))
+		}
 	} else if err == io.EOF {
 		l.over = true
 	}
@@ -609,9 +616,11 @@ func (l *uploadLimit) expired() {
 		return
 	}
 	l.ended = true
-	zap.L().Info("Ending a stalled upload that sends no data",
-		zap.String("remoteAddr", l.client), zap.Duration("limit", l.limit))
-	l.cancel(errUploadStalled) // before the server does it because of the failed Read
+	if l.rest > 0 {
+		zap.L().Info("Ending a stalled upload that sends no data",
+			zap.String("remoteAddr", l.client), zap.Duration("limit", l.limit))
+		l.cancel(errUploadStalled) // before the server does it because of the failed Read
+	} // Otherwise only the end of the HTTP/2 or HTTP/3 stream is missing: see Read.
 	if l.h1 == nil {
 		_ = l.ReadCloser.Close() // ends the Read
 		return
@@ -648,7 +657,7 @@ func (l *uploadLimit) serverCall(limit time.Duration) {
 	defer l.mu.Unlock()
 	l.calls++
 	if !l.over && !l.ended && !l.left {
-		l.deadline = true
+		l.deadline = limit
 		_ = http.NewResponseController(l.h1).SetReadDeadline(time.Now().Add(limit))
 	}
 }
@@ -656,10 +665,10 @@ func (l *uploadLimit) serverCall(limit time.Duration) {
 func (l *uploadLimit) serverCallDone() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.calls--; l.calls == 0 && l.deadline && !l.ended {
+	if l.calls--; l.calls == 0 && l.deadline > 0 && !l.ended {
 		// The server goes on reading after the end of a body, to notice a client that
 		// disconnects. This has no limit.
-		l.deadline = false
+		l.deadline = 0
 		_ = http.NewResponseController(l.h1).SetReadDeadline(time.Time{})
 	}
 }
