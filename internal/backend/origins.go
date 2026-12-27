@@ -571,7 +571,9 @@ func (pool *originPool) checkLocked(o *origin) {
 
 // probe returns why the member cannot be used, if so.
 func (o *origin) probe(parent context.Context, transport http.RoundTripper) (err error) {
-	ctx, cancel := context.WithTimeout(parent, healthTimeout)
+	// If a client's request shares the connection of the check when the time is up, it
+	// has to see the same as if another request was cancelled: see roundTrip.
+	ctx, cancel := context.WithTimeoutCause(parent, healthTimeout, context.Canceled)
 	defer cancel()
 	// An embedding application's transport can panic. During a request, net/http
 	// recovers from this. Here it would end the process.
@@ -596,8 +598,11 @@ func (o *origin) probe(parent context.Context, transport http.RoundTripper) (err
 	if err != nil {
 		return err
 	}
-	resp, err := transport.RoundTrip(req)
+	resp, err := roundTrip(transport, req)
 	if err != nil {
+		if err == context.Canceled {
+			return ctx.Err() // not the cause from above
+		}
 		return err
 	}
 	resp.Body.Close()

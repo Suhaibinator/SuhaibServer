@@ -35,7 +35,7 @@ func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err er
 // clientCaused reports whether a request failed without any fault of the origin.
 func clientCaused(r *http.Request, err error) bool {
 	var upload clientBodyError
-	return r.Context().Err() != nil || errors.As(err, &upload) || refusedRequest(err) != 0
+	return r.Context().Err() != nil || errors.As(err, &upload) || errors.Is(err, errOtherCancelled) || refusedRequest(err) != 0
 }
 
 // refusedRequest returns the status for an error of ReverseProxy or Go's transport

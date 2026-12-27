@@ -159,13 +159,18 @@ func TestCancelledRequestLeavesNextAlone(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, "ok")
 	})
-	for path, b := range uploadPaths(t, origin) {
-		if path == "direct" {
-			continue // It has connections of its own.
-		}
-		if b.origins != nil {
-			warmOrigins(b.origins.fallback)
-		}
+	backends := uploadPaths(t, origin)
+	delete(backends, "direct") // It has connections of its own.
+	warmOrigins(backends["pool"].origins.fallback)
+	backends["routes"] = localHTTPBackend(t, config.BackendConfig{
+		OriginServer: origin.OriginServer, OriginPort: origin.OriginPort,
+		Routes: []config.RouteConfig{{PathPrefix: "/other", Origins: []config.OriginConfig{origin}}},
+	})
+	tr := &http.Transport{DialContext: dialLoopback}
+	defer tr.CloseIdleConnections()
+	backends["routes"].SetOriginTransport(tr)
+	for path, b := range backends {
+		b.metrics = &Metrics{}
 		for name, test := range map[string]struct {
 			method, body, key string
 			want              int
@@ -208,7 +213,8 @@ func TestCancelledRequestLeavesNextAlone(t *testing.T) {
 				} else {
 					require.EqualValues(t, 1, attempts.Load())
 				}
-				if b.origins != nil {
+				require.Zero(t, b.metrics.httpErrors.Load())
+				if path == "pool" {
 					pool := b.origins.fallback
 					pool.mu.Lock()
 					defer pool.mu.Unlock()
@@ -217,6 +223,80 @@ func TestCancelledRequestLeavesNextAlone(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Health checks use the same connections as requests.
+func TestCancellationAndHealthChecks(t *testing.T) {
+	var attempts atomic.Int32
+	setup := func(t *testing.T, slow string) (b *Backend, arrived <-chan struct{}) {
+		attempts.Store(0)
+		slowArrived := make(chan struct{}, 1)
+		origin := localOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == slow && attempts.Add(1) == 1 {
+				slowArrived <- struct{}{}
+				<-r.Context().Done() // The proxy closes the connection.
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+		origin.HealthCheckPath = "/health"
+		b = uploadPaths(t, origin)["pool"]
+		warmOrigins(b.origins.fallback)
+		return b, slowArrived
+	}
+	check := func(pool *originPool) (done <-chan struct{}) {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		pool.members[0].until = time.Time{}
+		pool.checkLocked(pool.members[0])
+		return pool.checked
+	}
+	healthy := func(pool *originPool) bool {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return pool.members[0].healthy
+	}
+
+	t.Run("check after request", func(t *testing.T) {
+		b, arrived := setup(t, "/health")
+		pool := b.origins.fallback
+		var checked <-chan struct{}
+		firstDone := make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{PutIdleConn: func(error) {
+			checked = check(pool)
+			<-arrived
+			cancel()
+			<-firstDone
+		}})
+		b.serveHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "https://one.test/", nil))
+		close(firstDone)
+		<-checked
+		require.EqualValues(t, 2, attempts.Load())
+		require.True(t, healthy(pool), "the origin is set aside")
+	})
+
+	t.Run("request after check", func(t *testing.T) {
+		b, arrived := setup(t, "/")
+		pool := b.origins.fallback
+		next := httptest.NewRecorder()
+		nextDone, checkDone := make(chan struct{}), make(chan struct{})
+		// The check reaches its limit before it gets its response.
+		pool.router.ctx = httptrace.WithClientTrace(pool.router.ctx, &httptrace.ClientTrace{PutIdleConn: func(error) {
+			go func() {
+				defer close(nextDone)
+				b.serveHTTP(next, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://one.test/", nil))
+			}()
+			<-arrived
+			<-checkDone
+		}})
+		require.Equal(t, context.DeadlineExceeded, pool.members[0].probe(pool.router.ctx, pool.router.transport))
+		close(checkDone)
+		<-nextDone
+		require.Equal(t, http.StatusNoContent, next.Code)
+		require.EqualValues(t, 2, attempts.Load())
+		require.True(t, healthy(pool), "the origin is set aside")
+	})
 }
 
 type failingTransport struct {
