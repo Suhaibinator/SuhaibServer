@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -27,8 +28,8 @@ import (
 //
 // A response that waits for its origin has nothing to send and is not limited.
 //
-// The other direction is simpler: uploadLimit watches request bodies of a known
-// length, whichever server they come from.
+// For the other direction, uploadLimit watches request bodies of a known length,
+// whichever server they come from.
 //
 // Clients can take in megabytes and then work through these for a long time before
 // they read from the socket again or grant more credit. HTTP/2 and HTTP/3 clients
@@ -285,8 +286,9 @@ const serverBuffer = 4 << 10
 // because they can remain in the server's buffers.
 type connActivity struct {
 	last       atomic.Int64
-	lastUpload atomic.Int64 // when the client last sent some of a request body
 	large      atomic.Int32 // responses in progress of more than serverBuffer
+	lastUpload atomic.Int64 // when the client last sent some of a request body
+	unread     atomic.Int32 // request bodies that nothing reads at the moment
 }
 
 type connActivityKey struct{}
@@ -297,6 +299,10 @@ func (a *connActivity) touch() {
 	if a != nil {
 		a.last.Store(int64(time.Since(activityEpoch)))
 	}
+}
+
+func (a *connActivity) touchUpload() {
+	a.lastUpload.Store(int64(time.Since(activityEpoch)))
 }
 
 func (a *connActivity) idle() time.Duration {
@@ -337,7 +343,7 @@ func (h stallHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s := &stallWriter{ResponseWriter: w, limit: h.limit, activity: h.activity, client: r.RemoteAddr}
 	if r.ProtoMajor == 3 {
-		ctx, cancel := context.WithCancel(r.Context())
+		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), connActivityKey{}, h.activity))
 		defer cancel()
 		s.cancel = cancel
 		*r = *r.WithContext(ctx) // The server adds the trailers to this request later.
@@ -476,52 +482,105 @@ var errUploadStalled = errors.New("the client has stopped sending the request bo
 // hold a connection to the origin for as long as the client likes otherwise.
 //
 // Only bodies of a known length have this limit. Others can be streams, such as
-// those of gRPC, and may have nothing to send for any time.
+// those of gRPC, and may have nothing to send for any time. Over HTTP/2 and
+// HTTP/3, these still count as activity for the others on their connection.
 type uploadLimit struct {
 	io.ReadCloser
-	limit    time.Duration
-	activity *connActivity // of the connection, or nil
+	limit    time.Duration // zero if there is none
+	activity *connActivity // of the connection
 	client   string
-	cancel   context.CancelCauseFunc // ends the request
+	cancel   context.CancelCauseFunc // ends the request; nil without limit
 	h1       http.ResponseWriter     // nil for other versions
 
-	mu    sync.Mutex
-	timer *time.Timer
-	due   time.Time // when the current Read is stalled; zero if there is none
-	ended bool      // by expired
+	mu     sync.Mutex
+	timer  *time.Timer // nil without limit
+	due    time.Time   // when the current Read is stalled; zero if there is none
+	ended  bool        // by expired
+	unread bool        // counted in activity.unread
+	left   bool        // The handler has returned.
+
+	// Only for HTTP/1.1: see serverCall.
+	calls    int  // in progress
+	deadline bool // for these calls
+	begun    bool // by the first Read
+	closed   bool
+	over     bool // The server reads no more of the body.
 }
 
-// limitUpload applies ClientStallTimeout to the body of r. The handler must call
-// the function that it returns at its end.
-func (b *Backend) limitUpload(w http.ResponseWriter, r *http.Request) (release func()) {
-	ctx, cancel := context.WithCancelCause(r.Context())
-	activity, _ := ctx.Value(connActivityKey{}).(*connActivity)
-	l := &uploadLimit{ReadCloser: r.Body, limit: b.ClientStallTimeout, activity: activity, client: r.RemoteAddr, cancel: cancel}
+// limitUpload applies ClientStallTimeout to the body of r. The handler must use
+// the writer and call the function that it returns at its end.
+func (b *Backend) limitUpload(w http.ResponseWriter, r *http.Request) (_ http.ResponseWriter, leave func()) {
+	known := r.ContentLength > 0
+	if !known && r.ProtoMajor == 1 {
+		return w, func() {}
+	}
+	l := &uploadLimit{ReadCloser: r.Body, client: r.RemoteAddr}
+	if l.activity, _ = r.Context().Value(connActivityKey{}).(*connActivity); l.activity == nil {
+		l.activity = new(connActivity)
+	}
+	if known {
+		var ctx context.Context
+		ctx, l.cancel = context.WithCancelCause(r.Context())
+		*r = *r.WithContext(ctx) // The server adds the trailers to this request later.
+		l.limit = b.ClientStallTimeout
+		l.timer = time.AfterFunc(l.limit, l.expired)
+		l.timer.Stop()
+	}
+	l.setUnread(true)
+	r.Body = l
 	if r.ProtoMajor == 1 {
 		l.h1 = w
+		w = (*uploadWriter)(l)
 	}
-	l.timer = time.AfterFunc(l.limit, l.expired)
-	l.timer.Stop()
-	*r = *r.WithContext(ctx) // The server adds the trailers to this request later.
-	r.Body = l
-	return func() { cancel(nil) }
+	return w, l.leave
+}
+
+// setUnread notes whether the client may be waiting for the proxy, not the other
+// way round. Its data then uses up credit that all uploads of a connection share,
+// so for the others the client could not send anything until now.
+func (l *uploadLimit) setUnread(unread bool) {
+	if l.unread == unread || unread && l.left {
+		return
+	}
+	l.unread = unread
+	if unread {
+		l.activity.unread.Add(1)
+	} else {
+		l.activity.touchUpload() // first: see expired
+		l.activity.unread.Add(-1)
+	}
 }
 
 func (l *uploadLimit) Read(p []byte) (int, error) {
 	l.mu.Lock()
-	l.due = time.Now().Add(l.limit)
-	l.timer.Reset(l.limit)
+	if l.closed {
+		l.mu.Unlock()
+		return 0, http.ErrBodyReadAfterClose
+	}
+	l.begun = true
+	l.setUnread(false)
+	if l.limit > 0 {
+		l.due = time.Now().Add(l.limit)
+		l.timer.Reset(l.limit)
+	}
 	l.mu.Unlock()
 	n, err := l.ReadCloser.Read(p)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.due = time.Time{}
-	l.timer.Stop()
+	if l.limit > 0 {
+		l.due = time.Time{}
+		l.timer.Stop()
+	}
 	if l.ended {
 		return n, errUploadStalled
 	}
-	if n > 0 && l.activity != nil {
-		l.activity.lastUpload.Store(int64(time.Since(activityEpoch)))
+	if n > 0 {
+		l.activity.touchUpload()
+	}
+	if err == nil {
+		l.setUnread(true)
+	} else if err == io.EOF {
+		l.over = true
 	}
 	return n, err
 }
@@ -529,15 +588,19 @@ func (l *uploadLimit) Read(p []byte) (int, error) {
 func (l *uploadLimit) expired() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.due.IsZero() || time.Now().Before(l.due) {
-		return // That Read has ended.
+	if l.due.IsZero() || time.Now().Before(l.due) || l.left {
+		return // The Read has ended, or the server ends it.
 	}
-	// The client may send its uploads one after another.
-	if l.activity != nil {
-		if wait := l.limit/stallChecks - since(&l.activity.lastUpload); wait > 0 {
-			l.timer.Reset(wait)
-			return
-		}
+	// The client may send its uploads one after another, or it may have to wait
+	// because an origin does not take another one.
+	unread := l.activity.unread.Load() > 0
+	wait := l.limit - since(&l.activity.lastUpload)
+	if unread {
+		wait = max(wait, l.limit/stallChecks)
+	}
+	if wait > 0 {
+		l.timer.Reset(wait)
+		return
 	}
 	l.ended = true
 	zap.L().Info("Ending a stalled upload that sends no data",
@@ -547,10 +610,105 @@ func (l *uploadLimit) expired() {
 		_ = l.ReadCloser.Close() // ends the Read
 		return
 	}
-	// Over HTTP/1.1, Close waits for the Read. The connection is of no further use.
-	// Its server waits for the Read, too, before it is done with the request.
+	// The connection is of no further use. Its server waits for a Read in progress
+	// before it is done with the request.
 	_ = http.NewResponseController(l.h1).SetReadDeadline(aLongTimeAgo)
 }
+
+func (l *uploadLimit) leave() {
+	if l.h1 != nil {
+		l.serverCall() // The server ends the request, and then it sets the next deadline.
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.left = true
+	l.setUnread(false)
+	if l.cancel != nil {
+		l.cancel(nil)
+	}
+}
+
+// serverCall starts a call in which net/http's HTTP/1.1 server may read from the
+// client by itself. It reads up to 256 KB of the rest of a body when the body is
+// closed and before it sends the header of a response, and it holds up the
+// response and the connection to the origin until then. This has to end as well.
+func (l *uploadLimit) serverCall() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls++
+	if !l.over && !l.ended && !l.left {
+		l.deadline = true
+		_ = http.NewResponseController(l.h1).SetReadDeadline(time.Now().Add(l.limit))
+	}
+}
+
+func (l *uploadLimit) serverCallDone() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.calls--; l.calls == 0 && l.deadline && !l.ended {
+		// The server goes on reading after the end of a body, to notice a client that
+		// disconnects. This has no limit.
+		l.deadline = false
+		_ = http.NewResponseController(l.h1).SetReadDeadline(time.Time{})
+	}
+}
+
+func (l *uploadLimit) Close() error {
+	if l.h1 == nil {
+		return l.ReadCloser.Close()
+	}
+	l.mu.Lock()
+	l.closed = true
+	begun := l.begun
+	l.mu.Unlock()
+	if !begun {
+		// The client may wait for "100 Continue". The server knows about that and
+		// closes the body at the end of the request.
+		return nil
+	}
+	l.serverCall()
+	defer l.serverCallDone()
+	err := l.ReadCloser.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.over = true
+	return err
+}
+
+// uploadWriter is the ResponseWriter for an HTTP/1.1 request with an uploadLimit.
+type uploadWriter uploadLimit
+
+func (w *uploadWriter) Header() http.Header { return w.h1.Header() }
+
+func (w *uploadWriter) WriteHeader(status int) { w.h1.WriteHeader(status) }
+
+func (w *uploadWriter) Write(p []byte) (int, error) {
+	l := (*uploadLimit)(w)
+	l.serverCall()
+	defer l.serverCallDone()
+	return w.h1.Write(p)
+}
+
+func (w *uploadWriter) FlushError() error {
+	l := (*uploadLimit)(w)
+	l.serverCall()
+	defer l.serverCallDone()
+	return http.NewResponseController(w.h1).Flush()
+}
+
+func (w *uploadWriter) Flush() { _ = w.FlushError() }
+
+// Hijack leaves the deadlines to whoever takes over the connection.
+func (w *uploadWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.mu.Lock()
+	w.calls++
+	w.over = true
+	w.mu.Unlock()
+	return http.NewResponseController(w.h1).Hijack()
+}
+
+// Unwrap lets http.ResponseController reach the server's writer.
+func (w *uploadWriter) Unwrap() http.ResponseWriter { return w.h1 }
 
 // resetStalledLocked ends the streams that have waited too long for flow-control
 // credit. It returns how many it reset.

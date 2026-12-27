@@ -115,11 +115,19 @@ using them. A [reload](reload.md) applies changes to new connections.
   second are enough.
 
   It also applies to an upload that has a `Content-Length`. If the client sends
-  nothing more of it for this time, it gets status 408, and the origin connection
-  is free again. The time that the origin takes to read the upload does not count.
-  Over HTTP/2 and HTTP/3, an upload does not end while the client sends another
-  such upload on the same connection. Uploads without a `Content-Length` can be streams, for
-  example of gRPC, so they have no limit.
+  nothing more of it for this time, the upload ends and the origin connection is
+  free again. The client gets status 408, unless SuhaibServer or the origin has
+  answered already. Over HTTP/1.1, the client gets such an answer only after it has
+  sent the rest of a small upload, or else at the end of the limit. One of the
+  origin can then be cut short.
+
+  The time that the origin takes to read the upload does not count. Over HTTP/2 and
+  HTTP/3, the uploads of a connection depend on each other. So the time only counts
+  while the client sends none of them and the origins read all of them.
+
+  Uploads without a `Content-Length` can be streams, for example of gRPC, so they
+  have no limit. Some older protocols, such as RPC over HTTP, send a stream with a
+  very large `Content-Length`. Raise the setting if these can be quiet for longer.
 
 Neither limits the total time. Event streams, WebSockets and gRPC streams can be
 quiet for any time, and long downloads and uploads continue as long as the client

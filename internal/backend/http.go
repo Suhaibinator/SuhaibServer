@@ -65,6 +65,13 @@ func canForward(r *http.Request) bool {
 }
 
 func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength != 0 && b.ClientStallTimeout > 0 {
+		// This also limits an upload that the proxy refuses and what the hooks read,
+		// but not how long they take with it.
+		limited, leave := b.limitUpload(w, r)
+		defer leave()
+		w = limited
+	}
 	if !ValidRequestTarget(r) {
 		http.Error(w, "invalid request target", http.StatusBadRequest)
 		return
@@ -88,11 +95,6 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if upgradesToHTTP(r.Header["Upgrade"]) {
 		// A server may ignore this header, so the client continues with HTTP/1.1.
 		delete(r.Header, "Upgrade")
-	}
-	if r.ContentLength > 0 && b.ClientStallTimeout > 0 {
-		// This comes before the hooks: what they read is limited as well, but not
-		// how long they take with it.
-		defer b.limitUpload(w, r)()
 	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.

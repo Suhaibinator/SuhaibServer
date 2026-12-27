@@ -2,15 +2,21 @@ package backend
 
 import (
 	"bufio"
+	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/sdk/hooks"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 // countUploads answers with the size of the request body. It reports when the
@@ -106,7 +112,7 @@ func TestStalledUploadH2(t *testing.T) {
 			return c.resp(id)
 		}
 
-		// A stream of unknown length can pause, but does not count for the others.
+		// A stream of unknown length can pause, but this spares no other.
 		stream := post("/")
 		data(stream, "a", false)
 		stalled := post("/", [2]string{"content-length", "10"})
@@ -117,23 +123,27 @@ func TestStalledUploadH2(t *testing.T) {
 		within(t, testStallTimeout, time.Second, start)
 		require.LessOrEqual(t, (<-broken).Sub(start), testStallTimeout+time.Second)
 
-		// A client may send one upload after the other.
-		waiting := post("/", [2]string{"content-length", "3"})
-		busy := post("/", [2]string{"content-length", "20"})
-		for i := range 20 {
-			time.Sleep(testStallTimeout / 11)
-			data(busy, "x", i == 19)
-			require.NoError(t, c.fr.WritePing(false, [8]byte{byte(i)}))
-			for len(c.pingAcks) <= i { // The client also has to read.
-				require.True(t, c.readFrame())
+		// A client may send one upload after the other and pause in between.
+		for _, length := range [][][2]string{{{"content-length", "20"}}, nil} {
+			waiting := post("/", [2]string{"content-length", "3"})
+			busy := post("/", length...)
+			acks := len(c.pingAcks)
+			for i := range 20 {
+				time.Sleep(testStallTimeout / 11)
+				data(busy, "x", i == 19)
+				require.NoError(t, c.fr.WritePing(false, [8]byte{byte(i)}))
+				for len(c.pingAcks) <= acks+i { // The client also has to read.
+					require.True(t, c.readFrame())
+				}
 			}
+			require.Equal(t, "20", string(wait(busy).body))
+			time.Sleep(testStallTimeout * 3 / 4)
+			data(waiting, "abc", true)
+			require.Equal(t, "3", string(wait(waiting).body))
 		}
-		require.Equal(t, "20", string(wait(busy).body))
-		data(waiting, "abc", true)
-		require.Equal(t, "3", string(wait(waiting).body))
 
 		// Then nothing moves any more.
-		waiting = post("/", [2]string{"content-length", "3"})
+		waiting := post("/", [2]string{"content-length", "3"})
 		start = time.Now()
 		require.Equal(t, http.StatusRequestTimeout, wait(waiting).status)
 		within(t, testStallTimeout, time.Second, start)
@@ -141,6 +151,272 @@ func TestStalledUploadH2(t *testing.T) {
 
 		data(stream, "bc", true) // The connection has been of use all the time.
 		require.Equal(t, "3", string(wait(stream).body))
+	})
+}
+
+// All uploads of a connection share its credit. If an origin does not read one of
+// them, the client cannot send the others either.
+func TestUploadWaitsForCredit(t *testing.T) {
+	const size = 8 << 20
+	for name, length := range map[string]int64{"known": size, "unknown": -1} {
+		t.Run(name, func(t *testing.T) {
+			eachPath(t, func(t *testing.T, directIdle int) {
+				p := startBubbleProxy(t, directIdle, countUploads(nil))
+				cc, err := (&http2.Transport{}).NewClientConn(p.dial(t, "h2"))
+				require.NoError(t, err)
+				post := func(path string, size, length int64) string {
+					req, err := http.NewRequest(http.MethodPost, "https://one.test"+path, io.LimitReader(zeros{}, size))
+					require.NoError(t, err)
+					req.ContentLength = length
+					resp, err := cc.RoundTrip(req)
+					if err != nil {
+						return err.Error()
+					}
+					defer resp.Body.Close()
+					body, _ := io.ReadAll(resp.Body)
+					return resp.Status + " " + string(body)
+				}
+				busy := make(chan string, 1)
+				go func() { busy <- post("/busy", size, length) }()
+				time.Sleep(time.Second)
+				start := time.Now()
+				require.Equal(t, "200 OK 100000", post("/", 100_000, 100_000))
+				require.Greater(t, time.Since(start), testStallTimeout) // It did have to wait.
+				require.Equal(t, fmt.Sprint("200 OK ", size), <-busy)
+			})
+		})
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// The HTTP/1.1 server reads the rest of a body by itself before it answers.
+func TestUploadThatNothingReads(t *testing.T) {
+	for name, test := range map[string]struct {
+		host, header string
+		hook         func(context.Context, hooks.RequestCtx) error
+		status       int
+		atOnce       bool
+	}{
+		"origin down":    {status: 502},
+		"expect":         {status: 502, header: "Expect: 100-continue\r\n", atOnce: true},
+		"other host":     {status: 421, host: "two.test"},
+		"refused":        {status: 403, hook: func(context.Context, hooks.RequestCtx) error { return errors.New("no") }},
+		"read by a hook": {status: 403, hook: func(_ context.Context, c hooks.RequestCtx) error { _, err := io.ReadAll(c.Req.Body); return err }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachPath(t, func(t *testing.T, directIdle int) {
+				p := startBubbleProxy(t, directIdle, nil)
+				p.b.SetOriginTransport(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, errors.New("down")
+				}})
+				if test.hook != nil {
+					p.b.hookPlan.Request = []hooks.ResolvedHook{{Registration: hooks.Registration{
+						Name: "test", Kind: hooks.OnRequestReceived, Handler: hooks.RequestHook(test.hook),
+					}}}
+				}
+				c := p.dial(t, "http/1.1")
+				br := bufio.NewReader(c)
+				start := time.Now()
+				fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: %s\r\n%sContent-Length: 10\r\n\r\n", cmp.Or(test.host, "one.test"), test.header)
+				if !test.atOnce {
+					_, _ = io.WriteString(c, "abc")
+				}
+				resp, err := http.ReadResponse(br, nil)
+				require.NoError(t, err)
+				require.Equal(t, test.status, resp.StatusCode)
+				require.True(t, resp.Close)
+				if test.atOnce {
+					within(t, 0, time.Second, start)
+				} else {
+					within(t, testStallTimeout, time.Second, start)
+				}
+				_, err = io.ReadAll(br)
+				require.NoError(t, err)
+				time.Sleep(time.Second)
+			})
+		})
+	}
+}
+
+// As before, but the origin has answered without the upload and has closed its connection.
+func TestStalledUploadAfterEarlyAnswer(t *testing.T) {
+	const limit = 300 * time.Millisecond
+	origin := localOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+		c, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = io.WriteString(c, "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 5000\r\n\r\n"+strings.Repeat("x", 5000))
+		_ = c.Close()
+	})
+	for path, b := range uploadPaths(t, origin) {
+		b.ClientStallTimeout = limit
+		closed := make(chan struct{}, 1)
+		b.SetOriginTransport(&http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialLoopback(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return closeNotifier{c, closed}, nil
+		}})
+		tcp, _, roots := serveLocalBackend(t, b)
+		// The client can notice nothing before it has sent everything. So it may send more.
+		for _, more := range []int{0, 1, 3} {
+			t.Run(fmt.Sprint(path, "/", more), func(t *testing.T) {
+				c := dialDirectH1TLS(t, tcp, roots, "http/1.1")
+				start := time.Now()
+				fmt.Fprint(c, "POST / HTTP/1.1\r\nHost: one.test\r\nContent-Length: 100000\r\n\r\nabc")
+				for range more {
+					time.Sleep(limit / 10)
+					_, _ = c.Write(make([]byte, 9000))
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+				require.True(t, resp.Close)
+				_, _ = io.Copy(io.Discard, resp.Body) // It can break off.
+				<-closed
+				within(t, limit, 5*time.Second, start)
+			})
+		}
+	}
+}
+
+type closeNotifier struct {
+	net.Conn
+	closed chan<- struct{}
+}
+
+func (c closeNotifier) Close() error {
+	select {
+	case c.closed <- struct{}{}:
+	default:
+	}
+	return c.Conn.Close()
+}
+
+// serveUploads runs a handler behind limitUpload and an HTTP/1.1 server, with fake
+// time. It returns the client's end of a connection.
+func serveUploads(t *testing.T, handler http.HandlerFunc) net.Conn {
+	b := &Backend{ClientStallTimeout: testStallTimeout}
+	ln := newConnectionListener(&net.TCPAddr{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w, leave := b.limitUpload(w, r)
+		defer leave()
+		handler(w, r)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	c, server := pipePair()
+	ln.incoming <- server
+	t.Cleanup(func() { _, _ = c.Close(), srv.Close() })
+	return c
+}
+
+// In each of these calls, the server can wait for the rest of the body.
+func TestServerWaitsForUpload(t *testing.T) {
+	for name, call := range map[string]func(http.ResponseWriter, *http.Request){
+		"Write": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(make([]byte, 8<<10)) },
+		"Flush": func(w http.ResponseWriter, _ *http.Request) { _ = http.NewResponseController(w).Flush() },
+		"Close": func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = r.Body.Read(make([]byte, 1))
+			_ = r.Body.Close()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				took := make(chan time.Duration, 1)
+				c := serveUploads(t, func(w http.ResponseWriter, r *http.Request) {
+					start := time.Now()
+					call(w, r)
+					took <- time.Since(start)
+				})
+				fmt.Fprint(c, "POST / HTTP/1.1\r\nHost: one.test\r\nContent-Length: 6\r\n\r\nabc")
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				require.NoError(t, err)
+				require.True(t, resp.Close)
+				_, _ = io.Copy(io.Discard, resp.Body)
+				require.Equal(t, testStallTimeout, <-took)
+				time.Sleep(time.Second)
+			})
+		})
+	}
+}
+
+// Such a call leaves no limit behind.
+func TestLongAnswerAfterUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := serveUploads(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/close" {
+				_, _ = r.Body.Read(make([]byte, 1))
+				_ = r.Body.Close()
+			}
+			for _, part := range []string{"first ", "second ", "last"} {
+				_, _ = io.WriteString(w, part)
+				_ = http.NewResponseController(w).Flush()
+				time.Sleep(2 * testStallTimeout)
+			}
+			if r.URL.Path == "/large" { // The server does not wait for so much.
+				if n, err := io.Copy(io.Discard, r.Body); err != nil || n != 1<<20 {
+					t.Error(n, err)
+				}
+			}
+			if r.Context().Err() != nil {
+				t.Error("the request has ended")
+			}
+		})
+		br := bufio.NewReader(c)
+		for _, path := range []string{"/", "/close", "/", "/large"} {
+			size := 6
+			if path == "/large" {
+				size = 1 << 20
+			}
+			fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: one.test\r\nContent-Length: %d\r\n\r\nabc", path, size)
+			time.Sleep(testStallTimeout / 2)
+			_, _ = c.Write(make([]byte, size-3))
+			resp, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "first second last", string(body))
+			time.Sleep(3 * testStallTimeout) // Nothing is left for the next request either.
+		}
+	})
+}
+
+func TestUpgradeWithUpload(t *testing.T) {
+	eachPath(t, func(t *testing.T, directIdle int) {
+		p := startBubbleProxy(t, directIdle, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			conn, rw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+			_, _ = io.Copy(conn, rw)
+		})
+		c := p.dial(t, "http/1.1")
+		br := bufio.NewReader(c)
+		fmt.Fprint(c, "POST / HTTP/1.1\r\nHost: one.test\r\nContent-Length: 3\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\nabc")
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+		time.Sleep(3 * testStallTimeout)
+		_, _ = io.WriteString(c, "echo")
+		echo := make([]byte, 4)
+		_, err = io.ReadFull(br, echo)
+		require.NoError(t, err)
+		require.Equal(t, "echo", string(echo))
+		_ = c.Close()
+		time.Sleep(time.Second)
 	})
 }
 
@@ -186,6 +462,52 @@ func TestStalledUploadH3(t *testing.T) {
 				defer pool.mu.Unlock()
 				require.True(t, pool.members[0].healthy, "the origin is set aside")
 			}
+		})
+	}
+}
+
+// As over HTTP/2, an upload can wait until the client has sent another one.
+func TestUploadsTakeTurnsH3(t *testing.T) {
+	const limit = time.Second
+	for path, b := range uploadPaths(t, localOrigin(t, countUploads(make(chan time.Time, 2)))) {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			b.ClientStallTimeout = limit
+			_, udp, roots := serveLocalBackend(t, b)
+			client := clientsOf(t, "", udp, roots)["h3"]
+			post := func(length int64) (*io.PipeWriter, <-chan string) {
+				pr, pw := io.Pipe()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://one.test/", pr)
+				require.NoError(t, err)
+				req.ContentLength = length
+				result := make(chan string, 1)
+				go func() {
+					resp, err := client.RoundTrip(req)
+					if err != nil {
+						result <- err.Error()
+						return
+					}
+					defer resp.Body.Close()
+					body, _ := io.ReadAll(resp.Body)
+					result <- resp.Status + " " + string(body)
+				}()
+				return pw, result
+			}
+			waiting, waited := post(3)
+			_, err := io.WriteString(waiting, "a")
+			require.NoError(t, err)
+			busy, sent := post(40)
+			for range 40 { // twice the limit
+				time.Sleep(limit / 20)
+				_, err := io.WriteString(busy, "x")
+				require.NoError(t, err)
+			}
+			busy.Close()
+			require.Equal(t, "200 OK 40", <-sent)
+			_, err = io.WriteString(waiting, "bc")
+			require.NoError(t, err)
+			waiting.Close()
+			require.Equal(t, "200 OK 3", <-waited)
 		})
 	}
 }

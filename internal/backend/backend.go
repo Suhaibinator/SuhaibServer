@@ -27,7 +27,7 @@ type Backend struct {
 
 	// Limits on clients that keep a connection without using it. Zero means none.
 	ClientIdleTimeout  time.Duration // without a request
-	ClientStallTimeout time.Duration // without taking data that is ready for it
+	ClientStallTimeout time.Duration // without taking data that is ready for it, or sending more of an upload
 
 	UseMTLS func(*url.URL) bool // nil without mTLS
 
