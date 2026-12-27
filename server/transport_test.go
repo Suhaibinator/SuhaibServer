@@ -63,6 +63,14 @@ func testOriginPool(t *testing.T, scheme string, wantProto int) {
 	require.NoError(t, err)
 	base := http.DefaultTransport.(*http.Transport)
 	total, perHost := base.MaxIdleConns, base.MaxIdleConnsPerHost
+	http.DefaultTransport = struct{ http.RoundTripper }{base} // as an application may do
+	_, custom, err := prepareConfig(cfg)
+	if err == nil {
+		newStaticRoutes(cfg, custom)
+	}
+	http.DefaultTransport = base
+	require.NoError(t, err)
+	require.IsType(t, backend.SingleOrigin{}, custom[single.Hostname].ReverseProxy.Transport)
 	initial := newStaticRoutes(cfg, backends)
 	require.NotSame(t, base, initial.transport)
 	require.Same(t, initial.transport, backends[single.Hostname].ReverseProxy.Transport.(backend.SingleOrigin).RoundTripper)

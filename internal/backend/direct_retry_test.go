@@ -170,6 +170,11 @@ func TestCancelledRequestLeavesNextAlone(t *testing.T) {
 	tr := &http.Transport{DialContext: dialLoopback}
 	defer tr.CloseIdleConnections()
 	backends["routes"].SetOriginTransport(tr)
+	// The server does not set a transport if an application has replaced this one.
+	old := http.DefaultTransport
+	http.DefaultTransport = struct{ http.RoundTripper }{tr}
+	backends["custom"] = localHTTPBackend(t, config.BackendConfig{OriginServer: origin.OriginServer, OriginPort: origin.OriginPort})
+	http.DefaultTransport = old
 	logs := captureLogs(t, zap.WarnLevel)
 	for path, b := range backends {
 		b.metrics = &Metrics{}

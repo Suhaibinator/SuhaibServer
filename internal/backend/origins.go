@@ -222,7 +222,7 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 // SingleOrigin is the transport of a backend without origin pools. Requests go to
-// the RoundTripper that SetOriginTransport was given.
+// the RoundTripper that SetOriginTransport was given, or else to Go's default one.
 type SingleOrigin struct{ http.RoundTripper }
 
 func (s SingleOrigin) RoundTrip(req *http.Request) (*http.Response, error) {

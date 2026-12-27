@@ -134,7 +134,7 @@ using them. A [reload](reload.md) applies changes to new connections.
 
 Neither limits the total time. Event streams, WebSockets and gRPC streams can be
 quiet for any time, and long downloads and uploads continue as long as the client
-reads or sends. Some downloads that are very slow can still be cut off:
+reads or sends. Some very slow ones can still be cut off:
 
 - The client accepts megabytes in advance and reads less than 8 KB per second. It
   has to be faster if it accepts more than 16 MB, like the proxies above, or if
@@ -144,6 +144,9 @@ reads or sends. Some downloads that are very slow can still be cut off:
   connection, because the client accepts nothing more before it has read some of it.
   Without direct HTTP forwarding, those that wait can end after
   `ClientStallTimeout`.
+- Over HTTP/2, the client can only send more of a large upload after it has read
+  what the server sent before its permission. If a download on the same connection
+  is so slow that this takes longer than `ClientStallTimeout`, the upload ends.
 
 TCP pass-through has no such limits.
 

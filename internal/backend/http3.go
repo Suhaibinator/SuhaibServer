@@ -64,8 +64,9 @@ type probedBody struct {
 func (b *probedBody) Read(p []byte) (n int, err error) {
 	<-b.done // Close ends the wait.
 	switch {
-	case b.n > 0 && len(p) > 0:
-		n, b.n = copy(p, b.first[:]), 0
+	case b.n > 0:
+		n = copy(p, b.first[:])
+		b.n -= n
 	case b.err != nil:
 		err = b.err
 	default:

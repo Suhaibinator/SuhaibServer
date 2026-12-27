@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
@@ -169,6 +170,8 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	if len(bcfg.Origins) > 0 || len(bcfg.Routes) > 0 {
 		b.origins = newOriginRouter(bcfg)
 		rp.Transport = b.origins
+	} else {
+		rp.Transport = SingleOrigin{http.DefaultTransport}
 	}
 	b.ReverseProxy = rp
 	zap.L().Debug("Reverse proxy successfully built.")

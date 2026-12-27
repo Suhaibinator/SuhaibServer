@@ -34,8 +34,9 @@ import (
 // Clients can take in megabytes and then work through these for a long time before
 // they read from the socket again or grant more credit. HTTP/2 and HTTP/3 clients
 // do that, and so do proxies that buffer responses, over HTTP/1.1 as well. So a slow
-// client can read all the time and seem to be stalled. All limits therefore allow
-// time to read what the client has been sent.
+// client can read all the time and seem to be stalled. The limits for responses
+// therefore allow time to read what the client has been sent. An upload can only
+// lack credit for that long if the client is very slow.
 
 // stallChecks is how often progress is checked within ClientStallTimeout.
 const stallChecks = 10

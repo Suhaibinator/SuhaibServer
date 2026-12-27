@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -154,6 +156,17 @@ func TestProbeBody(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "abc", string(all))
 		require.Equal(t, http.Header{"X-End": {"1"}}, got.Trailer)
+	})
+	run("one byte with its end", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Body, r.ContentLength = io.NopCloser(iotest.DataErrReader(strings.NewReader("a"))), -1
+		got := probeBody(r)
+		n, err := got.Body.Read(nil)
+		require.NoError(t, err)
+		require.Zero(t, n)
+		all, err := io.ReadAll(got.Body)
+		require.NoError(t, err)
+		require.Equal(t, "a", string(all))
 	})
 	run("only trailers", func(t *testing.T) {
 		r, body := probe(http.MethodGet, http.Header{"X-End": {"1"}})

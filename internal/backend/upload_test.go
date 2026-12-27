@@ -617,25 +617,28 @@ func TestReadAfterHandler(t *testing.T) {
 	b := &Backend{ClientStallTimeout: testStallTimeout}
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprint("h", version), func(t *testing.T) {
-			activity := new(connActivity)
-			pr, pw := io.Pipe()
-			r := httptest.NewRequestWithContext(context.WithValue(t.Context(), connActivityKey{}, activity), http.MethodPost, "https://one.test/", pr)
-			r.ProtoMajor, r.ContentLength = version, 3
-			recorder := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
-			_, leave := b.limitUpload(recorder, r)
-			read := make(chan error)
-			go func() {
-				_, err := io.ReadFull(r.Body, make([]byte, 1))
-				read <- err
-			}()
-			_, err := pw.Write(nil) // returns once the Read has begun
-			require.NoError(t, err)
-			leave()
-			deadlines := len(recorder.deadlines)
-			_, _ = pw.Write([]byte("a"))
-			require.NoError(t, <-read)
-			require.Zero(t, activity.unread.Load(), "the other uploads of the connection would have no limit")
-			require.Len(t, recorder.deadlines, deadlines)
+			synctest.Test(t, func(t *testing.T) {
+				activity := new(connActivity)
+				pr, pw := io.Pipe()
+				r := httptest.NewRequestWithContext(context.WithValue(t.Context(), connActivityKey{}, activity), http.MethodPost, "https://one.test/", pr)
+				r.ProtoMajor, r.ContentLength = version, 3
+				recorder := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+				_, leave := b.limitUpload(recorder, r)
+				read := make(chan error)
+				go func() {
+					_, err := io.ReadFull(r.Body, make([]byte, 1))
+					read <- err
+				}()
+				_, err := pw.Write(nil) // returns once the Read has begun
+				require.NoError(t, err)
+				leave()
+				deadlines := len(recorder.deadlines)
+				time.Sleep(2 * testStallTimeout)
+				_, _ = pw.Write([]byte("a"))
+				require.NoError(t, <-read)
+				require.Zero(t, activity.unread.Load(), "the other uploads of the connection would have no limit")
+				require.Len(t, recorder.deadlines, deadlines)
+			})
 		})
 	}
 }
