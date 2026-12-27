@@ -14,17 +14,9 @@ func (b *Backend) HTTP3Handler(ctx context.Context) http.Handler {
 		b.metrics.activeHTTP.Add(1)
 		context.AfterFunc(ctx, func() { b.metrics.activeHTTP.Add(-1) })
 	}
-	activity := new(connActivity)
 	return b.limitStalls(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// quic-go cancels with the reason for which the connection has closed. As in
-		// net/http, it has to be context.Canceled: see roundTrip.
-		ctx := context.WithValue(context.WithoutCancel(r.Context()), connActivityKey{}, activity)
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		defer context.AfterFunc(r.Context(), cancel)()
-		*r = *r.WithContext(ctx) // The server adds the trailers to this request later.
 		b.serveHTTP(w, probeBody(r))
-	}), activity)
+	}), new(connActivity))
 }
 
 // probeTime is how long Go's transport also waits for the first byte of a body

@@ -2,7 +2,6 @@ package backend
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -15,7 +14,6 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
-	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
@@ -222,20 +220,4 @@ func TestHTTP3GetBody(t *testing.T) {
 			})
 		}
 	}
-}
-
-// quic-go cancels requests with the reason for which the connection closed.
-// Go's transport can hand it to a request of another client: see roundTrip.
-func TestHTTP3CancelledLikeOtherProtocols(t *testing.T) {
-	ctx, cancel := context.WithCancelCause(t.Context())
-	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		cancel(&quic.IdleTimeoutError{})
-		<-r.Context().Done()
-	}))
-	defer origin.Close()
-	b, results := completionBackend(t, origin)
-	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://example.com/", nil)
-	r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/3.0", 3, 0
-	b.HTTP3Handler(t.Context()).ServeHTTP(httptest.NewRecorder(), r)
-	require.ErrorIs(t, (<-results).Err, context.Canceled)
 }
