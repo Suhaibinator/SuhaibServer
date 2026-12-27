@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Suhaibinator/SuhaibServer/internal/backend"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,7 +65,7 @@ func testOriginPool(t *testing.T, scheme string, wantProto int) {
 	total, perHost := base.MaxIdleConns, base.MaxIdleConnsPerHost
 	initial := newStaticRoutes(cfg, backends)
 	require.NotSame(t, base, initial.transport)
-	require.Same(t, initial.transport, backends[single.Hostname].ReverseProxy.Transport)
+	require.Same(t, initial.transport, backends[single.Hostname].ReverseProxy.Transport.(backend.SingleOrigin).RoundTripper)
 	require.Equal(t, 256, initial.transport.MaxIdleConns)
 	require.Equal(t, 128, initial.transport.MaxIdleConnsPerHost)
 	require.Equal(t, base.ForceAttemptHTTP2, initial.transport.ForceAttemptHTTP2)

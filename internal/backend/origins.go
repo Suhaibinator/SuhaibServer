@@ -102,7 +102,7 @@ func (b *Backend) SetOriginTransport(transport http.RoundTripper) {
 			b.origins.checks.ResponseHeaderTimeout = 0
 		}
 	} else {
-		b.ReverseProxy.Transport = transport
+		b.ReverseProxy.Transport = SingleOrigin{transport}
 		b.direct = nil
 		if t, ok := transport.(*http.Transport); ok && b.directMaxIdle > 0 && supportsIdleCheck {
 			addr := net.JoinHostPort(b.OriginServer, b.OriginPort)
@@ -185,7 +185,7 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 	pool := router.poolFor(req.URL.Path)
 	if pool == nil {
 		// Unmatched path with a legacy single-origin fallback.
-		resp, err := router.transport.RoundTrip(req)
+		resp, err := roundTrip(router.transport, req)
 		return nameOrigin(req.URL.Host, resp, err)
 	}
 	ctx := req.Context()
@@ -207,18 +207,62 @@ func (router *originRouter) RoundTrip(req *http.Request) (*http.Response, error)
 		target.Scheme, target.Host = o.target.Scheme, o.target.Host
 		out.URL = &target
 	}
-	resp, err := router.transport.RoundTrip(out)
+	resp, err := roundTrip(router.transport, out)
 	if err != nil {
 		var upload clientBodyError
 		var op *net.OpError
 		if errors.As(err, &upload) {
 			return nil, err // Says nothing about the origin.
 		}
-		if ctx.Err() == nil && refusedRequest(err) == 0 {
+		if ctx.Err() == nil && refusedRequest(err) == 0 && err != errOtherCancelled {
 			pool.markFailed(o, err, errors.As(err, &op) && op.Op == "dial")
 		}
 	}
 	return nameOrigin(o.target.Host, resp, err)
+}
+
+// SingleOrigin is the transport of a backend without origin pools. Requests go to
+// the RoundTripper that SetOriginTransport was given.
+type SingleOrigin struct{ http.RoundTripper }
+
+func (s SingleOrigin) RoundTrip(req *http.Request) (*http.Response, error) {
+	return roundTrip(s.RoundTripper, req)
+}
+
+// errOtherCancelled says nothing about the origin or the client of the request.
+var errOtherCancelled = errors.New("the connection was closed because an earlier request on it was cancelled")
+
+// maxRepeats is how often roundTrip repeats a request. Once is almost always enough.
+const maxRepeats = 3
+
+// roundTrip repeats a request that failed because another one was cancelled.
+//
+// Go's transport returns the connection of a response without a body to its pool
+// shortly before it passes on the response. If the client of that response leaves
+// in between, the transport closes the connection. A request that has already been
+// sent on it then fails with the cancellation of the other one.
+func roundTrip(t http.RoundTripper, req *http.Request) (*http.Response, error) {
+	for repeats := 0; ; repeats++ {
+		resp, err := t.RoundTrip(req)
+		if err != context.Canceled || req.Context().Err() != nil {
+			return resp, err
+		}
+		// The origin may have received it. So this follows Request.isReplayable of net/http.
+		if repeats == maxRepeats || req.Body != nil && req.Body != http.NoBody ||
+			!repeatable(req.Method) && req.Header["Idempotency-Key"] == nil && req.Header["X-Idempotency-Key"] == nil {
+			return nil, errOtherCancelled
+		}
+	}
+}
+
+// repeatable reports whether Go's transport sends a request without a body again
+// if a connection that was idle fails.
+func repeatable(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+		return true
+	}
+	return false
 }
 
 // nameOrigin adds the origin to an error, or to one that comes while reading

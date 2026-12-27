@@ -190,8 +190,8 @@ func TestCompletionReportsOriginErrorsAndCancellation(t *testing.T) {
 	}
 }
 
-// If the connection of an HTTP/3 client times out, that is why the request's context
-// ends, and the transport returns it. The origin was not slow.
+// The transport returns the reason for which the request's context has ended. If
+// that is a timeout, the origin was not slow.
 func TestCompletionAfterClientTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {

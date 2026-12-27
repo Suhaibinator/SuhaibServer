@@ -22,7 +22,7 @@ const testResponseTimeout = time.Minute
 // off the direct path.
 func limitResponses(t *testing.T, b *Backend, d time.Duration) {
 	t.Helper()
-	tr := b.ReverseProxy.Transport.(*http.Transport)
+	tr := b.ReverseProxy.Transport.(SingleOrigin).RoundTripper.(*http.Transport)
 	tr.ResponseHeaderTimeout = d
 	b.SetOriginTransport(tr)
 	require.Equal(t, b.directMaxIdle > 0, b.servesDirectly())

@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,7 +104,7 @@ func testOriginRetries(t *testing.T, directMaxIdle int) {
 			if directMaxIdle > 0 {
 				require.NotNil(t, b.direct)
 			} else {
-				require.Same(t, tr, b.ReverseProxy.Transport)
+				require.Same(t, tr, b.ReverseProxy.Transport.(SingleOrigin).RoundTripper)
 			}
 			send := func(method, path string) *retryRecorder {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -137,4 +139,118 @@ func testOriginRetries(t *testing.T, directMaxIdle int) {
 			}
 		})
 	}
+}
+
+// Go's transport reports PutIdleConn at the moment described at roundTrip. The
+// first request is cancelled then, while the second is under way on its connection.
+func TestCancelledRequestLeavesNextAlone(t *testing.T) {
+	var attempts atomic.Int32
+	arrived := make(chan struct{}, 8)
+	origin := localOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/first" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if attempts.Add(1) == 1 {
+			arrived <- struct{}{}
+			<-r.Context().Done() // The proxy closes the connection.
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	})
+	for path, b := range uploadPaths(t, origin) {
+		if path == "direct" {
+			continue // It has connections of its own.
+		}
+		if b.origins != nil {
+			warmOrigins(b.origins.fallback)
+		}
+		for name, test := range map[string]struct {
+			method, body, key string
+			want              int
+		}{
+			"GET":            {"GET", "", "", 200},
+			"OPTIONS":        {"OPTIONS", "", "", 200},
+			"POST":           {"POST", "", "", 502}, // It may have had its effect.
+			"idempotent":     {"POST", "", "1", 200},
+			"with body":      {"GET", "body", "", 502}, // It cannot be sent again.
+			"idempotent/PUT": {"PUT", "body", "1", 502},
+		} {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				attempts.Store(0)
+				second := httptest.NewRecorder()
+				secondDone, firstDone := make(chan struct{}), make(chan struct{})
+				ctx, cancel := context.WithCancel(t.Context())
+				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{PutIdleConn: func(err error) {
+					if err != nil {
+						t.Error(err)
+					}
+					go func() {
+						defer close(secondDone)
+						r := httptest.NewRequestWithContext(t.Context(), test.method, "https://one.test/second", strings.NewReader(test.body))
+						if test.key != "" {
+							r.Header.Set("Idempotency-Key", test.key)
+						}
+						b.serveHTTP(second, r)
+					}()
+					<-arrived
+					cancel()
+					<-firstDone
+				}})
+				b.serveHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "https://one.test/first", nil))
+				close(firstDone)
+				<-secondDone
+				require.Equal(t, test.want, second.Code)
+				if test.want == http.StatusOK {
+					require.Equal(t, "ok", second.Body.String())
+					require.EqualValues(t, 2, attempts.Load())
+				} else {
+					require.EqualValues(t, 1, attempts.Load())
+				}
+				if b.origins != nil {
+					pool := b.origins.fallback
+					pool.mu.Lock()
+					defer pool.mu.Unlock()
+					require.True(t, pool.members[0].healthy, "the origin is set aside")
+				}
+			})
+		}
+	}
+}
+
+type failingTransport struct {
+	calls int
+	err   error
+	hook  func()
+}
+
+func (f *failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls++
+	if f.hook != nil {
+		f.hook()
+	}
+	return nil, f.err
+}
+
+func TestRoundTripRepeatsOnlyForOthers(t *testing.T) {
+	get := func(ctx context.Context) *http.Request {
+		return httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+	}
+
+	f := &failingTransport{err: context.Canceled} // It has an end.
+	_, err := roundTrip(f, get(t.Context()))
+	require.Equal(t, errOtherCancelled, err)
+	require.Equal(t, 1+maxRepeats, f.calls)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	f = &failingTransport{err: context.Canceled, hook: cancel} // the client's own
+	_, err = roundTrip(f, get(ctx))
+	require.Equal(t, context.Canceled, err)
+	require.Equal(t, 1, f.calls)
+
+	f = &failingTransport{err: io.ErrUnexpectedEOF}
+	_, err = roundTrip(f, get(t.Context()))
+	require.Equal(t, io.ErrUnexpectedEOF, err)
+	require.Equal(t, 1, f.calls)
 }
