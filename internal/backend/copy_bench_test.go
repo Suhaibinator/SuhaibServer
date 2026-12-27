@@ -31,7 +31,7 @@ func BenchmarkDirectResponseCopy(b *testing.B) {
 				Body:          body,
 			}
 			w := &streamDiscard{headers: make(http.Header)}
-			s := &directRequest{w: w}
+			s := &directRequest{w: w, r: &http.Request{}}
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
 			for b.Loop() {

@@ -80,7 +80,7 @@ func (b *Backend) serveBodyless(w http.ResponseWriter, r *http.Request, ip strin
 		proxy := *p
 		proxy.Director = func(*http.Request) {}
 		proxy.Transport = receivedResponse{resp}
-		proxy.ServeHTTP(originWriter{w}, r)
+		proxy.ServeHTTP(newOriginWriter(w, r), r)
 		return true
 	}
 
@@ -254,7 +254,7 @@ func (s *directRequest) informational(code int, header textproto.MIMEHeader) err
 }
 
 func (s *directRequest) WriteHeader(status int) {
-	writeOriginHeader(s.w, status)
+	writeOriginHeader(s.w, status, s.r.Method == http.MethodHead)
 }
 
 // Hide ReaderFrom so the server uses our copy buffer. Do not expose
