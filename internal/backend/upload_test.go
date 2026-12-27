@@ -732,6 +732,15 @@ func TestStalledUploadReturnsCredit(t *testing.T) {
 		broken := make(chan time.Time, 1)
 		p := startBubbleProxy(t, 8, countUploads(broken))
 		c := newRawH2ClientOn(t, p.dial(t, "h2"))
+		credit := func() int64 {
+			conns := h2Conns(p.b)
+			require.Len(t, conns, 1)
+			conns[0].mu.Lock()
+			defer conns[0].mu.Unlock()
+			return conns[0].connRecvAvail
+		}
+		require.Equal(t, http.StatusOK, c.wait(c.get("/")).status)
+		before := credit()
 		fields := [][2]string{{":method", "POST"}, {":scheme", "https"}, {":authority", "one.test"}, {":path", "/"}, {"content-length", "100000"}}
 		id := c.send(fields, false)
 		for !c.resp(id).done && !c.resp(id).rst {
@@ -739,19 +748,14 @@ func TestStalledUploadReturnsCredit(t *testing.T) {
 		}
 		require.Equal(t, http.StatusRequestTimeout, c.resp(id).status)
 		<-broken
-		require.NoError(t, c.fr.WriteData(id, false, make([]byte, 16<<10))) // was on its way
+		for range 6 { // These were on their way.
+			require.NoError(t, c.fr.WriteData(id, false, make([]byte, 16<<10)))
+		}
 		id = c.get("/")
 		for !c.resp(id).done {
 			require.True(t, c.readFrame())
 		}
 		require.Equal(t, http.StatusOK, c.resp(id).status)
-		p.b.directMu.Lock()
-		defer p.b.directMu.Unlock()
-		require.Len(t, p.b.directH2Conns, 1)
-		for conn := range p.b.directH2Conns {
-			conn.mu.Lock()
-			require.GreaterOrEqual(t, conn.connRecvAvail, int64(h2ConnRecvWindow-16<<10))
-			conn.mu.Unlock()
-		}
+		require.GreaterOrEqual(t, credit(), before-h2WindowUpdateBatch)
 	})
 }
