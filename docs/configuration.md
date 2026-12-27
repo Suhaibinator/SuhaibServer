@@ -28,7 +28,7 @@ CLI cannot resolve hook handlers from an embedding application.
 | `SniSniffer.MaxReadSize` | 16384 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Real clients need more, above all to resume an mTLS session, because the ticket holds their certificate chain. |
 | `SniSniffer.Timeout` | `5s` | Time for the whole ClientHello. A Go duration such as `500ms`. |
 | `ClientIdleTimeout` | `2m` | Time without a request on an HTTP/1.1 or HTTP/2 connection. See [client timeouts](#client-timeouts). |
-| `ClientStallTimeout` | `5m` | Time that a client may leave response data waiting. |
+| `ClientStallTimeout` | `5m` | Time that a client may leave response data waiting, or send nothing of an upload. |
 | `OriginResponseTimeout` | none | Time that an origin may take to start its response. See [origin response timeout](#origin-response-timeout). |
 | `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
@@ -114,9 +114,16 @@ using them. A [reload](reload.md) applies changes to new connections.
   A smaller `proxy_max_temp_file_size` in nginx also helps: with `64m`, 32 KB per
   second are enough.
 
+  It also applies to an upload that has a `Content-Length`. If the client sends
+  nothing more of it for this time, it gets status 408, and the origin connection
+  is free again. The time that the origin takes to read the upload does not count.
+  Over HTTP/2 and HTTP/3, an upload does not end while the client sends another
+  such upload on the same connection. Uploads without a `Content-Length` can be streams, for
+  example of gRPC, so they have no limit.
+
 Neither limits the total time. Event streams, WebSockets and gRPC streams can be
-quiet for any time, and long downloads continue as long as the client reads. Some
-that are very slow can still be cut off:
+quiet for any time, and long downloads and uploads continue as long as the client
+reads or sends. Some downloads that are very slow can still be cut off:
 
 - The client accepts megabytes in advance and reads less than 8 KB per second. It
   has to be faster if it accepts more than 16 MB, like the proxies above, or if
@@ -135,12 +142,12 @@ after 30 seconds if nothing arrives at all. A client that has not read all of it
 last response within that minute can lose the rest, and so can a slow one that
 neither reports what it has read nor sends PINGs for 30 seconds.
 
-Request bodies have no limit, because uploads and gRPC streams can pause. A
-client can also stay within all limits by reading a little from time to time. To
-protect a public server from clients that do this on purpose, limit the
-connections per client address in the firewall, for example with the `connlimit`
-match of iptables, or in a load balancer. Many users can share one address, so
-allow for more than one client needs.
+A client can also stay within all limits by reading or sending a little from time
+to time, or by not saying how long its upload is. To protect a public server from
+clients that do this on purpose, limit the connections per client address in the
+firewall, for example with the `connlimit` match of iptables, or in a load
+balancer. Many users can share one address, so allow for more than one client
+needs.
 
 ## Origin response timeout
 
@@ -423,9 +430,10 @@ Files based on an earlier example set `SniSniffer.MaxReadSize` to 4096. Remove
 the setting or raise it to 16384. Clients that resume an mTLS session with a
 longer certificate chain are otherwise disconnected.
 
-Earlier versions kept idle connections and stalled responses for any time. Check
-the new [client timeouts](#client-timeouts) if a load balancer or another proxy
-connects to SuhaibServer, or if clients pause downloads for minutes.
+Earlier versions kept idle connections, stalled responses and stalled uploads for
+any time. Check the new [client timeouts](#client-timeouts) if a load balancer or
+another proxy connects to SuhaibServer, or if clients pause downloads or uploads
+for minutes.
 
 Earlier versions used the proxy from `HTTP_PROXY` for plain HTTP origins, SOCKS
 proxies included. The server now [connects to them directly](#environment-proxies).

@@ -75,8 +75,9 @@ type Config struct {
 	MaxIdleConnsPerHost int `yaml:"MaxIdleConnsPerHost" json:"MaxIdleConnsPerHost"`
 
 	// ClientIdleTimeout closes HTTP/1.1 and HTTP/2 connections that have no
-	// request. ClientStallTimeout ends responses that the client does not take.
-	// Zero selects the default.
+	// request. ClientStallTimeout ends responses that the client does not take,
+	// and uploads of a known length of which it sends nothing more. Zero selects
+	// the default.
 	ClientIdleTimeout  Duration `yaml:"ClientIdleTimeout" json:"ClientIdleTimeout"`
 	ClientStallTimeout Duration `yaml:"ClientStallTimeout" json:"ClientStallTimeout"`
 

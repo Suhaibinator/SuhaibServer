@@ -263,6 +263,7 @@ func (b *Backend) serveDirectH2(parent context.Context, connCtx context.Context,
 	}
 	c.handler = b.newHTTPHandler(la)
 	base := context.WithValue(connCtx, http.ServerContextKey, directH2ServerIdentity)
+	base = context.WithValue(base, connActivityKey{}, new(connActivity))
 	c.baseCtx = context.WithValue(base, http.LocalAddrContextKey, la)
 
 	b.directMu.Lock()

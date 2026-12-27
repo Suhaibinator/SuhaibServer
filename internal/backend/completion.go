@@ -60,6 +60,9 @@ func refusedRequest(err error) int {
 // the client's connection timed out during an upload, the origin was not slow.
 func proxyErrorStatus(r *http.Request, err error) int {
 	if r != nil && r.Context().Err() != nil {
+		if context.Cause(r.Context()) == errUploadStalled {
+			return http.StatusRequestTimeout
+		}
 		return http.StatusBadGateway // The client is gone, maybe after a timeout of its connection.
 	}
 	if status := refusedRequest(err); status != 0 {

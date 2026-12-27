@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -25,6 +26,9 @@ import (
 //   - resetStalledLocked does the same for the direct HTTP/2 path.
 //
 // A response that waits for its origin has nothing to send and is not limited.
+//
+// The other direction is simpler: uploadLimit watches request bodies of a known
+// length, whichever server they come from.
 //
 // Clients can take in megabytes and then work through these for a long time before
 // they read from the socket again or grant more credit. HTTP/2 and HTTP/3 clients
@@ -280,8 +284,9 @@ const serverBuffer = 4 << 10
 // last is when the client last took data of one. Small responses do not count,
 // because they can remain in the server's buffers.
 type connActivity struct {
-	last  atomic.Int64
-	large atomic.Int32 // responses in progress of more than serverBuffer
+	last       atomic.Int64
+	lastUpload atomic.Int64 // when the client last sent some of a request body
+	large      atomic.Int32 // responses in progress of more than serverBuffer
 }
 
 type connActivityKey struct{}
@@ -295,12 +300,17 @@ func (a *connActivity) touch() {
 }
 
 func (a *connActivity) idle() time.Duration {
-	if a != nil {
-		if last := a.last.Load(); last != 0 {
-			return time.Since(activityEpoch) - time.Duration(last)
-		}
+	if a == nil {
+		return math.MaxInt64
 	}
-	return time.Duration(1<<63 - 1)
+	return since(&a.last)
+}
+
+func since(last *atomic.Int64) time.Duration {
+	if t := last.Load(); t != 0 {
+		return time.Since(activityEpoch) - time.Duration(t)
+	}
+	return math.MaxInt64
 }
 
 type stallHandler struct {
@@ -459,6 +469,88 @@ func (w *stallWriter) Flush() { _ = w.FlushError() }
 
 // Unwrap lets http.ResponseController reach the server's writer.
 func (w *stallWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+var errUploadStalled = errors.New("the client has stopped sending the request body")
+
+// uploadLimit ends an upload if the client sends none of it for limit. It would
+// hold a connection to the origin for as long as the client likes otherwise.
+//
+// Only bodies of a known length have this limit. Others can be streams, such as
+// those of gRPC, and may have nothing to send for any time.
+type uploadLimit struct {
+	io.ReadCloser
+	limit    time.Duration
+	activity *connActivity // of the connection, or nil
+	client   string
+	cancel   context.CancelCauseFunc // ends the request
+	h1       http.ResponseWriter     // nil for other versions
+
+	mu    sync.Mutex
+	timer *time.Timer
+	due   time.Time // when the current Read is stalled; zero if there is none
+	ended bool      // by expired
+}
+
+// limitUpload applies ClientStallTimeout to the body of r. The handler must call
+// the function that it returns at its end.
+func (b *Backend) limitUpload(w http.ResponseWriter, r *http.Request) (release func()) {
+	ctx, cancel := context.WithCancelCause(r.Context())
+	activity, _ := ctx.Value(connActivityKey{}).(*connActivity)
+	l := &uploadLimit{ReadCloser: r.Body, limit: b.ClientStallTimeout, activity: activity, client: r.RemoteAddr, cancel: cancel}
+	if r.ProtoMajor == 1 {
+		l.h1 = w
+	}
+	l.timer = time.AfterFunc(l.limit, l.expired)
+	l.timer.Stop()
+	*r = *r.WithContext(ctx) // The server adds the trailers to this request later.
+	r.Body = l
+	return func() { cancel(nil) }
+}
+
+func (l *uploadLimit) Read(p []byte) (int, error) {
+	l.mu.Lock()
+	l.due = time.Now().Add(l.limit)
+	l.timer.Reset(l.limit)
+	l.mu.Unlock()
+	n, err := l.ReadCloser.Read(p)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.due = time.Time{}
+	l.timer.Stop()
+	if l.ended {
+		return n, errUploadStalled
+	}
+	if n > 0 && l.activity != nil {
+		l.activity.lastUpload.Store(int64(time.Since(activityEpoch)))
+	}
+	return n, err
+}
+
+func (l *uploadLimit) expired() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.due.IsZero() || time.Now().Before(l.due) {
+		return // That Read has ended.
+	}
+	// The client may send its uploads one after another.
+	if l.activity != nil {
+		if wait := l.limit/stallChecks - since(&l.activity.lastUpload); wait > 0 {
+			l.timer.Reset(wait)
+			return
+		}
+	}
+	l.ended = true
+	zap.L().Info("Ending a stalled upload that sends no data",
+		zap.String("remoteAddr", l.client), zap.Duration("limit", l.limit))
+	l.cancel(errUploadStalled) // before the server does it because of the failed Read
+	if l.h1 == nil {
+		_ = l.ReadCloser.Close() // ends the Read
+		return
+	}
+	// Over HTTP/1.1, Close waits for the Read. The connection is of no further use.
+	// Its server waits for the Read, too, before it is done with the request.
+	_ = http.NewResponseController(l.h1).SetReadDeadline(aLongTimeAgo)
+}
 
 // resetStalledLocked ends the streams that have waited too long for flow-control
 // credit. It returns how many it reset.

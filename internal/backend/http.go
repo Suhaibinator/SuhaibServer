@@ -89,6 +89,11 @@ func (b *Backend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// A server may ignore this header, so the client continues with HTTP/1.1.
 		delete(r.Header, "Upgrade")
 	}
+	if r.ContentLength > 0 && b.ClientStallTimeout > 0 {
+		// This comes before the hooks: what they read is limited as well, but not
+		// how long they take with it.
+		defer b.limitUpload(w, r)()
+	}
 	// Keep the direct-forwarding fast path's stack frame minimal so HTTP/2
 	// stream goroutines avoid growing their initial 2 KiB stacks.
 	if b.servesDirectly() {
