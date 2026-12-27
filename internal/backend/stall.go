@@ -493,6 +493,7 @@ type uploadLimit struct {
 	h1       http.ResponseWriter     // nil for other versions
 
 	mu     sync.Mutex
+	rest   int64       // what the client has yet to send, if that is known
 	timer  *time.Timer // nil without limit
 	due    time.Time   // when the current Read is stalled; zero if there is none
 	ended  bool        // by expired
@@ -505,6 +506,10 @@ type uploadLimit struct {
 	begun    bool // by the first Read
 	closed   bool
 	over     bool // The server reads no more of the body.
+
+	// Only for uploadWriter.
+	written  int
+	answered bool // The header of the response is on its way.
 }
 
 // limitUpload applies ClientStallTimeout to the body of r. The handler must use
@@ -514,7 +519,7 @@ func (b *Backend) limitUpload(w http.ResponseWriter, r *http.Request) (_ http.Re
 	if !known && r.ProtoMajor == 1 {
 		return w, func() {}
 	}
-	l := &uploadLimit{ReadCloser: r.Body, client: r.RemoteAddr}
+	l := &uploadLimit{ReadCloser: r.Body, client: r.RemoteAddr, rest: r.ContentLength}
 	if l.activity, _ = r.Context().Value(connActivityKey{}).(*connActivity); l.activity == nil {
 		l.activity = new(connActivity)
 	}
@@ -559,7 +564,7 @@ func (l *uploadLimit) Read(p []byte) (int, error) {
 	}
 	l.begun = true
 	l.setUnread(false)
-	if l.limit > 0 {
+	if l.limit > 0 && l.rest > 0 { // Only the end of the stream may be missing otherwise.
 		l.due = time.Now().Add(l.limit)
 		l.timer.Reset(l.limit)
 	}
@@ -575,6 +580,7 @@ func (l *uploadLimit) Read(p []byte) (int, error) {
 		return n, errUploadStalled
 	}
 	if n > 0 {
+		l.rest -= int64(n)
 		l.activity.touchUpload()
 	}
 	if err == nil {
@@ -617,7 +623,12 @@ func (l *uploadLimit) expired() {
 
 func (l *uploadLimit) leave() {
 	if l.h1 != nil {
-		l.serverCall() // The server ends the request, and then it sets the next deadline.
+		// The server now ends the request. After that it sets a deadline of its own.
+		limit := l.limit
+		if l.answered {
+			limit = stallLimit(limit, math.MaxInt64) // The rest of the response goes first.
+		}
+		l.serverCall(limit)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -632,13 +643,13 @@ func (l *uploadLimit) leave() {
 // client by itself. It reads up to 256 KB of the rest of a body when the body is
 // closed and before it sends the header of a response, and it holds up the
 // response and the connection to the origin until then. This has to end as well.
-func (l *uploadLimit) serverCall() {
+func (l *uploadLimit) serverCall(limit time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.calls++
 	if !l.over && !l.ended && !l.left {
 		l.deadline = true
-		_ = http.NewResponseController(l.h1).SetReadDeadline(time.Now().Add(l.limit))
+		_ = http.NewResponseController(l.h1).SetReadDeadline(time.Now().Add(limit))
 	}
 }
 
@@ -666,7 +677,7 @@ func (l *uploadLimit) Close() error {
 		// closes the body at the end of the request.
 		return nil
 	}
-	l.serverCall()
+	l.serverCall(l.limit)
 	defer l.serverCallDone()
 	err := l.ReadCloser.Close()
 	l.mu.Lock()
@@ -682,17 +693,33 @@ func (w *uploadWriter) Header() http.Header { return w.h1.Header() }
 
 func (w *uploadWriter) WriteHeader(status int) { w.h1.WriteHeader(status) }
 
+// maxHeldResponse is up to which size net/http holds back a response to find out
+// its length. It sends the header with the first byte beyond that.
+const maxHeldResponse = 2048
+
 func (w *uploadWriter) Write(p []byte) (int, error) {
-	l := (*uploadLimit)(w)
-	l.serverCall()
-	defer l.serverCallDone()
+	w.written += len(p)
+	if w.written > maxHeldResponse && !w.answered {
+		w.mu.Lock()
+		over := w.over
+		w.mu.Unlock()
+		if !over {
+			_ = w.FlushError() // Write returns the error as well.
+		}
+	}
 	return w.h1.Write(p)
 }
 
+// FlushError is a serverCall only for the header. After that, the server does not
+// read from the client. What it sends can wait for longer than the limit while the
+// client pauses its download, but goes on with its upload: see stallLimit.
 func (w *uploadWriter) FlushError() error {
-	l := (*uploadLimit)(w)
-	l.serverCall()
-	defer l.serverCallDone()
+	if !w.answered {
+		w.answered = true
+		l := (*uploadLimit)(w)
+		l.serverCall(l.limit)
+		defer l.serverCallDone()
+	}
 	return http.NewResponseController(w.h1).Flush()
 }
 

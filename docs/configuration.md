@@ -121,9 +121,10 @@ using them. A [reload](reload.md) applies changes to new connections.
   sent the rest of a small upload, or else at the end of the limit. One of the
   origin can then be cut short.
 
-  The time that the origin takes to read the upload does not count. Over HTTP/2 and
-  HTTP/3, the uploads of a connection depend on each other. So the time only counts
-  while the client sends none of them and the origins read all of them.
+  As with downloads, up to 16 KB must get through within this time. The time that
+  the origin takes to read the upload does not count. Over HTTP/2 and HTTP/3, the
+  uploads of a connection depend on each other. So the time only counts while the
+  client sends none of them and the origins read all of them.
 
   Uploads without a `Content-Length` can be streams, for example of gRPC, so they
   have no limit. Some older protocols, such as RPC over HTTP, send a stream with a

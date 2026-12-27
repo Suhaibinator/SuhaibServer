@@ -14,6 +14,7 @@ import (
 
 	"github.com/Suhaibinator/SuhaibServer/internal/config"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 // ResponseRecorder normally treats the first WriteHeader as the final status.
@@ -169,6 +170,7 @@ func TestCancelledRequestLeavesNextAlone(t *testing.T) {
 	tr := &http.Transport{DialContext: dialLoopback}
 	defer tr.CloseIdleConnections()
 	backends["routes"].SetOriginTransport(tr)
+	logs := captureLogs(t, zap.WarnLevel)
 	for path, b := range backends {
 		b.metrics = &Metrics{}
 		for name, test := range map[string]struct {
@@ -214,6 +216,12 @@ func TestCancelledRequestLeavesNextAlone(t *testing.T) {
 					require.EqualValues(t, 1, attempts.Load())
 				}
 				require.Zero(t, b.metrics.httpErrors.Load())
+				if warnings := logs.TakeAll(); test.want == http.StatusBadGateway {
+					require.Len(t, warnings, 1)
+					require.Equal(t, requestFailed, warnings[0].Message)
+				} else {
+					require.Empty(t, warnings)
+				}
 				if path == "pool" {
 					pool := b.origins.fallback
 					pool.mu.Lock()

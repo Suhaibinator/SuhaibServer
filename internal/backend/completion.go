@@ -23,7 +23,7 @@ const completionSlots = 1000
 // writeProxyError answers a request that the origin did not. The client only
 // learns that, because the reason can name internal addresses.
 func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err error) {
-	if clientCaused(r, err) {
+	if clientCaused(r, err) && !errors.Is(err, errOtherCancelled) {
 		logClientFailure(r, err)
 	} else {
 		b.logRequestFailure(err, r.Host, r.URL.RequestURI())
