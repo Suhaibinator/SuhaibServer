@@ -290,7 +290,7 @@ func (c *directH2Conn) serveReceived(st *h2Stream, oc *directConn, limit int64) 
 	proxy.Director = func(*http.Request) {}
 	proxy.Transport = receivedResponse{resp}
 	c.runHandler(st, rw, req, func(w http.ResponseWriter, r *http.Request) {
-		proxy.ServeHTTP(originWriter{w}, r)
+		proxy.ServeHTTP(newOriginWriter(w, r), r)
 	})
 }
 

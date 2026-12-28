@@ -78,6 +78,10 @@ func (b *Backend) terminateTLSAndProxyHTTPContext(ctx context.Context, conn net.
 				WriteTimeout:      noWriteTimeout,
 				IdleTimeout:       b.ClientIdleTimeout,
 				ConnState:         b.connState,
+				// The server hands over a frame when it is complete. Go's default of
+				// 1 MB makes the upload of a slow client look stalled, and 16 KB cost
+				// speed. 64 KB do neither.
+				HTTP2: &http.HTTP2Config{MaxReadFrameSize: 64 << 10},
 			},
 			listener: newConnectionListener(conn.LocalAddr()),
 			done:     make(chan struct{}),

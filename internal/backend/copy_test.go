@@ -34,7 +34,7 @@ func TestDirectResponseScratch(t *testing.T) {
 				Body:          body,
 			}
 			w := httptest.NewRecorder()
-			s := &directRequest{w: w}
+			s := &directRequest{w: w, r: &http.Request{}}
 			require.NoError(t, s.writeResponse(resp))
 			require.Equal(t, http.StatusCreated, w.Code)
 			require.Equal(t, []string{"a=1", "b=2"}, w.Header().Values("Set-Cookie"))

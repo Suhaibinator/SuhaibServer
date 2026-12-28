@@ -23,7 +23,7 @@ const completionSlots = 1000
 // writeProxyError answers a request that the origin did not. The client only
 // learns that, because the reason can name internal addresses.
 func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err error) {
-	if clientCaused(r, err) {
+	if clientCaused(r, err) && !errors.Is(err, errOtherCancelled) {
 		logClientFailure(r, err)
 	} else {
 		b.logRequestFailure(err, r.Host, r.URL.RequestURI())
@@ -35,7 +35,7 @@ func (b *Backend) writeProxyError(w http.ResponseWriter, r *http.Request, err er
 // clientCaused reports whether a request failed without any fault of the origin.
 func clientCaused(r *http.Request, err error) bool {
 	var upload clientBodyError
-	return r.Context().Err() != nil || errors.As(err, &upload) || refusedRequest(err) != 0
+	return r.Context().Err() != nil || errors.As(err, &upload) || errors.Is(err, errOtherCancelled) || refusedRequest(err) != 0
 }
 
 // refusedRequest returns the status for an error of ReverseProxy or Go's transport
@@ -60,6 +60,9 @@ func refusedRequest(err error) int {
 // the client's connection timed out during an upload, the origin was not slow.
 func proxyErrorStatus(r *http.Request, err error) int {
 	if r != nil && r.Context().Err() != nil {
+		if context.Cause(r.Context()) == errUploadStalled {
+			return http.StatusRequestTimeout
+		}
 		return http.StatusBadGateway // The client is gone, maybe after a timeout of its connection.
 	}
 	if status := refusedRequest(err); status != 0 {
@@ -133,7 +136,7 @@ func (b *Backend) serveProxy(w http.ResponseWriter, r *http.Request, sent, reqCt
 	if withHooks {
 		w = &observedWriter{w, &result}
 	}
-	proxy.ServeHTTP(originWriter{w}, r)
+	proxy.ServeHTTP(newOriginWriter(w, r), r)
 	finished = true
 }
 

@@ -272,3 +272,40 @@ func TestResetDuringInformationalResponse(t *testing.T) {
 		})
 	}
 }
+
+// An origin that answers GET with chunks cannot say how long the body is when it
+// answers HEAD. A length of 0 would be wrong, and caches would believe it.
+func TestHeadOfUnknownLength(t *testing.T) {
+	origin := localOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/known" {
+			w.Header().Set("Content-Length", "5")
+		} else {
+			w.WriteHeader(http.StatusOK)
+			_ = http.NewResponseController(w).Flush()
+		}
+		_, _ = io.WriteString(w, "hello")
+	})
+	for _, observed := range []bool{false, true} {
+		for name, b := range uploadPaths(t, origin) {
+			var results <-chan hooks.ResponseCtx
+			if observed {
+				results = observeUploads(b)
+			}
+			tcp, udp, roots := serveLocalBackend(t, b)
+			for proto, client := range clientsOf(t, tcp, udp, roots) {
+				t.Run(fmt.Sprintf("%s/%s/observed=%t", name, proto, observed), func(t *testing.T) {
+					for path, want := range map[string][]string{"/unknown": nil, "/known": {"5"}} {
+						resp, _, err := get(t, client, http.MethodHead, path, nil)
+						require.NoError(t, err)
+						require.Equal(t, http.StatusOK, resp.StatusCode)
+						require.Equal(t, want, resp.Header["Content-Length"], path)
+						if observed {
+							result := <-results
+							require.Equal(t, want, result.Headers["Content-Length"], path)
+						}
+					}
+				})
+			}
+		}
+	}
+}

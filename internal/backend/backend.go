@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
@@ -27,7 +28,7 @@ type Backend struct {
 
 	// Limits on clients that keep a connection without using it. Zero means none.
 	ClientIdleTimeout  time.Duration // without a request
-	ClientStallTimeout time.Duration // without taking data that is ready for it
+	ClientStallTimeout time.Duration // without taking data that is ready for it, or sending more of an upload
 
 	UseMTLS func(*url.URL) bool // nil without mTLS
 
@@ -169,6 +170,8 @@ func NewBackendFromConfig(bcfg config.BackendConfig, plan config.BackendHookPlan
 	if len(bcfg.Origins) > 0 || len(bcfg.Routes) > 0 {
 		b.origins = newOriginRouter(bcfg)
 		rp.Transport = b.origins
+	} else {
+		rp.Transport = SingleOrigin{http.DefaultTransport}
 	}
 	b.ReverseProxy = rp
 	zap.L().Debug("Reverse proxy successfully built.")

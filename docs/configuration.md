@@ -28,7 +28,7 @@ CLI cannot resolve hook handlers from an embedding application.
 | `SniSniffer.MaxReadSize` | 16384 bytes | At least 62 bytes for the smallest possible ClientHello carrying SNI. Real clients need more, above all to resume an mTLS session, because the ticket holds their certificate chain. |
 | `SniSniffer.Timeout` | `5s` | Time for the whole ClientHello. A Go duration such as `500ms`. |
 | `ClientIdleTimeout` | `2m` | Time without a request on an HTTP/1.1 or HTTP/2 connection. See [client timeouts](#client-timeouts). |
-| `ClientStallTimeout` | `5m` | Time that a client may leave response data waiting. |
+| `ClientStallTimeout` | `5m` | Time that a client may leave response data waiting, or send nothing of an upload. |
 | `OriginResponseTimeout` | none | Time that an origin may take to start its response. See [origin response timeout](#origin-response-timeout). |
 | `MaxIdleConns` | 256 | Idle HTTP or HTTPS origin connections in the shared pool across all backends. |
 | `MaxIdleConnsPerHost` | 128 | Idle connections per origin, subject to the total limit. |
@@ -62,8 +62,9 @@ internal addresses, is in the log:
 For each backend, the server logs at most five of the first three messages in ten
 seconds, so that an outage does not flood the log. The field `omitted` says how
 many it has left out since the last one. In the [metrics](metrics.md),
-`suhaibserver_origin_errors_total` counts every failed request and connection,
-but not responses that were cut short.
+`suhaibserver_origin_errors_total` counts every failed request and connection.
+It does not count responses that were cut short, nor the rare request that fails
+only because another one was cancelled at the same moment.
 
 Logged URLs contain the names of query parameters but not their values, for
 example `/reset?token=***`. Paths are logged as they are. Anything beyond 256
@@ -114,9 +115,26 @@ using them. A [reload](reload.md) applies changes to new connections.
   A smaller `proxy_max_temp_file_size` in nginx also helps: with `64m`, 32 KB per
   second are enough.
 
+  It also applies to an upload that has a `Content-Length`. If the client sends
+  nothing more of it for this time, the upload ends and the origin connection is
+  free again. The client gets status 408, unless SuhaibServer or the origin has
+  answered already. Over HTTP/1.1, the client gets such an answer only after it has
+  sent the rest of a small upload, or else at the end of the limit. One of the
+  origin can then be cut short. An upload that only lacks the end of its HTTP/2 or
+  HTTP/3 stream counts as complete after this time.
+
+  Up to 64 KB must get through within this time. The time that the origin takes to
+  read the upload does not count. Over HTTP/2 and HTTP/3, the uploads of a
+  connection depend on each other. So the time only counts while the client sends
+  none of them and the origins read all of them.
+
+  Uploads without a `Content-Length` can be streams, for example of gRPC, so they
+  have no limit. Some older protocols, such as RPC over HTTP, send a stream with a
+  very large `Content-Length`. Raise the setting if these can be quiet for longer.
+
 Neither limits the total time. Event streams, WebSockets and gRPC streams can be
-quiet for any time, and long downloads continue as long as the client reads. Some
-that are very slow can still be cut off:
+quiet for any time, and long downloads and uploads continue as long as the client
+reads or sends. Some very slow ones can still be cut off:
 
 - The client accepts megabytes in advance and reads less than 8 KB per second. It
   has to be faster if it accepts more than 16 MB, like the proxies above, or if
@@ -126,6 +144,9 @@ that are very slow can still be cut off:
   connection, because the client accepts nothing more before it has read some of it.
   Without direct HTTP forwarding, those that wait can end after
   `ClientStallTimeout`.
+- Over HTTP/2, the client can only send more of a large upload after it has read
+  what the server sent before its permission. If a download on the same connection
+  is so slow that this takes longer than `ClientStallTimeout`, the upload ends.
 
 TCP pass-through has no such limits.
 
@@ -135,12 +156,12 @@ after 30 seconds if nothing arrives at all. A client that has not read all of it
 last response within that minute can lose the rest, and so can a slow one that
 neither reports what it has read nor sends PINGs for 30 seconds.
 
-Request bodies have no limit, because uploads and gRPC streams can pause. A
-client can also stay within all limits by reading a little from time to time. To
-protect a public server from clients that do this on purpose, limit the
-connections per client address in the firewall, for example with the `connlimit`
-match of iptables, or in a load balancer. Many users can share one address, so
-allow for more than one client needs.
+A client can also stay within all limits by reading or sending a little from time
+to time, or by not saying how long its upload is. To protect a public server from
+clients that do this on purpose, limit the connections per client address in the
+firewall, for example with the `connlimit` match of iptables, or in a load
+balancer. Many users can share one address, so allow for more than one client
+needs.
 
 ## Origin response timeout
 
@@ -423,9 +444,10 @@ Files based on an earlier example set `SniSniffer.MaxReadSize` to 4096. Remove
 the setting or raise it to 16384. Clients that resume an mTLS session with a
 longer certificate chain are otherwise disconnected.
 
-Earlier versions kept idle connections and stalled responses for any time. Check
-the new [client timeouts](#client-timeouts) if a load balancer or another proxy
-connects to SuhaibServer, or if clients pause downloads for minutes.
+Earlier versions kept idle connections, stalled responses and stalled uploads for
+any time. Check the new [client timeouts](#client-timeouts) if a load balancer or
+another proxy connects to SuhaibServer, or if clients pause downloads or uploads
+for minutes.
 
 Earlier versions used the proxy from `HTTP_PROXY` for plain HTTP origins, SOCKS
 proxies included. The server now [connects to them directly](#environment-proxies).
@@ -479,7 +501,9 @@ with a different implementation of `http.RoundTripper`, it retains control
 of pooling, proxies and timeouts. The two idle connection settings and
 `OriginResponseTimeout` then have no effect. It must give up a request when the
 request's context ends. Otherwise, a health check that hangs never ends, and that
-member of an [origin pool](origins.md#health-and-failure) is not checked again.
+member of an [origin pool](origins.md#health-and-failure) is not checked again. If
+it returns `context.Canceled` although the context has not ended, it gets a request
+that is safe to repeat up to three more times.
 
 A `Proxy` function that your application sets on the default transport is kept
 and used for all origins. Do not return an HTTP proxy for plain HTTP origins, or
