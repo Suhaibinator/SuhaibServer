@@ -123,10 +123,10 @@ using them. A [reload](reload.md) applies changes to new connections.
   origin can then be cut short. An upload that only lacks the end of its HTTP/2 or
   HTTP/3 stream counts as complete after this time.
 
-  As with downloads, up to 16 KB must get through within this time. The time that
-  the origin takes to read the upload does not count. Over HTTP/2 and HTTP/3, the
-  uploads of a connection depend on each other. So the time only counts while the
-  client sends none of them and the origins read all of them.
+  Up to 64 KB must get through within this time. The time that the origin takes to
+  read the upload does not count. Over HTTP/2 and HTTP/3, the uploads of a
+  connection depend on each other. So the time only counts while the client sends
+  none of them and the origins read all of them.
 
   Uploads without a `Content-Length` can be streams, for example of gRPC, so they
   have no limit. Some older protocols, such as RPC over HTTP, send a stream with a
@@ -501,7 +501,9 @@ with a different implementation of `http.RoundTripper`, it retains control
 of pooling, proxies and timeouts. The two idle connection settings and
 `OriginResponseTimeout` then have no effect. It must give up a request when the
 request's context ends. Otherwise, a health check that hangs never ends, and that
-member of an [origin pool](origins.md#health-and-failure) is not checked again.
+member of an [origin pool](origins.md#health-and-failure) is not checked again. If
+it returns `context.Canceled` although the context has not ended, it gets a request
+that is safe to repeat up to three more times.
 
 A `Proxy` function that your application sets on the default transport is kept
 and used for all origins. Do not return an HTTP proxy for plain HTTP origins, or

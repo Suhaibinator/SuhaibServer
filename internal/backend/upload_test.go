@@ -96,6 +96,26 @@ func TestSlowUploadIsNotStalledH1(t *testing.T) {
 	})
 }
 
+// The server gets a frame as a whole. That must not take too long.
+func TestSlowFrameIsNotStalledH2(t *testing.T) {
+	eachPath(t, func(t *testing.T, directIdle int) {
+		p := startBubbleProxy(t, directIdle, countUploads(nil))
+		c := newRawH2ClientOn(t, p.dial(t, "h2"))
+		c.wait(c.get("/"))
+		size := cmp.Or(int(c.settings[http2.SettingMaxFrameSize]), 16<<10) // as large as allowed
+		id := c.send(h2Req("POST", "/", [2]string{"content-length", fmt.Sprint(size)}), false)
+		var frame bytes.Buffer
+		require.NoError(t, http2.NewFramer(&frame, nil).WriteData(id, true, make([]byte, size)))
+		for frame.Len() > 0 {
+			_, err := c.conn.Write(frame.Next(1 << 10))
+			require.NoError(t, err)
+			time.Sleep(testStallTimeout / 70) // The limit is enough for 70 KB.
+		}
+		require.Equal(t, fmt.Sprint(size), string(c.wait(id).body))
+		require.Equal(t, http.StatusOK, c.resp(id).status)
+	})
+}
+
 func TestStalledUploadH2(t *testing.T) {
 	eachPath(t, func(t *testing.T, directIdle int) {
 		broken := make(chan time.Time, 1)
